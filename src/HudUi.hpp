@@ -197,6 +197,8 @@ public:
   }
   // 当前一级菜单：0 搜索，1 推荐，2 我的。
   int currentTab() const;
+  // 进入新世界时复位页签/子页状态，避免把上次的页面带进新存档。
+  void resetForNewWorld();
   // 点击列表行时回调 index 与当前菜单。
   void setTrackSelectHandler(std::function<void(int, int)> handler);
   // 一级菜单切换回调。
@@ -228,7 +230,17 @@ private:
   // Favorites 追加在末尾（索引 3），显示顺序由底部菜单单独排：
   // 搜索、推荐、收藏、我的。这样不动 Mine 的索引，风险最小。
   enum class Tab { Search, Recommend, Mine, Favorites };
-  enum class Drag { None, Panel, Progress, List, ScrollThumb, Volume, AlphaSlider };
+  enum class Drag {
+    None,
+    Panel,
+    Progress,
+    List,
+    ScrollThumb,
+    Volume,
+    AlphaSlider,
+    WorldSlider,  // 面板里 3D 歌词的五根滑块
+    MineScroll,   // 「我的」页左栏上下滚动
+  };
 
   enum PendingAction : int {
     ActionNone = 0,
@@ -336,8 +348,12 @@ private:
   // 玩家反馈的「听歌中途摇杆失灵、视角转不动」就是这个。
   bool inPanelArea(float x, float y) const {
     constexpr float kPad = 16.0f;
-    return x >= mTargetX - kPad && x <= mTargetX + mTargetW + kPad &&
-           y >= mTargetY - kPad && y <= mTargetY + mTargetH + kPad;
+    // 必须用「实际画出来的位置」mPanelX/Y，而不是目标位置 mTargetX/Y。
+    // 两者在动画期间不一致：面板还在路上时，目标位置那块区域屏幕上是空的，
+    // 用目标位置判定就会「看不见却吃触摸」——玩家看到的是隐形面板。
+    // 非动画期间 mPanel 每帧被直接赋成 mTarget，两者相同，行为不变。
+    return x >= mPanelX - kPad && x <= mPanelX + mPanelW + kPad &&
+           y >= mPanelY - kPad && y <= mPanelY + mPanelH + kPad;
   }
   // 列表区高度。绘制与触摸必须共用这一个函数，否则滚动行数会算错。
   // 队列视图没有底部 tab 栏，列表可以一直铺到面板下沿。
@@ -388,6 +404,15 @@ private:
   // 换曲时封面滑入的动画起点。
   long long mTrackAnimStartMs{0};
   std::atomic<int> mLyricDelay{0};
+  // 上次把播放位置从引擎同步过来的时刻。
+  // 引擎位置每 kEngineTickTicks 次循环才取一次（约 166ms），
+  // 3D 逐字歌词需要连续的位置，所以用「同步值 + 经过时间」外推。
+  long long mPosSyncedAtMs{0};
+  // 平滑后的播放位置与它的时间戳。
+  // 直接使用「同步值 + 外推」会出现锯齿：同步时硬跳一次，
+  // 逐词出现的速度就忽快忽慢。这里用连续推算 + 缓慢收敛误差。
+  long long mSmoothPlayPos{0};
+  long long mSmoothAtMs{0};
   std::atomic<int> mPendingQr{0};
   // 当前显示列表的完整副本。
   std::vector<Track> mShownTracks;
@@ -506,9 +531,119 @@ private:
   long long mCfgPendingMs{0};
   // 标题是否需要滚动：决定重绘节拍用 50ms 还是 250ms。
   std::atomic<bool> mTitleScrolling{false};
+  // 进世界后第一次展开大面板时，强制回到「推荐」页。
+  std::atomic<bool> mFirstExpandPending{false};
   bool mShowCover{false};
   bool mShowProgress{true};
   float mFontScale{1.35f};
+
+  // 3D 世界歌词排版（模组设置里可调，落盘到 ui.json）
+  float mWorldDist{3.0f};      // 距离（格）
+  float mWorldLift{0.42f};     // 抬高（格）
+  float mWorldSpreadH{1.25f};  // 水平随机散布（格）
+  float mWorldSpreadV{0.45f};  // 垂直随机散布（格）
+  float mWorldPxSize{0.0075f}; // 字号（每像素格数）
+  bool mWorldAdaptive{false};  // 3D 歌词自适应（跑动时后移）
+  // 自适应强度 0..1：0 等于关。原来只有开关、固定后移 1.6 格，
+  // 玩家反馈「几乎看不出来」，所以改成滑块，拉满可退 4 格。
+  float mWorldAdaptiveStrength{0.4f};
+  // 3D 歌词单独的时间偏移（毫秒，可正可负）。
+  // 正数 = 字更晚出来，负数 = 字提前。和模组菜单里那个总延迟分开算。
+  float mWorldLyricDelayMs{0.0f};
+  // 穿墙可见：换成不测深度的材质，字不会被方块挡住。
+  bool mWorldThroughWall{false};
+
+  // ── 面板内的「3D 歌词设置」卡片 ──
+  // 这些设置原来放在模组菜单里，但宿主没有「写回配置当前值」的接口，
+  // 而且它回放旧值会把面板里的改动冲掉，所以整套搬进面板，
+  // 以 ui.json 作为唯一真相。
+  bool m3DSettingsOpen{false};
+  float mMineWorld3DY{0.0f};  // 世界内 3D 歌词开关
+  float mMineScreenY{0.0f};   // 屏幕悬浮歌词开关
+  float mMine3DBtnY{0.0f};    // 打开设置卡片的按钮
+  float m3DCardX{0.0f};
+  float m3DCardY{0.0f};
+  float m3DCardW{0.0f};
+  float m3DCardH{0.0f};
+  int m3DDragIdx{-1};         // 正在拖第几根滑块
+  float m3DSliderX{0.0f};
+  float m3DSliderW{0.0f};
+  float m3DSliderH{0.0f};
+  float m3DRowY[7]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float m3DWallY{0.0f};       // 穿墙开关
+  float m3DResetY{0.0f};      // 恢复默认按钮
+  float m3DCloseY{0.0f};      // 关闭按钮
+
+  // 暂停页左下角的「沉浸播放」入口。
+  // 宿主没有往原生暂停菜单插按钮的接口，所以用我们自己的图元
+  // 在原版按钮区画一个同风格的入口：只有暂停时才画、才能点。
+  float mPauseBtnX{0.0f};
+  float mPauseBtnY{0.0f};
+  float mPauseBtnW{0.0f};
+  float mPauseBtnH{0.0f};
+  bool mPauseBtnShown{false};
+  // 3D 歌词逐字显示：唱到哪个字才出现哪个字。
+  bool mRevealWords{false};
+  // 面板当前是否被「仅暂停页模式」隐藏。
+  // 不再靠检测游戏暂停（实测 tick 不停，判不出来），
+  // 改成：开了这个模式默认隐藏，点左下角按钮显示/隐藏。
+  bool mPanelHidden{false};
+  float mMineRevealY{0.0f};
+  float mMinePopY{0.0f};
+  // 「我的」页左栏滚动。宿主图元没有裁剪区，所以只能「不可见就不画、Y 置 0」，
+  // 触摸判定本来就有 `mMineXxxY > 0.0f` 的前置条件，置 0 等于自动点不到。
+  float mMineScroll{0.0f};
+  float mMineMaxScroll{0.0f};
+  float mMineListTop{0.0f};
+  float mMineListBottom{0.0f};
+  float mLastMineContentH{0.0f};
+  float mMineGrabY{0.0f};  // 滚动拖动时上一帧的手指位置
+  // 启动时为 false：只有真正播放过才允许显示 3D 歌词，
+  // 避免「上次退出时是暂停，启动后歌词闪一下就消失」。
+  bool mLyricArmed{false};
+  // 「我的」页头像热区（绘制时记录，坐标与画面同源）。
+  float mMineAvatarX{0.0f};
+  float mMineAvatarY{0.0f};
+  float mMineAvatarS{0.0f};
+  // 头像放大动画：目标开关 + 当前进度 + 起始值 + 起始时刻。
+  bool mAvatarZoomOn{false};
+  float mAvatarZoomT{0.0f};
+  float mAvatarZoomFrom{0.0f};
+  long long mAvatarZoomAtMs{0};
+  float mMineWiggleY{0.0f};
+  float mMineMergeY{0.0f};
+  // 3D 歌词观感三件套，都独立开关，互不影响。
+  bool mWordPop{false};     // 逐字弹出（Q 弹）
+  bool mCharWiggle{false};  // 逐字抖动
+  bool mMergeChars{false};  // 相邻字时间太近就一起出
+
+  // ── 触摸防误触 ──
+  long long mPressDownMs{0};   // 当前按键按下的时刻，用于丢事件时强制解锁
+
+  // ── 仅暂停页显示 ──
+  bool mPauseOnly{false};
+
+  // ── 屏幕悬浮歌词（2D，居中，可拖动）──
+  bool mFloatLyric{false};
+  float mFloatX{-1.0f};   // <0 表示还没定过位置，用屏幕中心
+  float mFloatY{-1.0f};
+  bool mFloatDragging{false};
+  float mFloatGrabDx{0.0f};
+  float mFloatGrabDy{0.0f};
+  long long mFloatShowMs{0};  // 当前这句开始显示的时刻，做出现动画
+  std::string mFloatShown;    // 当前显示的句子，用于判断换句
+  // 上一句留下来做消失动画：620ms 内逐字炸开，和 3D 那边同一套节奏。
+  std::string mFloatPrevText;
+  long long mFloatPrevMs{0};
+  void applyWorldLayout();
+  // 面板滑块比例 → 3D 参数；以及卡片里的「恢复默认」。
+  void setWorldParamByRatio(int idx, float t);
+  // 游戏是否停在暂停界面。tick 停了才算暂停。
+  bool gamePausedNow() const;
+  // 暂停检测诊断：把 tick 间隔写进 data/pause_probe.log，
+  // 用来确认「游戏暂停时 tick 到底停不停」。
+  void probePauseState();
+  void resetWorldDefaults();
   bool mAutoPlayOnWorld{true};
   float mVolume{0.7f};
 
@@ -542,6 +677,11 @@ private:
   float mMineUploadY{0.0f};
   // 「关闭中面板」开关：开启后跳过中面板，单行条直接展开成大面板。
   bool mDisableMini{false};
+  // 悬浮字幕：在面板之外单独显示当前歌词一行。
+  // 位置固定在屏幕下方，不跟视角、不随手指移动。
+  bool mShowFloatingLyric{true};
+  // 绘制侧写入、触摸侧读取的开关纵坐标。
+  float mMineFloatingY{-1.0f};
   // 该开关在「我的」页的纵向位置，由绘制侧写入、触摸侧读取。
   float mMineDisableMiniY{0.0f};
   float mDownX{0.0f};
@@ -646,6 +786,9 @@ private:
   // ---- 搜索分类 ----
   // 0=单曲 1=专辑 2=歌手。默认单曲。
   int mSearchKind{0};
+  // 队列视图上一次请求同步的时刻：打开期间每 600ms 拉一次引擎队列，
+  // 否则自动切歌、插播都不会反映到列表里。
+  long long mQueueSyncAtMs{0};
   // 搜索结果缓存（专辑/歌手）。歌曲走 mTrackTitles 那一套。
   std::vector<AlbumInfo> mSearchAlbums;
   std::vector<ArtistInfo> mSearchArtists;

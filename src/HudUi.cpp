@@ -1,4 +1,6 @@
 #include "HudUi.hpp"
+#include "WorldDraw.hpp"
+#include "WorldMesh.hpp"
 #include "qrcodegen.hpp"
 
 #include <android/log.h>
@@ -373,6 +375,12 @@ void glassPanel(Out &out, float x, float y, float w, float h,
   if (h > 240.0f && effAlpha < kBigPanelMinAlpha) {
     effAlpha = kBigPanelMinAlpha;
   }
+  // 单行条也要有下限。原来只有大面板有保护，单行条拖到 30% 就
+  // 几乎看不见，玩家会以为「模组没了」。
+  constexpr float kBarMinAlpha = 0.55f;
+  if (h <= 90.0f && effAlpha < kBarMinAlpha) {
+    effAlpha = kBarMinAlpha;
+  }
   const std::uint32_t a = static_cast<std::uint32_t>(
       std::min(1.0f, std::max(0.05f, effAlpha)) * 255.0f);
   roundRect(out, x, y, w, h, r, (a << 24) | (kPanelBase & 0x00FFFFFFu));
@@ -467,20 +475,41 @@ void smoothMarquee(Out &out, float x, float y, float size, float width,
 
 // 单命令跑马灯：整串文字只压一条绘制命令，超宽时按字符窗口滚动。
 // 旧实现把每个字拆成独立命令，列表一屏就产生两三百条，渲染线程扛不住。
+namespace {
+// 跑马灯诊断输出。logcat 被 Operit 占满，抓不到游戏日志，
+// 只能自己写文件。每次启动重写，不会无限增长。
+FILE *gMarqueeLog = nullptr;
+long long gMarqueeLogAt = 0;
+// 触摸诊断：面板内按下但没命中任何控件时，光看画面无法判断是坐标错位
+// 还是热区写错。这里把落点和面板几何一起落盘。
+FILE *gTouchLog = nullptr;
+long long gTouchLogAt = 0;
+// 临时调试：画出跑马灯窗口边界，用来核对文字是否真的收在窗口里。
+constexpr bool gMarqueeDebug = false;
+}  // namespace
+
 void marqueeFit(Out &out, float x, float y, float size, float width,
                 const std::string &value, std::uint32_t color,
-                long long phaseMs) {
+                long long phaseMs, float guard = 1.25f,
+                bool perGlyph = true) {
+  // perGlyph 默认 true：列表行以前走「整字符对齐窗口」的旧写法，
+  // 每滚过一个字整段起点被拉回左缘，看起来就是整段在往返。
+  // 放得下的时候逐字分支内部仍走整段一条命令，命令数不会变多。
   if (value.empty() || width <= 8.0f) {
     return;
   }
-  const float textW = estimateTextWidth(value, size);
-  // 估算字宽与真实字体宽度仍有一点点误差，留 3% 安全边距，
-  // 宁可多滚一点，也不要出现「实际已经溢出、但判定成放得下所以不滚」。
-  if (textW * 1.03f <= width) {
-    text(out, x, y, size, color, value);
-    return;
-  }
-  // 记录每个字符的字节起点与像素起点，供窗口滚动使用。
+  (void)guard;
+  // 字宽估算取实测区间：半角约 0.80~0.85×字号，全角约 1.30~1.42×字号。
+  // 之前为了防溢出抬到 1.00/2.00，判定「装不下」就提前收笔，
+  // 画面只填了窗口六成 —— 就是用户说的「不占满可用空间」。
+  // 现在只有 drawSeg 一个绘制出口，结构上不会整串画出去，
+  // 系数可以回到实测值，靠右边界余量兜住误差。
+  // 逐字定位时这个系数就是字距，取实测值：半角 0.88、全角 1.42。
+  // 估小了相邻字会叠在一起，估大了字会散开。
+  auto glyphAdvance = [size](unsigned char c) -> float {
+    return (c < 0x80) ? size * 0.88f : size * 1.42f;
+  };
+  // 记录每个字符的字节起点与估算像素起点。
   std::vector<std::size_t> offsets;
   std::vector<float> pixels;
   float cursor = 0.0f;
@@ -496,63 +525,107 @@ void marqueeFit(Out &out, float x, float y, float size, float width,
     }
     offsets.push_back(i);
     pixels.push_back(cursor);
-    cursor += (c < 0x80) ? size * 0.62f : size;
+    cursor += glyphAdvance(c);
     i += step;
   }
-  const float gap = size * 2.5f;
-  // 标准跑马灯：先在原位停留（让人看清开头），再匀速左移，
-  // 末尾对齐后再停留，然后瞬回开头。
-  //
-  // 旧实现是「整串从左侧界外滑入、穿过窗口、从右侧滑出」，
-  // 一个周期要 (textW + width + gap) / 65 像素每秒，长标题能到十几秒，
-  // 其中大半时间窗口里几乎没有字，看起来就像「半天不出来一个字」。
-  const float overflow = textW + gap - width;
-  const float holdMs = 1800.0f;  // 两端各停 1.8 秒
-  // 移动时长按 28 像素/秒估算，再钳到 [1.5 秒, 10 秒]。
-  // 玩家反馈 60 像素/秒偏快、字跟不上眼睛，这里整体放慢一档；
-  // 溢出很多的长标题也不能拖太久，所以给个上限。
-  float moveMs = overflow / 0.028f;
-  if (moveMs < 1500.0f) {
-    moveMs = 1500.0f;
-  }
-  if (moveMs > 10000.0f) {
-    moveMs = 10000.0f;
-  }
-  const float cycle = holdMs * 2.0f + moveMs;
-  const float t = std::fmod(static_cast<float>(phaseMs % 10000000LL), cycle);
-  float shift = 0.0f;
-  if (t < holdMs) {
-    shift = 0.0f;
-  } else if (t < holdMs + moveMs) {
-    // 匀速：总位移按时间比例分配，不受速度常量影响。
-    shift = -overflow * ((t - holdMs) / moveMs);
-  } else {
-    shift = -overflow;
-  }
-  // 宿主没有裁剪能力，只能提交「完整落在窗口内」的连续字符段，
-  // 出界的部分一个都不发，避免文字溢出行外。
-  const float startPx = x + shift;
-  std::size_t first = 0;
-  // 跳过整体还在左界外的字符。
-  while (first + 1 < pixels.size() &&
-         startPx + pixels[first] + size * 0.6f < x) {
-    ++first;
-  }
-  std::size_t last = first;
-  // 只收完整落在右界内的字符。
-  while (last < pixels.size() &&
-         startPx + pixels[last] + size * 0.6f <= x + width) {
-    ++last;
-  }
-  if (last <= first) {
+  if (pixels.empty()) {
     return;
   }
-  const float drawX = startPx + pixels[first];
-  const std::size_t beginByte = offsets[first];
-  const std::size_t endByte =
-      (last < offsets.size()) ? offsets[last] : value.size();
-  text(out, drawX, y, size, color, value.substr(beginByte, endByte - beginByte));
+  const float textW = cursor;
+
+  // 唯一的绘制出口：起点可以落在窗口左侧之外（负数），
+  // 只把「落在 [0, width] 内」的那一段字符发出去。
+  // 原来有一条「放得下就整串 text()」的快路径，而 text() 没有右边界，
+  // 一旦估算比真实字宽小，整串就直接盖到按钮上。现在这条路没有了。
+  auto drawSeg = [&](float sx) {
+    if (sx >= width) {
+      return;
+    }
+    std::size_t a = 0;
+    while (a + 1 < pixels.size() && sx + pixels[a + 1] <= 0.0f) {
+      ++a;
+    }
+    // 右边界留 6px：估算和真实字宽总有误差，
+    // 宁可最后半个字不画，也不让它探到按钮上。
+    const float limit = std::max(8.0f, width - 6.0f);
+    std::size_t b = a;
+    while (b < pixels.size() && sx + pixels[b] < limit) {
+      ++b;
+    }
+    if (b <= a) {
+      return;
+    }
+    const std::size_t bb = offsets[a];
+    const std::size_t eb = (b < offsets.size()) ? offsets[b] : value.size();
+    if (eb > bb) {
+      text(out, x + sx + pixels[a], y, size, color, value.substr(bb, eb - bb));
+    }
+  };
+
+  // ---- 逐字定位（标题用） ----
+  // 每个字单独一条 text 命令，位置由连续位移决定。
+  // 只有「完整落在窗口里」的字才画：左边缘整字进入、右边缘整字退出，
+  // 不做半个字的裁切，所以不会出现「文字从中间冒出来」。
+  constexpr float kLeftPad = 6.0f;
+  const float rightLimit = std::max(kLeftPad + 16.0f, width - 6.0f);
+  if (perGlyph) {
+    if (textW + kLeftPad <= rightLimit) {
+      // 放得下：整段画一次，字距按宿主的排版来，和以前一致。
+      text(out, x + kLeftPad, y, size, color, value);
+      return;
+    }
+    auto drawGlyphs = [&](float sx) {
+      for (std::size_t i = 0; i < pixels.size(); ++i) {
+        const float gx = sx + pixels[i];
+        const float gw = (i + 1 < pixels.size())
+                             ? (pixels[i + 1] - pixels[i])
+                             : size * 1.42f;
+        if (gx < kLeftPad || gx + gw > rightLimit) {
+          continue;
+        }
+        const std::size_t b = offsets[i];
+        const std::size_t e =
+            (i + 1 < offsets.size()) ? offsets[i + 1] : value.size();
+        if (e > b) {
+          text(out, x + gx, y, size, color, value.substr(b, e - b));
+        }
+      }
+    };
+    constexpr float kSpeed = 0.14f;
+    const float gap = std::max(size * 1.2f, 24.0f);
+    const float band = textW + gap;
+    const float phase = static_cast<float>(phaseMs & 0x7FFFFFFFFFFFFFFFLL);
+    const float shift = std::fmod(phase * kSpeed, band);
+    drawGlyphs(-shift);
+    drawGlyphs(band - shift);
+    return;
+  }
+
+  const float extra = textW - width;
+  if (extra <= 2.0f) {
+    // 放得下：静止显示，不滚。
+    drawSeg(0.0f);
+    return;
+  }
+
+  // 无缝循环：文字 + 间隔 组成一条周期带，把带子首尾相接连续左移。
+  // 原来滚到末尾是「静止 -> 复位」，视觉上就是直接跳回开头。
+  constexpr float kSpeedPxPerMs = 0.12f;
+  const float gap = std::max(size * 1.2f, 24.0f);
+  const float band = textW + gap;
+  const float phase = static_cast<float>(phaseMs & 0x7FFFFFFFFFFFFFFFLL);
+  const float shift = std::fmod(phase * kSpeedPxPerMs, band);
+  drawSeg(-shift);          // 本轮
+  drawSeg(band - shift);    // 下一轮，用于和尾部无缝衔接
+
+  if (gMarqueeDebug && size > 20.0f) {
+    // 窗口边界（临时调试用）：看文字是否真的收在这条线里。
+    rect(out, x, y - 3.0f, width, 1.0f, 0x80FF3030);
+    rect(out, x, y + size + 4.0f, width, 1.0f, 0x80FF3030);
+    rect(out, x + width, y - 3.0f, 1.0f, size + 8.0f, 0x80FF3030);
+  }
 }
+
 
 void image(Out &out, float x, float y, float w, float h,
            const std::string &id) {
@@ -1246,6 +1319,13 @@ void HudUi::resolveSurface() {
 }
 
 void HudUi::placePanel() {
+  // 开了「仅暂停页面显示面板」就固定用大面板。
+  // 暂停页空间够，中面板和单行条在那里没有意义；
+  // 放在最前面，任何一次形态切换都会走到 placePanel，
+  // 所以点收起、点单行条之类的操作都会被立刻拉回大面板。
+  if (mPauseOnly && mMode != Mode::Expanded) {
+    mMode = Mode::Expanded;
+  }
   // 调用方已持锁。先算出目标矩形，再从当前值过渡过去。
   //
   // 起点必须是「当前真实显示的位置」。
@@ -1300,8 +1380,9 @@ void HudUi::placePanel() {
     // 以前这里按记忆坐标摆放，配合 MOVE 阶段的拖动分支，玩家在
     // 列表以外的空白处一划就把整块面板拽偏。拖动分支已删除，
     // 位置也不再读写 ui.json。
-    mTargetW = std::min(mScreenW * 0.82f, 1560.0f);
-    mTargetH = std::min(mScreenH * 0.7f, 760.0f);
+    // 用户反馈大面板偏小，放大到接近 3/4 屏幕。
+    mTargetW = std::min(mScreenW * 0.90f, 1720.0f);
+    mTargetH = std::min(mScreenH * 0.86f, 900.0f);
     mTargetX = std::max(0.0f, (mScreenW - mTargetW) * 0.5f);
     mTargetY = std::max(0.0f, (mScreenH - mTargetH) * 0.5f);
   }
@@ -1491,6 +1572,12 @@ bool HudUi::install() {
                                .displayName = "进入世界后自动播放",
                                .type = pl::modmenu::ConfigType::Toggle,
                                .defaultValue = "true"},
+      // 这条上一版被误删了：它属于面板行为开关，不是 3D 排版参数，
+      // 不该跟着那批滑块一起搬进面板，这里加回模组设置。
+      pl::modmenu::ConfigEntry{.key = "pauseOnly",
+                               .displayName = "仅暂停页面显示面板",
+                               .type = pl::modmenu::ConfigType::Toggle,
+                               .defaultValue = "false"},
       pl::modmenu::ConfigEntry{.key = "uploadListen",
                                .displayName = "上传听歌数据",
                                .type = pl::modmenu::ConfigType::Toggle,
@@ -1526,6 +1613,11 @@ bool HudUi::install() {
                                .defaultValue = "70",
                                .minValue = "0",
                                .maxValue = "100"},
+      // 3D 歌词那一整套（距离/高度/左右/上下/字号/自适应/重置）
+      // 与两个弹幕开关，已全部移进大面板的「我的 → 3D歌词设置」。
+      // 原因：宿主没有写回配置值的接口，而且它回放旧值会把面板里的
+      // 改动冲掉，「恢复默认」点了看起来毫无反应。
+      // 现在 ui.json 是唯一真相，面板里点一下立刻生效、立刻落盘。
   };
   info.onConfigChanged = [this](std::string_view, std::string_view key,
                                 std::string_view value) {
@@ -1558,6 +1650,10 @@ bool HudUi::install() {
   __android_log_print(ANDROID_LOG_INFO, kTag,
                       "界面: 已注册, 屏幕=%.0fx%.0f, modId=%s",
                       mScreenW, mScreenH, mModId.c_str());
+  // 把磁盘里的 3D 歌词排版推给世界渲染模块。
+  // WorldMesh 的排版是全局状态，这里写入后 startWorldMesh 自然生效。
+  applyWorldLayout();
+  musicmod::setWorldAdaptive(mWorldAdaptive);
   // 提交线程暂不启用：宿主只认主循环线程提交的命令。
   mSubmitWanted.store(true);
   return true;
@@ -1569,7 +1665,9 @@ void HudUi::applyConfig(const std::string &key, const std::string &value,
   const bool truthy = (value == "true" || value == "1");
   const bool fromDisk = mConfigLoadedFromDisk.load();
   const bool isSwitch = (key == "showCover" || key == "showProgress" ||
-                         key == "autoPlay" || key == "uploadListen");
+                         key == "autoPlay" || key == "uploadListen" ||
+                         key == "worldAdaptive" || key == "worldReset" ||
+                         key == "pauseOnly" || key == "floatLyric");
   // 宿主在注册模块、打开菜单时，会把所有配置项按 defaultValue 连续回放一遍。
   // 它和「玩家点了一下开关」走的是同一个回调，值也可能完全相同，单条无法区分。
   //
@@ -1622,6 +1720,55 @@ void HudUi::applyConfig(const std::string &key, const std::string &value,
       if (mEngine != nullptr) {
         mEngine->setVolume(mVolume);
       }
+    } else if (key == "worldDist") {
+      mWorldDist = std::min(10.0f, std::max(1.0f, std::stof(value)));
+      applyWorldLayout();
+      saveState();
+    } else if (key == "worldLift") {
+      mWorldLift = std::min(1.5f, std::max(-0.5f, std::stof(value)));
+      applyWorldLayout();
+      saveState();
+    } else if (key == "worldSpreadH") {
+      mWorldSpreadH = std::min(3.0f, std::max(0.0f, std::stof(value)));
+      applyWorldLayout();
+      saveState();
+    } else if (key == "worldSpreadV") {
+      mWorldSpreadV = std::min(1.5f, std::max(0.0f, std::stof(value)));
+      applyWorldLayout();
+      saveState();
+    } else if (key == "worldPxSize") {
+      mWorldPxSize = std::min(0.014f, std::max(0.004f, std::stof(value)));
+      applyWorldLayout();
+      saveState();
+    } else if (key == "pauseOnly") {
+      mPauseOnly = truthy;
+      // 开启即隐藏：这个模式的意思就是「平时别占屏幕」，
+      // 要看面板点左下角那个按钮。
+      mPanelHidden = truthy;
+      saveState();
+    } else if (key == "floatLyric") {
+      mFloatLyric = truthy;
+      if (!mFloatLyric) {
+        mFloatDragging = false;
+      }
+      saveState();
+    } else if (key == "worldAdaptive") {
+      mWorldAdaptive = truthy;
+      musicmod::setWorldAdaptive(mWorldAdaptive);
+      saveState();
+    } else if (key == "worldReset") {
+      if (!truthy) {
+        return;  // 关掉不做事，等下次点开再重置
+      }
+      // 恢复默认：只重置 3D 歌词那五个排版参数，不碰其他设置。
+      mWorldDist = 3.0f;
+      mWorldLift = 0.42f;
+      mWorldSpreadH = 1.25f;
+      mWorldSpreadV = 0.45f;
+      mWorldPxSize = 0.0075f;
+      applyWorldLayout();
+      saveState();
+      setNoticeLocked("3D歌词设置已恢复默认", 2500);
     }
   } catch (...) {
     __android_log_print(ANDROID_LOG_WARN, kTag, "界面配置解析失败: %s=%s",
@@ -1631,6 +1778,112 @@ void HudUi::applyConfig(const std::string &key, const std::string &value,
   placePanel();
   __android_log_print(ANDROID_LOG_INFO, kTag, "界面配置: %s=%s", key.c_str(),
                       value.c_str());
+}
+
+void HudUi::applyWorldLayout() {
+  musicmod::setWorldLayout(mWorldDist, mWorldLift, mWorldSpreadH,
+                           mWorldSpreadV, mWorldPxSize);
+  // 强度一起推：跑动时按它把字往后推，和距离是联动的。
+  musicmod::setWorldAdaptiveStrength(mWorldAdaptiveStrength);
+}
+
+// 面板滑块 0..1 → 实际参数。范围和模组菜单里的旧定义保持一致，
+// 这样玩家以前存的数值仍然落在同一区间内。
+// 游戏是否停在暂停界面。
+// 单机暂停时 NormalTick 会停，所以用「距上次 tick 超过 250ms」判断。
+// 多人服务器暂停世界不会停 tick，这种情况永远返回 false，
+// 那种环境靠左下角的入口按钮手动打开面板。
+bool HudUi::gamePausedNow() const {
+  const long long t = musicmod::lastTickMs();
+  if (t <= 0) {
+    return false;  // 还没 tick 过（加载界面），不当作暂停
+  }
+  return nowMs() - t > 250;
+}
+
+// 把 tick 间隔写进文件，用来确认「游戏暂停时 tick 到底停不停」。
+// 每隔约 1.5 秒记一行，只在文件不存在时创建，避免无限增长由外部清。
+void HudUi::probePauseState() {
+  static long long sLastProbe = 0;
+  const long long now2 = nowMs();
+  if (now2 - sLastProbe < 1500) {
+    return;
+  }
+  sLastProbe = now2;
+  if (mStatePath.empty()) {
+    return;
+  }
+  std::string dir = mStatePath;
+  const std::size_t slash = dir.find_last_of('/');
+  if (slash != std::string::npos) {
+    dir = dir.substr(0, slash + 1);
+  } else {
+    dir.clear();
+  }
+  std::ofstream out(dir + "pause_probe.log", std::ios::app);
+  if (!out.is_open()) {
+    return;
+  }
+  const long long lt = musicmod::lastTickMs();
+  out << "now=" << now2 << " lastTick=" << lt
+      << " gap=" << (lt > 0 ? (now2 - lt) : -1)
+      << " paused=" << (gamePausedNow() ? 1 : 0) << "\n";
+}
+
+void HudUi::setWorldParamByRatio(int idx, float t) {
+  t = std::min(1.0f, std::max(0.0f, t));
+  switch (idx) {
+  case 0:
+    // 距离原来 1.5~6，玩家说「多调一点」，放宽到 1~10。
+    mWorldDist = 1.0f + t * 9.0f;
+    break;
+  case 1:
+    mWorldLift = -0.5f + t * 2.0f;
+    break;
+  case 2:
+    mWorldSpreadH = t * 3.0f;
+    break;
+  case 3:
+    mWorldSpreadV = t * 1.5f;
+    break;
+  case 4:
+    mWorldPxSize = 0.004f + t * 0.010f;
+    break;
+  case 5:
+    // 自适应强度：0 等于关，由玩家自己决定跑起来退多远。
+    mWorldAdaptiveStrength = t;
+    mWorldAdaptive = (t > 0.01f);
+    musicmod::setWorldAdaptiveStrength(mWorldAdaptiveStrength);
+    break;
+  default:
+    // 3D 延迟：-500ms（提前）~ +500ms（更晚）
+    mWorldLyricDelayMs = -500.0f + t * 1000.0f;
+    break;
+  }
+  applyWorldLayout();
+}
+
+// 「恢复默认」：直接改内存 + 立刻推给渲染 + 立刻落盘。
+// 这是玩家抱怨「点了什么都不会变」的那个按钮，现在走面板内部，
+// 不经过宿主配置，所以不会再有回放覆盖的问题。
+void HudUi::resetWorldDefaults() {
+  mWorldDist = 3.0f;
+  mWorldLift = 0.42f;
+  mWorldSpreadH = 1.25f;
+  mWorldSpreadV = 0.45f;
+  mWorldPxSize = 0.0075f;
+  mWorldAdaptive = false;
+  mWorldAdaptiveStrength = 0.4f;
+  mWorldLyricDelayMs = 0.0f;
+  mRevealWords = false;
+  musicmod::setWorldRevealWords(false);
+  mWorldThroughWall = false;
+  applyWorldLayout();
+  musicmod::setWorldAdaptive(false);
+  musicmod::setWorldThroughWall(false);
+  saveState();
+  setNoticeLocked("3D歌词已恢复默认", 2500);
+  mDirty = true;
 }
 
 bool HudUi::autoPlayEnabled() {
@@ -2341,6 +2594,27 @@ void HudUi::setListTracks(const std::vector<Track> &tracks) {
 
 int HudUi::currentTab() const { return static_cast<int>(mTab); }
 
+// 进入新世界时把界面状态复位。
+// 面板的页签是常驻内存的，退出存档再进新存档时 so 并不会卸载，
+// 于是「上次停在哪个页」会被带进新存档，表现为第一次打开大面板
+// 总是落在「我的」。这里在检测到进入世界时统一复位。
+void HudUi::resetForNewWorld() {
+  std::lock_guard<std::mutex> lock(mMutex);
+  mFirstExpandPending.store(true);
+  if (mTab != Tab::Recommend || mQueueView != 0 || mFavView != 0 ||
+      mRecTab != 0 || mAlbumView != 0 || mArtistView != 0) {
+    mTab = Tab::Recommend;
+    mQueueView = 0;
+    mFavView = 0;
+    mRecTab = 0;
+    mAlbumView = 0;
+    mArtistView = 0;
+    mTabAnimFrom = 0;
+    mDirty = true;
+    __android_log_print(ANDROID_LOG_INFO, kTag, "进入新世界: 界面状态复位");
+  }
+}
+
 void HudUi::setTrackSelectHandler(std::function<void(int, int)> handler) {
   std::lock_guard<std::mutex> lock(mMutex);
   mTrackSelectHandler = std::move(handler);
@@ -2707,6 +2981,18 @@ std::string HudUi::loginCode() {
 
 void HudUi::setStatePath(const std::string &path) {
   mStatePath = path;
+  // 诊断文件放在状态文件同目录，和 world_mesh.log 一样方便读。
+  if (gMarqueeLog == nullptr && !mStatePath.empty()) {
+    std::string dir = mStatePath;
+    const std::size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos) {
+      dir = dir.substr(0, slash);
+    }
+    gMarqueeLog = std::fopen((dir + "/marquee.log").c_str(), "w");
+    if (gTouchLog == nullptr) {
+      gTouchLog = std::fopen((dir + "/touch.log").c_str(), "w");
+    }
+  }
   loadState();
 }
 
@@ -2750,6 +3036,26 @@ void HudUi::loadState() {
         }
       } else if (key == "panelAlpha") {
         mPanelAlpha = std::min(1.0f, std::max(0.1f, std::stof(value)));
+      } else if (key == "worldDist") {
+        mWorldDist = std::min(10.0f, std::max(1.0f, std::stof(value)));
+      } else if (key == "worldLift") {
+        mWorldLift = std::min(1.5f, std::max(-0.5f, std::stof(value)));
+      } else if (key == "worldSpreadH") {
+        mWorldSpreadH = std::min(3.0f, std::max(0.0f, std::stof(value)));
+      } else if (key == "worldSpreadV") {
+        mWorldSpreadV = std::min(1.5f, std::max(0.0f, std::stof(value)));
+      } else if (key == "pauseOnly") {
+        mPauseOnly = (value == "1");
+      } else if (key == "floatLyric") {
+        mFloatLyric = (value == "1");
+      } else if (key == "floatX") {
+        mFloatX = std::stof(value);
+      } else if (key == "floatY") {
+        mFloatY = std::stof(value);
+      } else if (key == "worldAdaptive") {
+        mWorldAdaptive = (value == "1");
+      } else if (key == "worldPxSize") {
+        mWorldPxSize = std::min(0.014f, std::max(0.004f, std::stof(value)));
       } else if (key == "showCover") {
         mShowCover = (value == "1");
       } else if (key == "showProgress") {
@@ -2772,6 +3078,8 @@ void HudUi::loadState() {
         mAlphaBar = std::stof(value);
       } else if (key == "disableMini") {
         mDisableMini = (value == "1");
+      } else if (key == "floatingLyric") {
+        mShowFloatingLyric = (value == "1");
       } else if (key == "uploadListen") {
         mUploadListen.store(value == "1");
       } else if (key == "prefLevel") {
@@ -2780,6 +3088,22 @@ void HudUi::loadState() {
         if (level >= 0 && level <= 2) {
           mPrefLevel.store(level);
         }
+      } else if (key == "worldThroughWall") {
+        mWorldThroughWall = (value == "1");
+      } else if (key == "worldAdaptiveStrength") {
+        mWorldAdaptiveStrength =
+            std::min(1.0f, std::max(0.0f, std::stof(value)));
+      } else if (key == "revealWords") {
+        mRevealWords = (value == "1");
+      } else if (key == "wordPop") {
+        mWordPop = (value == "1");
+      } else if (key == "charWiggle") {
+        mCharWiggle = (value == "1");
+      } else if (key == "mergeChars") {
+        mMergeChars = (value == "1");
+      } else if (key == "worldLyricDelay") {
+        mWorldLyricDelayMs =
+            std::min(500.0f, std::max(-500.0f, std::stof(value)));
       } else if (key.rfind("prefW", 0) == 0) {
         const int index = std::stoi(key.substr(5));
         const int weight = std::stoi(value);
@@ -2790,15 +3114,27 @@ void HudUi::loadState() {
     } catch (const std::exception &) {
     }
   }
-  // 展开面板会占掉大半屏幕，启动时一律退回中面板，避免挡住游戏自己的按钮。
+  // 展开面板会占掉大半屏幕，启动时一律退回小形态，避免挡住游戏自己的按钮。
+  // 注意要尊重「关闭中面板」：玩家关掉以后就不该再退回中面板，
+  // 否则每次重启都会冒出中面板 —— 这正是「关了还有概率出现」的来源之一。
   if (mMode == Mode::Expanded) {
-    mMode = Mode::Mini;
+    mMode = mDisableMini ? Mode::Bar : Mode::Mini;
     placePanel();
   }
   __android_log_print(ANDROID_LOG_INFO, kTag,
                       "界面位置已恢复: mini=%.0f,%.0f ball=%.0f,%.0f 形态=%d",
                       mMiniX, mMiniY, mBallX, mBallY,
                       static_cast<int>(mMode));
+  // 读档后要把遮挡模式推给世界渲染模块，否则重启后开关显示是开的、
+  // 实际还是被方块挡着。
+  musicmod::setWorldThroughWall(mWorldThroughWall);
+  musicmod::setWorldAdaptiveStrength(mWorldAdaptiveStrength);
+  musicmod::setWorldRevealWords(mRevealWords);
+  musicmod::setWorldWordPop(mWordPop);
+  musicmod::setWorldWiggle(mCharWiggle);
+  musicmod::setWorldMergeChars(mMergeChars);
+  // 开了仅暂停模式时，启动即隐藏面板。
+  mPanelHidden = mPauseOnly;
   mConfigLoadedFromDisk.store(true);
 }
 
@@ -2825,6 +3161,7 @@ void HudUi::saveState() {
     output << "mode=" << static_cast<int>(mMode) << "\n";
     output << "uploadListen=" << (mUploadListen.load() ? 1 : 0) << "\n";
     output << "disableMini=" << (mDisableMini ? 1 : 0) << "\n";
+    output << "floatingLyric=" << (mShowFloatingLyric ? 1 : 0) << "\n";
     output << "panelAlpha=" << mPanelAlpha << "\n";
     output << "alphaMini=" << mAlphaMini << "\n";
     output << "alphaBar=" << mAlphaBar << "\n";
@@ -2832,6 +3169,23 @@ void HudUi::saveState() {
     // 这些开关原来只存在内存里，重启就回默认值。
     // 玩家在模组设置里打开「显示封面」，进游戏却是关的，就是这里没落盘。
     output << "showCover=" << (mShowCover ? 1 : 0) << "\n";
+    output << "worldDist=" << mWorldDist << "\n";
+    output << "worldLift=" << mWorldLift << "\n";
+    output << "worldSpreadH=" << mWorldSpreadH << "\n";
+    output << "worldSpreadV=" << mWorldSpreadV << "\n";
+    output << "worldPxSize=" << mWorldPxSize << "\n";
+    output << "worldAdaptive=" << (mWorldAdaptive ? 1 : 0) << "\n";
+    output << "worldThroughWall=" << (mWorldThroughWall ? 1 : 0) << "\n";
+    output << "worldAdaptiveStrength=" << mWorldAdaptiveStrength << "\n";
+    output << "worldLyricDelay=" << mWorldLyricDelayMs << "\n";
+    output << "revealWords=" << (mRevealWords ? 1 : 0) << "\n";
+    output << "wordPop=" << (mWordPop ? 1 : 0) << "\n";
+    output << "charWiggle=" << (mCharWiggle ? 1 : 0) << "\n";
+    output << "mergeChars=" << (mMergeChars ? 1 : 0) << "\n";
+    output << "pauseOnly=" << (mPauseOnly ? 1 : 0) << "\n";
+    output << "floatLyric=" << (mFloatLyric ? 1 : 0) << "\n";
+    output << "floatX=" << mFloatX << "\n";
+    output << "floatY=" << mFloatY << "\n";
     output << "showProgress=" << (mShowProgress ? 1 : 0) << "\n";
     output << "autoPlay=" << (mAutoPlayOnWorld ? 1 : 0) << "\n";
     output << "english=" << (mEnglish.load() ? 1 : 0) << "\n";
@@ -3066,6 +3420,56 @@ bool HudUi::handleTouch(int action, float x, float y, long long timeMs) {
 
 bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
                               std::function<void()> &deferred) {
+  if (action == 0 && gTouchLog != nullptr) {
+    const long long stamp = nowMs();
+    if (stamp - gTouchLogAt > 250) {
+      gTouchLogAt = stamp;
+      std::fprintf(gTouchLog,
+                   "按下 x=%.0f y=%.0f | 面板 %.0f,%.0f %.0fx%.0f | 屏 %.0fx%.0f"
+                   " | tab=%d 模式=%d 队列=%d 输入=%d 歌手=%d 专辑=%d\n",
+                   x, y, mTargetX, mTargetY, mTargetW, mTargetH, mScreenW,
+                   mScreenH, static_cast<int>(mTab), static_cast<int>(mMode),
+                   mQueueView, mInputActive ? 1 : 0, mArtistView, mAlbumView);
+      std::fflush(gTouchLog);
+    }
+  }
+  // 头像放大层优先：显示期间任何一次按下都先缩回，不穿透到下面的控件。
+  if (mAvatarZoomOn || mAvatarZoomT > 0.5f) {
+    if (action == 0) {
+      mAvatarZoomOn = false;
+      mAvatarZoomFrom = mAvatarZoomT;
+      mAvatarZoomAtMs = nowMs();
+      mDirty = true;
+      return true;
+    }
+  }
+  // 「我的」页头像：点一下放大。热区由绘制侧记录，坐标与画面完全同源。
+  if (action == 0 && mMineAvatarS > 0.0f && x >= mMineAvatarX - 6.0f &&
+      x <= mMineAvatarX + mMineAvatarS + 6.0f && y >= mMineAvatarY - 6.0f &&
+      y <= mMineAvatarY + mMineAvatarS + 6.0f) {
+    mAvatarZoomOn = true;
+    mAvatarZoomFrom = mAvatarZoomT;
+    mAvatarZoomAtMs = nowMs();
+    mDirty = true;
+    return true;
+  }
+  // 左下角显隐按钮：只在「仅暂停页模式」下存在。
+  if (mPauseBtnShown && mPauseBtnW > 0.0f && action == 0 &&
+      x >= mPauseBtnX && x <= mPauseBtnX + mPauseBtnW && y >= mPauseBtnY &&
+      y <= mPauseBtnY + mPauseBtnH) {
+    mPanelHidden = !mPanelHidden;
+    if (!mPanelHidden) {
+      mMode = Mode::Expanded;
+      placePanel();
+    }
+    mDirty = true;
+    mPressRectX = mPauseBtnX;
+    mPressRectY = mPauseBtnY;
+    mPressRectW = mPauseBtnW;
+    mPressRectH = mPauseBtnH;
+    mPressedUntil = timeMs + 140;
+    return true;
+  }
   // 退出登录确认框：显示期间独占所有触摸事件（按下/移动/抬起都吃掉），
   // 既避免误点别的控件，也避免事件漏给游戏点到它自己的按钮。
   if (mLogoutConfirm) {
@@ -3098,6 +3502,62 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     }
     return true;
   }
+  // 悬浮歌词：长按可以拖到任意位置。它浮在最上层，优先于面板判定。
+  if (mFloatLyric) {
+    const float fx = (mFloatX < 0.0f) ? (mScreenW * 0.5f) : mFloatX;
+    const float fy = (mFloatY < 0.0f) ? (mScreenH * 0.14f) : mFloatY;
+    const float hitHalfW = std::max(220.0f, mScreenW * 0.42f);
+    if (action == 0 && x >= fx - hitHalfW && x <= fx + hitHalfW &&
+        y >= fy - 52.0f && y <= fy + 52.0f) {
+      mFloatDragging = true;
+      mFloatGrabDx = fx - x;
+      mFloatGrabDy = fy - y;
+      return true;
+    }
+    // 注意 action 语义：0=按下 2=移动 1=抬手 3=取消。
+    // 之前把 1 当移动、2 当抬手，写成反的：拖不动，抬手反而跳一下。
+    if (action == 2 && mFloatDragging) {
+      mFloatX = std::min(mScreenW - 30.0f, std::max(30.0f, x + mFloatGrabDx));
+      mFloatY = std::min(mScreenH - 30.0f, std::max(30.0f, y + mFloatGrabDy));
+      mDirty = true;
+      return true;
+    }
+    if ((action == 1 || action == 3) && mFloatDragging) {
+      mFloatDragging = false;
+      saveState();
+      mDirty = true;
+      return true;
+    }
+  }
+
+  // 「仅暂停页模式」：面板隐藏期间连触摸都不接，事件还给游戏。
+  // 隐藏状态由左下角按钮切换，不再依赖任何游戏状态检测。
+  if (mPauseOnly && mPanelHidden) {
+    return false;
+  }
+
+  // 小面板防误触：一次只认一个按键。
+  // 首指按下后，其余手指的按下全部吃掉，不传给游戏也不触发别的按钮。
+  // 按键本来就点不到、只是容易误触，所以宁可吃掉也不要放过去。
+  if (action == 0) {
+    if (mPressedAction != 0) {
+      if (timeMs - mPressDownMs < 2000) {
+        return true;
+      }
+      // 按下超时：认为抬起事件丢了，把这一路的状态整套收干净，
+      // 只清 mPressedAction 会留下卡住的高亮和拖动状态。
+      mPressedAction = 0;
+      mPressedUntil = 0;
+      mPressRectW = 0.0f;
+      mAlphaDragIdx = -1;
+      mDrag = Drag::None;
+      mTracking = false;
+      mBallGhostActive = false;
+      mBarTapCandidate = false;
+    }
+    mPressDownMs = timeMs;
+  }
+
   if (action == 0) {
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "触摸按下 %.0f,%.0f 相对面板=%.0f,%.0f 形态=%d "
@@ -3118,10 +3578,13 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     if (!inPanelArea(x, y)) {
       return false;
     }
-    // 动画期间命中区域与画面不一致，这一帧不处理。
-    // 已确认落在面板内，必须消费掉，否则事件链会被游戏接走。
+    // 面板正在移动/缩放：这一刻画面位置才刚变，按钮命中位置还没跟上，
+    // 处理任何点击都可能点错东西。所以这一帧不处理。
+    // 但不能「吞掉」—— 吞了却不响应，就是玩家说的「有个看不见的面板，
+    // 点不了也关不掉」。这里把事件还给游戏：此时 mTracking 还没置位，
+    // 整条事件链都归游戏，不会出现抬指丢失、状态卡住。
     if (mAnimating) {
-      return true;
+      return false;
     }
     // 每次按下先清掉上一次的阴影矩形，避免没设置矩形的按钮沿用旧位置。
     mPressRectW = 0.0f;
@@ -3288,7 +3751,62 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     // 我的：推荐偏好与退出登录。
     // 注意：这里不能加 mLoggedIn 前置条件。绘制侧（我的页）不要求登录，
     // 若点击侧要求，未登录时控件看得见却点不动，透明度与主题都调不了。
-    if (mTab == Tab::Mine && mQueueView == 0) {
+    // 必须限定 Expanded：这一段的所有控件坐标都是按大面板布局硬编码的
+    //（mTargetX + 24 那一套）。中面板、单行条进来会命中「看不见的按钮」，
+    // 而且命中就 return true，把中面板自己的放大键整块吞掉，
+    // 表现就是「换成中面板后打不开大面板」「单行条后连中面板都进不去」。
+    if (mMode == Mode::Expanded && mTab == Tab::Mine && mQueueView == 0) {
+      // 3D 歌词设置卡片盖在最上层：先判它的命中，卡片之外的一律吃掉，
+      // 否则点空白处会穿透到下面的按钮上。
+      if (m3DSettingsOpen) {
+        if (m3DSliderW > 0.0f) {
+          for (int i = 0; i < 7; ++i) {
+            const float ry = m3DRowY[i];
+            if (ry <= 0.0f) {
+              continue;
+            }
+            if (y >= ry - 20.0f && y <= ry + 20.0f &&
+                x >= m3DSliderX - 24.0f &&
+                x <= m3DSliderX + m3DSliderW + 24.0f) {
+              const float t =
+                  std::min(1.0f, std::max(0.0f, (x - m3DSliderX) / m3DSliderW));
+              setWorldParamByRatio(i, t);
+              mDrag = Drag::WorldSlider;
+              m3DDragIdx = i;
+              mTracking = true;
+              mMoved = true;  // 吞掉抬手，避免抬手再判别的按钮
+              mDirty = true;
+              return true;
+            }
+          }
+        }
+        if (m3DWallY > 0.0f &&
+            insideButton(x, y, m3DCardX + 40.0f, m3DWallY, 300.0f, 48.0f,
+                         4.0f, 8.0f)) {
+          mWorldThroughWall = !mWorldThroughWall;
+          musicmod::setWorldThroughWall(mWorldThroughWall);
+          setNoticeLocked(mWorldThroughWall ? "歌词穿墙可见"
+                                            : "歌词会被方块遮挡",
+                          2000);
+          deferred = [this] { saveState(); };
+          mDirty = true;
+          return true;
+        }
+        if (m3DResetY > 0.0f &&
+            insideButton(x, y, m3DCardX + 40.0f, m3DResetY, 300.0f, 48.0f,
+                         4.0f, 8.0f)) {
+          resetWorldDefaults();
+          return true;
+        }
+        if (m3DCloseY > 0.0f &&
+            insideButton(x, y, m3DCardX + 40.0f, m3DCloseY, 300.0f, 48.0f,
+                         4.0f, 8.0f)) {
+          m3DSettingsOpen = false;
+          mDirty = true;
+          return true;
+        }
+        return true;  // 卡片外：吃掉，不穿透
+      }
       // 三形态独立的透明度：改成滑块，按下即定位、可连续拖动。
       // 坐标全部来自绘制侧写入的 mAlphaRowY / mAlphaSliderX/W，
       // 不再两边各写一套硬编码（历史上因此多次「看得见点不到」）。
@@ -3376,6 +3894,119 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
         mDirty = true;
         return true;
       }
+      if (mMineWorld3DY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMineWorld3DY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mShowFloatingLyric = !mShowFloatingLyric;
+        setNoticeLocked(mShowFloatingLyric ? "已开启世界内3D歌词"
+                                           : "已关闭世界内3D歌词",
+                        2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMineWorld3DY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMineScreenY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMineScreenY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mFloatLyric = !mFloatLyric;
+        if (!mFloatLyric) {
+          mFloatDragging = false;
+          mFloatShown.clear();
+        }
+        setNoticeLocked(mFloatLyric ? "已开启屏幕悬浮歌词"
+                                    : "已关闭屏幕悬浮歌词",
+                        2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMineScreenY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMineRevealY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMineRevealY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mRevealWords = !mRevealWords;
+        musicmod::setWorldRevealWords(mRevealWords);
+        setNoticeLocked(mRevealWords ? "已开启逐词显示"
+                                     : "已关闭逐词显示",
+                        2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMineRevealY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMineMergeY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMineMergeY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mMergeChars = !mMergeChars;
+        musicmod::setWorldMergeChars(mMergeChars);
+        setNoticeLocked(mMergeChars ? "已开启相邻字合并"
+                                    : "已关闭相邻字合并",
+                        2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMineMergeY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMinePopY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMinePopY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mWordPop = !mWordPop;
+        musicmod::setWorldWordPop(mWordPop);
+        setNoticeLocked(mWordPop ? "已开启弹出特效" : "已关闭弹出特效", 2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMinePopY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMineWiggleY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMineWiggleY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        mCharWiggle = !mCharWiggle;
+        musicmod::setWorldWiggle(mCharWiggle);
+        setNoticeLocked(mCharWiggle ? "已开启抖动" : "已关闭抖动", 2000);
+        deferred = [this] { saveState(); };
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMineWiggleY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
+      if (mMine3DBtnY > 0.0f &&
+          insideButton(x, y, mTargetX + 24.0f, mMine3DBtnY, 300.0f, 48.0f,
+                       4.0f, 8.0f)) {
+        m3DSettingsOpen = true;
+        setNoticeLocked("拖动滑块立刻生效", 1600);
+        mPressRectX = mTargetX + 24.0f;
+        mPressRectY = mMine3DBtnY;
+        mPressRectW = 300.0f;
+        mPressRectH = 48.0f;
+        mPressedUntil = nowMs() + 140;
+        mDirty = true;
+        return true;
+      }
       if (mMineVipY > 0.0f &&
           insideButton(x, y, mTargetX + 240.0f, mMineVipY, 200.0f, 52.0f,
                        6.0f, 8.0f)) {
@@ -3399,6 +4030,17 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
         deferred = [this] { requestLogout(); };
         return true;
       }
+        // 空白处按下就进入左栏滚动。放在所有按钮判定之后，
+        // 这样按到按钮优先响应按钮，只有按到空白才开始滚。
+        if (mMineMaxScroll > 0.0f && y > mMineListTop - 8.0f &&
+            y < mMineListBottom) {
+          mDrag = Drag::MineScroll;
+          // 必须置位：移动事件在 Drag 分发之前有 if (!mTracking) return false，
+          // 不置这一行，拖动分支一次都进不来（进度条当初也是这个原因）。
+          mTracking = true;
+          mMineGrabY = y;
+          return true;
+        }
     }
     if (mMode == Mode::Bar) {
       // 单行迷你条：[歌名（可拖动）] [上曲] [暂停] [下曲] [放大]
@@ -3435,7 +4077,9 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
       const float nextX = heartX - gap - btnW;
       const float playX = nextX - gap - playW;
       const float prevX = playX - gap - btnW;
-      const float titleW = std::max(60.0f, prevX - padL - 10.0f);
+      // 再留 22px 余量：滚动末字的字形宽度有估算误差，
+    // 只留 10px 会探到上曲按钮上，看起来就是字压在按钮底下。
+    const float titleW = std::max(60.0f, prevX - padL - 22.0f);
 
       if (insideButton(x, y, expandX, cyMid - expandW * 0.5f, expandW,
                        expandW, 4.0f, 8.0f)) {
@@ -3547,6 +4191,12 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
         // 上一版脚本把这里误改成了 Mode::Mini，等于切到自己，所以点不动。
         if (mMode != Mode::Expanded) {
           mMode = Mode::Expanded;
+          if (mFirstExpandPending.exchange(false)) {
+            mTab = Tab::Recommend;
+            mQueueView = 0;
+            mFavView = 0;
+            mDirty = true;
+          }
           placePanel();
         }
         return true;
@@ -3660,6 +4310,10 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
         insideRect(x, y, barX, barY - 28.0f, barW, 60.0f) &&
         mDurationMs > 0) {
       mDrag = Drag::Progress;
+      // 必须置位：移动事件在分发前面就有一道 `if (!mTracking) return false`，
+      // 而进度条的拖动处理在那道门之后。不置位的话每次移动都被挡住，
+      // 表现就是「进度条按得下、拖不动」。
+      mTracking = true;
       const float ratio = std::min(1.0f, std::max(0.0f, (x - barX) / barW));
       mDragSeekMs = static_cast<long long>(mDurationMs * ratio);
       mPositionMs = mDragSeekMs;
@@ -3718,6 +4372,15 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
       mDirty = true;
       return true;
     }
+    // 3D 歌词滑块拖动：实时改值并立刻推给世界渲染。
+    // 落盘交给抬手路径统一做，拖动中每帧写文件没必要。
+    if (mDrag == Drag::WorldSlider && m3DDragIdx >= 0 && m3DSliderW > 0.0f) {
+      const float ratio =
+          std::min(1.0f, std::max(0.0f, (x - m3DSliderX) / m3DSliderW));
+      setWorldParamByRatio(m3DDragIdx, ratio);
+      mDirty = true;
+      return true;
+    }
     // 音量拖动：实时跟随手指，不改变其它拖动状态。
     if (mDrag == Drag::Volume) {
       const float top = mVolBarY + 8.0f;
@@ -3738,6 +4401,25 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
       }
     }
 
+    if (mDrag == Drag::MineScroll) {
+      // 只在「我的」页处理：抬手事件可能丢，mDrag 会一直挂着，
+      // 不设这个条件的话，回到播放页拖进度条会被这里当成滚动吃掉。
+      if (!(mTab == Tab::Mine && mQueueView == 0)) {
+        mDrag = Drag::None;
+        return false;
+      }
+      // 手指下移 → 内容跟着下移，也就是 scroll 减小
+      mMineScroll -= (y - mMineGrabY);
+      if (mMineScroll < 0.0f) {
+        mMineScroll = 0.0f;
+      }
+      if (mMineScroll > mMineMaxScroll) {
+        mMineScroll = mMineMaxScroll;
+      }
+      mMineGrabY = y;
+      mDirty = true;
+      return true;
+    }
     if (mDrag == Drag::List) {
       // 行高必须和绘制侧一致：绘制用 max(54, 40*字号)，
       // 这里原来写死 54，字号 >1.35 时两者不同，滚动位移与实际
@@ -3862,6 +4544,7 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
   mPressedUntil = 0;
   mPressRectW = 0.0f;
   mAlphaDragIdx = -1;
+  m3DDragIdx = -1;
   mDirty = true;
   saveState();
 
@@ -3895,20 +4578,34 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     return true;
   }
   if (barTap) {
-    mMode = Mode::Mini;
+    // 同上：关掉中面板后，点单行条要直接展开成大面板，不能拐回中面板。
+    mMode = mDisableMini ? Mode::Expanded : Mode::Mini;
     placePanel();
     return true;
   }
-  // 允许 20 像素以内的手指漂移仍算「点击」。
-  // 原来 8 像素就判成拖动直接 return，而大面板的子页签判定、列表行判定
-  // 都在这句之后，于是「看着点中了却没反应」。屏幕越往下越难够到，
-  // 漂移越大，表现就是「越靠下的行越点不动」。
-  const bool stableTap = std::fabs(x - mDownX) < 20.0f &&
-                         std::fabs(y - mDownY) < 20.0f;
+  // 点击容差。这里和「移动阶段 8px 置 mMoved」是两套阈值：
+  // 8~20px 之间处于既算移动又算点击的模糊带，超过 20px 这一次点击就丢。
+  // 右侧那排图标键只有 44~48px 宽，偏 20px 就出界，所以先坏的是右边；
+  // 左侧列表整行 540 宽、行高 54，同样的偏差仍在行内，看起来「左边是好的」。
+  // 提到 36px：既覆盖手机横屏伸手按右侧的常见漂移，也远小于真正的拖动位移。
+  const bool stableTap = std::fabs(x - mDownX) < 36.0f &&
+                         std::fabs(y - mDownY) < 36.0f;
   if (moved && !stableTap) {
+    if (gTouchLog != nullptr) {
+      std::fprintf(gTouchLog,
+                   "丢弃(漂移过大) x=%.0f y=%.0f 按下=%.0f,%.0f 漂移=%.0f,%.0f\n",
+                   x, y, mDownX, mDownY, x - mDownX, y - mDownY);
+      std::fflush(gTouchLog);
+    }
     return true;
   }
-  if (timeMs - mDownTimeMs > 700) {
+  // 700ms 太紧：手机点小图标按 600~800ms 很常见，一超就被整下丢掉。
+  if (timeMs - mDownTimeMs > 1600) {
+    if (gTouchLog != nullptr) {
+      std::fprintf(gTouchLog, "丢弃(按压过久) x=%.0f y=%.0f 按住=%lldms\n", x, y,
+                   timeMs - mDownTimeMs);
+      std::fflush(gTouchLog);
+    }
     return true;
   }
 
@@ -3916,6 +4613,12 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     const float cx = mTargetX + mTargetW - 40.0f;
     if (insideButton(x, y, cx - 26.0f, mTargetY + 8.0f, 52.0f, 48.0f, 10.0f, 2.0f)) {
       mMode = Mode::Expanded;
+      if (mFirstExpandPending.exchange(false)) {
+        mTab = Tab::Recommend;
+        mQueueView = 0;
+        mFavView = 0;
+        mDirty = true;
+      }
       placePanel();
       return true;
     }
@@ -3993,19 +4696,9 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     setNoticeLocked("请选择登录方式", 2000);
     return true;
   }
-  // 已登录：右上角是圆形头像，热区必须与绘制侧的 w-180 起 48x48 对齐。
-  // 单独写一个分支，不再和登录按钮共用一个矩形：两者位置不同，
-  // 共用会出现「看得见点不到」或者「点到旁边的关闭按钮」。
-  if (mLoggedIn &&
-      insideButton(x, y, mTargetX + mTargetW - 184.0f, mTargetY + 4.0f,
-                   56.0f, 56.0f, 6.0f, 8.0f)) {
-    __android_log_print(ANDROID_LOG_INFO, kTag, "点击头像入口");
-    mLoginPage = true;
-    mSmsMode = false;
-    mDirty = true;
-    return true;
-  }
-
+  // 右上角头像入口已删除（绘制与触摸一起）。
+  // 原热区在 mTargetX + mTargetW - 184 起 56x56，点击只是把 mLoginPage 打开，
+  // 与「我的」页重复，用户要求去掉。
 // 大面板的播放模式与收藏键。
   // 位置必须与绘制侧一致：infoX = mTargetX + 620 + coverShift。
   // 这两个键在三大件的左右各 62px 处，三大件本身没有独立分支
@@ -4020,6 +4713,10 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     // 热区 48x56 以该中心对齐，上下各留 28，不会有点不到的死区。
     if (insideButton(x, y, baseX + 206.0f, btnY2 - 28.0f, 48.0f, 56.0f, 2.0f,
                      4.0f)) {
+      if (gTouchLog != nullptr) {
+        std::fprintf(gTouchLog, "命中 播放模式 x=%.0f y=%.0f\n", x, y);
+        std::fflush(gTouchLog);
+      }
       if (mEngine != nullptr) {
         mEngine->cyclePlayMode();
         setNoticeLocked(
@@ -4037,12 +4734,20 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     // 三条杠：播放队列侧栏（infoX + 390）。
     if (insideButton(x, y, baseX + 366.0f, btnY2 - 28.0f, 48.0f, 56.0f, 2.0f,
                      4.0f)) {
+      if (gTouchLog != nullptr) {
+        std::fprintf(gTouchLog, "命中 播放队列 x=%.0f y=%.0f\n", x, y);
+        std::fflush(gTouchLog);
+      }
       toggleQueueViewLocked();
       return true;
     }
     // 收藏键：infoX + 310（播放方式右边一格）。
     if (insideButton(x, y, baseX + 288.0f, btnY2 - 22.0f, 44.0f, 44.0f, 2.0f,
                      4.0f)) {
+      if (gTouchLog != nullptr) {
+        std::fprintf(gTouchLog, "命中 收藏 x=%.0f y=%.0f\n", x, y);
+        std::fflush(gTouchLog);
+      }
       deferred = [this] { toggleFavoriteOnCurrent(); };
       mDirty = true;
       return true;
@@ -4082,7 +4787,9 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     mDirty = true;
     return true;
   }
-  if (mTab == Tab::Search && mAlbumView == 0 && mQueueView == 0 &&
+  // 歌手详情页没有搜索框：输入框热区必须排除，否则它盖住返回键。
+  if (mTab == Tab::Search && mAlbumView == 0 && mArtistView == 0 &&
+      mQueueView == 0 &&
       insideButton(x, y, listLeft, inputY, 540.0f - 74.0f, 40.0f, 4.0f, 12.0f)) {
     __android_log_print(ANDROID_LOG_INFO, kTag,
                         "点击输入框: 键盘回调=%d 文本回调=%d",
@@ -4097,8 +4804,30 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     setNoticeLocked("输入完成后点确定", 2500);
     return true;
   }
-  if (mTab == Tab::Search && mQueueView == 0 &&
+  if (mTab == Tab::Search && mQueueView == 0 && mArtistView == 0 &&
+      mAlbumView == 0 &&
       insideButton(x, y, listLeft + 540.0f - 66.0f, inputY, 66.0f, 40.0f, 4.0f, 12.0f)) {
+    if (mInputText.empty()) {
+      // 输入框是空的：点确定等于「清空搜索」，回到干净状态。
+      // 原来无条件提交空串，main 侧把空串当无效查询直接忽略，
+      // 于是界面上还留着上一次的结果，看起来像没反应。
+      mSearchSubmit.store(0);
+      mPendingSearchText.clear();
+      mShownTracks.clear();
+      mTrackCount = 0;
+      mSearchAlbums.clear();
+      mSearchArtists.clear();
+      mSearchKind = 0;
+      mArtistView = 0;
+      mAlbumView = 0;
+      mQueueView = 0;
+      mListScroll = 0.0f;
+      mInputActive = false;
+      mWantKeyboard.store(0);
+      setNoticeLocked("已清空搜索", 1500);
+      mDirty = true;
+      return true;
+    }
     mPendingSearchText = mInputText;
     mSearchSubmit.store(1);
     return true;
@@ -4466,6 +5195,17 @@ const float listX = mTargetX + 24.0f;
       return true;
     }
   }
+  // 落到这里说明按在面板里的某个位置，但下面所有控件都没认领。
+  // 这正是「看着有按钮、点了没反应」的样子，把落点记下来。
+  if (action == 0 && gTouchLog != nullptr && inPanelArea(x, y)) {
+    std::fprintf(gTouchLog,
+                 "未命中 x=%.0f y=%.0f | 面板 %.0f,%.0f %.0fx%.0f | tab=%d"
+                 " 模式=%d 队列=%d 歌手=%d 专辑=%d\n",
+                 x, y, mTargetX, mTargetY, mTargetW, mTargetH,
+                 static_cast<int>(mTab), static_cast<int>(mMode), mQueueView,
+                 mArtistView, mAlbumView);
+    std::fflush(gTouchLog);
+  }
   // 面板内的空白处仍然消费：否则点在面板上的空白会漏给游戏，视角跟着转。
   return inPanelArea(x, y);
 }
@@ -4580,6 +5320,8 @@ bool HudUi::submit() {
   }
   // 底之后的所有图元都属于「内容」，切页时只对内容做淡入与滑入，
   // 避免连底板一起淡出，看上去像闪一下。
+  // 头像热区每帧重置：不在「我的」页时不能被点到。
+  mMineAvatarS = 0.0f;
   const std::size_t contentFrom = out.size();
   if (mMode == Mode::Bar) {
     gDbgSec = "bar";
@@ -4603,13 +5345,63 @@ bool HudUi::submit() {
     const float nextX = heartX - gap - btnW;
     const float playX = nextX - gap - playW;
     const float prevX = playX - gap - btnW;
-    const float titleW = std::max(60.0f, prevX - padL - 10.0f);
+    // 宽度必须用相对量。原来写的是 prevX - padL - 22，
+    // 而 prevX 是绝对坐标（x + w - 230），减出来等于把面板的 x
+    // 也当成了宽度的一部分：x=977、w=520 时算得 1233，面板才 520 宽。
+    // 后果有两个：文字一路压到按钮上；窗口大到永远装得下，等于不滚。
+    const float titleW = std::max(60.0f, w - 264.0f);
     const float titleSize = 19.0f * mFontScale;
 
     // 歌名：超出宽度自动滚动。
-    marqueeFit(out, x + padL, cyMid - titleSize * 0.5f, titleSize, titleW,
-               mTitle.empty() ? std::string("未在播放") : mTitle, kTextMain,
-               nowMs());
+    // 单行条可用宽度小、字号小，估算误差占比更大，余量单独放大到 35%，
+    // 否则日文/符号标题会被判定成「放得下」而直接截断、永不滚动。
+    // 单行条可用宽度小，而 estimateTextWidth 对日文/符号估得偏小，
+    // 靠"估算是否溢出"永远判不准。这里改成按字符数判断：
+    // 超过 12 个字符就当长标题走滚动路径（路径内部会逐字裁剪，不会越界）。
+    {
+      const std::string tref = mTitle.empty() ? std::string("未在播放") : mTitle;
+      std::size_t glyphs = 0;
+      for (std::size_t k = 0; k < tref.size();) {
+        const unsigned char cc = static_cast<unsigned char>(tref[k]);
+        std::size_t st = 1;
+        if ((cc & 0xE0) == 0xC0) {
+          st = 2;
+        } else if ((cc & 0xF0) == 0xE0) {
+          st = 3;
+        } else if ((cc & 0xF8) == 0xF0) {
+          st = 4;
+        }
+        ++glyphs;
+        k += st;
+      }
+      // 以前这里写的是「字符数 > 12 就强制滚动」：
+      // guard=999 会让 marqueeFit 跳过「放得下就不动」的判断，
+      // 于是短标题也被当成溢出，两遍文字并排画出来，
+      // 屏幕上就成了同一句歌名出现两次（甚至和上面的大标题一起四次）。
+      // 改成正常的溢出判断，放得下就不滚。
+      (void)glyphs;
+      // 注意：这个值会作为实参覆盖 marqueeFit 的默认 guard，
+      // 所以改默认参数是没用的，必须改这里。
+      // 1.15 实测挡不住日文字宽的低估（实际比估算宽 35%），提到 1.5。
+      const float barGuard = 1.5f;
+      // 每 3 秒记一次：可用宽度小于 6 说明布局把标题挤没了，
+      // 字符数很少说明本来就放得下、不滚是正常的。
+      // 日志走文件：logcat 抓不到游戏进程输出，之前几版写的都是空话。
+      static long long sLastBarLog = 0;
+      const long long barLogNow = nowMs();
+      if (barLogNow - sLastBarLog > 2000) {
+        sLastBarLog = barLogNow;
+        if (gMarqueeLog != nullptr) {
+          std::fprintf(gMarqueeLog,
+                       "bar-title size=%.1f width=%.0f n=%zu w=%.0f mode=%d\n",
+                       titleSize, titleW, glyphs, mPanelW,
+                       static_cast<int>(mMode));
+          std::fflush(gMarqueeLog);
+        }
+      }
+      marqueeFit(out, x + padL, cyMid - titleSize * 0.5f, titleSize, titleW,
+                 tref, kTextMain, nowMs(), barGuard, true);
+    }
 
     // 单行条不放播放顺序按钮：它只在大面板里出现。
     // 上曲
@@ -4677,9 +5469,15 @@ bool HudUi::submit() {
     }
 
     const float miniTitleSize = 27.0f * mFontScale;
-    marqueeFit(out, x + 18.0f, y + 16.0f, miniTitleSize, w - 78.0f, mTitle,
-               kTextMain, nowMs());
-    text(out, x + 18.0f, y + 50.0f, 18.0f * mFontScale, kTextDim, mArtist);
+    // 标题可用宽度必须扣掉右侧封面，不能写死 78：
+    // 开封面时封面占 x+w-coverW-10 起共 coverW 宽，
+    // 只扣 78 会让长标题直接压到封面上。
+    const float miniTitleW = std::max(60.0f, w - coverW - 40.0f);
+    marqueeFit(out, x + 18.0f, y + 16.0f, miniTitleSize, miniTitleW, mTitle,
+               kTextMain, nowMs(), 1.25f, true);
+    // 艺人名同样走窗口裁剪：多位歌手的名串很长，裸 text() 会压到封面上。
+    marqueeFit(out, x + 18.0f, y + 50.0f, 18.0f * mFontScale, miniTitleW,
+               mArtist, kTextDim, nowMs());
 
     if (mShowProgress) {
       const float barX = x + 18.0f;
@@ -4808,30 +5606,10 @@ bool HudUi::submit() {
                              : std::to_string(mTrackCount) + " 首收藏"))
                : std::to_string(mTrackCount) + " 首曲目");
     }
-    if (mLoggedIn) {
-      // 已登录：右上角画圆形头像。
-      // 位置从 w-132 再往左挪一个按钮位（48 + 12），和关闭按钮拉开，
-      // 两个热区不再互相挨着，点错的概率明显下降。
-      const float ax = x + w - 180.0f;
-      const float ay = y + 8.0f;
-      // 先画略大的强调色圆、再画内圆，形成 2px 描边。
-      // 头像图本身四角是全透明的，底下必须有底色，否则会露出面板背景，
-      // 看起来像「头像缺了一块」。
-      circleFill(out, ax + 24.0f, ay + 24.0f, 52.0f, kAccent);
-      circleFill(out, ax + 24.0f, ay + 24.0f, 48.0f, 0xFF3C5170);
-      if (mAvatarReady) {
-        // 圆形裁切过的真实头像，左上角与圆形底色完全对齐。
-        image(out, ax, ay, 48.0f, 48.0f, avatarId().c_str());
-      } else {
-        // 还没拿到头像：先画中性人形图标，不显示任何字符。
-        // 以前这里是昵称首字符，账号 id 是数字时就显示成一个莫名其妙的
-        // 「二」，玩家以为是 bug。人形图标不会被误读成状态或数量。
-        circleFill(out, ax + 24.0f, ay + 17.0f, 15.0f, 0xFFDCE6F2);
-        roundRect(out, ax + 12.0f, ay + 29.0f, 24.0f, 13.0f, 6.5f,
-                  0xFFDCE6F2);
-      }
-    } else {
-      // 登录按钮必须有底色和边框，深色背景上不能只画暗字。
+    if (!mLoggedIn) {
+      // 未登录才画登录按钮。
+      // 已登录时右上角留白：头像已移到「我的」页标题右侧，
+      // 原来那个头像点击只是打开账号页，等于重复入口，用户要求删掉。
       rect(out, x + w - 200.0f, y + 10.0f, 86.0f, 44.0f, 0xFF2E3B4E);
       rect(out, x + w - 200.0f, y + 10.0f, 86.0f, 2.0f, kAccent);
       text(out, x + w - 182.0f, y + 22.0f, 18.0f * mFontScale, kAccent,
@@ -5395,7 +6173,9 @@ bool HudUi::submit() {
                  listW - 122.0f, mAlbumOpenName, kTextDim, nowMs());
     }
     // 搜索输入框与确定键只在搜索页、且不在专辑层/队列侧栏时绘制。
-    if (mTab == Tab::Search && mAlbumView == 0 && mQueueView == 0) {
+    // 歌手详情页不画搜索框：它会和返回键重叠，也会让人误以为能在这里搜。
+    if (mTab == Tab::Search && mAlbumView == 0 && mArtistView == 0 &&
+        mQueueView == 0) {
     // 输入槽做成内凹：上面一条暗线、下面一条亮线，配上不透明的深色底。
     rect(out, listX, inputY, listW - 74.0f, 40.0f,
          mInputActive ? kFieldActive : kFieldBg);
@@ -5449,7 +6229,10 @@ bool HudUi::submit() {
     }
 
     // 歌手页页头。左侧返回键用和收藏页第二层相同的位置语言。
-    if (mArtistView == 1) {
+    // 队列视图必须整块接管这块区域：原来这里只判断 mArtistView，
+    // 于是在歌手页打开播放列表时，返回键、歌手名、子标签、
+    // 排序胶囊全都还画着，看起来就是「播放列表没盖全、返回还在上面」。
+    if (mArtistView == 1 && mQueueView == 0) {
       const float backX = listX;
       const float backY = y + 70.0f;
       rect(out, backX, backY, 96.0f, 28.0f, 0x33FFFFFF);
@@ -5554,13 +6337,17 @@ bool HudUi::submit() {
       // 在半透明面板上会叠成明显的脏边，玩家反馈"封面有描边"。
       const float expTitleSize = 30.0f * mFontScale;
       marqueeFit(out, infoX, y + 100.0f, expTitleSize,
-                 x + w - infoX - 10.0f, mTitle, kTextMain, nowMs());
-      text(out, infoX, y + 144.0f, 19.0f * mFontScale, kTextDim, mArtist);
+                 x + w - infoX - 10.0f, mTitle, kTextMain, nowMs(), 1.25f,
+                 true);
+      marqueeFit(out, infoX, y + 144.0f, 19.0f * mFontScale,
+                 x + w - infoX - 10.0f, mArtist, kTextDim, nowMs());
     } else {
       const float expTitleSize2 = 32.0f * mFontScale;
       marqueeFit(out, infoX, y + 96.0f, expTitleSize2,
-                 x + w - infoX - 10.0f, mTitle, kTextMain, nowMs());
-      text(out, infoX, y + 142.0f, 20.0f * mFontScale, kTextDim, mArtist);
+                 x + w - infoX - 10.0f, mTitle, kTextMain, nowMs(), 1.25f,
+                 true);
+      marqueeFit(out, infoX, y + 142.0f, 20.0f * mFontScale,
+                 x + w - infoX - 10.0f, mArtist, kTextDim, nowMs());
     }
 
     if (mShowProgress) {
@@ -5971,6 +6758,30 @@ bool HudUi::submit() {
       // 标题
       text(out, padX, cursor, 26.0f * mFontScale, kTextMain,
            tr("我的", "Mine"));
+      // 头像：从大面板右上角挪到这里，紧跟在「我的」右侧。
+      // 点一下放大，点别处缩回，动画在绘制侧按时间推进。
+      {
+        const float mineTitleW =
+            estimateTextWidth(tr("我的", "Mine"), 26.0f * mFontScale);
+        const float avS = 40.0f;
+        const float avx = padX + mineTitleW + 14.0f;
+        const float avy = cursor - 4.0f;
+        mMineAvatarX = avx;
+        mMineAvatarY = avy;
+        mMineAvatarS = avS;
+        circleFill(out, avx + avS * 0.5f, avy + avS * 0.5f, avS * 0.5f + 3.0f,
+                   kAccent);
+        circleFill(out, avx + avS * 0.5f, avy + avS * 0.5f, avS * 0.5f,
+                   0xFF3C5170);
+        if (mAvatarReady) {
+          image(out, avx, avy, avS, avS, avatarId().c_str());
+        } else {
+          circleFill(out, avx + avS * 0.5f, avy + avS * 0.32f, 7.0f,
+                     0xFFDCE6F2);
+          roundRect(out, avx + avS * 0.26f, avy + avS * 0.56f, avS * 0.48f,
+                    avS * 0.26f, 6.0f, 0xFFDCE6F2);
+        }
+      }
       cursor += 26.0f * mFontScale + 8.0f;
       // 副标题
       text(out, padX, cursor, 14.0f * mFontScale, kTextDim,
@@ -5983,12 +6794,26 @@ bool HudUi::submit() {
                      : std::string("未登录"));
       cursor += 20.0f * mFontScale + 20.0f;
 
+      // 从这里开始是按钮列表，可以滚动；标题和账号那几行保持固定。
+      mMineListTop = cursor;
+      mMineListBottom = y + h - 64.0f;  // 底部导航栏占位
+      {
+        const float listH = std::max(80.0f, mMineListBottom - mMineListTop);
+        mMineMaxScroll = std::max(0.0f, mLastMineContentH - listH);
+        mMineScroll = std::min(mMineMaxScroll, std::max(0.0f, mMineScroll));
+      }
+      cursor -= mMineScroll;
+
       // 假偏好区已整块删除（12 个 chip + 3 档推送强度）。
       // 原因：prefW0~prefW11 只写不读，从未影响任何推荐结果；
       // 且「酷狗概念版」App 内并无该界面，本模组不该自造功能。
       // ---- 退出登录 / 领取会员 ----
       // 退出登录 / 领取会员
       const float btnH = std::max(52.0f, 17.0f * mFontScale + 26.0f);
+      const bool okAcc = (cursor > mMineListTop - btnH && cursor < mMineListBottom);
+      mMineLogoutY = okAcc ? cursor : 0.0f;
+      mMineVipY = okAcc ? cursor : 0.0f;
+      if (okAcc) {
       mMineLogoutY = cursor;
       mMineVipY = cursor;
       rect(out, padX, cursor, 200.0f, btnH, kTrack);
@@ -5998,34 +6823,201 @@ bool HudUi::submit() {
       rect(out, padX + 216.0f, cursor, 200.0f, 2.0f, 0xFFFFC46B);
       text(out, padX + 252.0f, cursor + (btnH - 17.0f * mFontScale) * 0.5f,
            17.0f * mFontScale, 0xFFFFC46B, "领取会员");
+      }
       cursor += btnH + 20.0f;
 
       // 上传听歌数据
       const bool uploadOn = mUploadListen.load();
       const float upH = std::max(48.0f, 16.0f * mFontScale + 24.0f);
-      mMineUploadY = cursor;
+      const bool okUp = (cursor > mMineListTop - upH && cursor < mMineListBottom);
+      mMineUploadY = okUp ? cursor : 0.0f;
+      if (okUp) {
+        mMineUploadY = cursor;
       rect(out, padX, cursor, 300.0f, upH, uploadOn ? 0xFF2F4C6E : kTrack);
       text(out, padX + 20.0f, cursor + (upH - 16.0f * mFontScale) * 0.5f,
            16.0f * mFontScale, uploadOn ? kAccent : kTextMain,
            uploadOn ? std::string("上传听歌数据  开")
                     : std::string("上传听歌数据  关"));
+      }
       cursor += upH + 10.0f;
-      text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
-           "关闭后不再向酷狗同步播放记录");
+      if (okUp) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "关闭后不再向酷狗同步播放记录");
+      }
 
       // 关闭中面板：开启后单行条直接展开成大面板，跳过中间那一层。
       cursor += 26.0f;
       const float dmH = std::max(48.0f, 16.0f * mFontScale + 24.0f);
-      mMineDisableMiniY = cursor;
+      const bool okDm = (cursor > mMineListTop - dmH && cursor < mMineListBottom);
+      mMineDisableMiniY = okDm ? cursor : 0.0f;
+      if (okDm) {
+        mMineDisableMiniY = cursor;
       rect(out, padX, cursor, 300.0f, dmH,
            mDisableMini ? 0xFF2F4C6E : kTrack);
       text(out, padX + 20.0f, cursor + (dmH - 16.0f * mFontScale) * 0.5f,
            16.0f * mFontScale, mDisableMini ? kAccent : kTextMain,
            mDisableMini ? std::string("关闭中面板  开")
                         : std::string("关闭中面板  关"));
+      }
       cursor += dmH + 8.0f;
-      text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
-           "开启后单行条直接展开为大面板，不再经过中面板");
+      if (okDm) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "开启后单行条直接展开为大面板，不再经过中面板");
+      }
+
+      // 两种歌词各一个开关，都从模组菜单搬到这里。
+      // 搬家的原因：宿主没有写回配置值的接口，它回放旧值还会把面板里
+      // 的改动冲回去，玩家看到的就是「开关点了不记事」。
+      const float w3H = std::max(48.0f, 16.0f * mFontScale + 24.0f);
+
+      // 世界内 3D 歌词
+      cursor += 30.0f;
+      const bool okW3 = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMineWorld3DY = okW3 ? cursor : 0.0f;
+      if (okW3) {
+        mMineWorld3DY = cursor;
+      rect(out, padX, cursor, 300.0f, w3H,
+           mShowFloatingLyric ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale,
+           mShowFloatingLyric ? kAccent : kTextMain,
+           mShowFloatingLyric ? std::string("世界内3D歌词  开")
+                              : std::string("世界内3D歌词  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (okW3) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "画在游戏世界里的方块字，跟着视角转");
+      }
+
+      // 屏幕悬浮歌词
+      cursor += 30.0f;
+      const bool ok_scr = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMineScreenY = ok_scr ? cursor : 0.0f;
+      if (ok_scr) {
+      rect(out, padX, cursor, 300.0f, w3H, mFloatLyric ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, mFloatLyric ? kAccent : kTextMain,
+           mFloatLyric ? std::string("屏幕悬浮歌词  开")
+                       : std::string("屏幕悬浮歌词  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (ok_scr && cursor < mMineListBottom) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "贴在屏幕上不跟视角，长按可拖着走");
+      }
+
+      // 逐词显示（中文每字一词，英文一个单词一词）
+      cursor += 30.0f;
+      const bool ok_rev = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMineRevealY = ok_rev ? cursor : 0.0f;
+      if (ok_rev) {
+      rect(out, padX, cursor, 300.0f, w3H, mRevealWords ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, mRevealWords ? kAccent : kTextMain,
+           mRevealWords ? std::string("逐词显示3D歌词  开")
+                        : std::string("逐词显示3D歌词  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (ok_rev && cursor < mMineListBottom) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "唱到哪个词才出现哪个词，位置不重排");
+      }
+
+      // 相邻字合并：两个字的时间戳挨得很近时一起放出
+      cursor += 30.0f;
+      const bool ok_mrg = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMineMergeY = ok_mrg ? cursor : 0.0f;
+      if (ok_mrg) {
+      rect(out, padX, cursor, 300.0f, w3H, mMergeChars ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, mMergeChars ? kAccent : kTextMain,
+           mMergeChars ? std::string("相邻字合并  开")
+                       : std::string("相邻字合并  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (ok_mrg && cursor < mMineListBottom) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "两个字的时间太近就一起蹦出来，不再一个字一个字闪");
+      }
+
+      // 逐字弹出
+      cursor += 30.0f;
+      const bool ok_pop = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMinePopY = ok_pop ? cursor : 0.0f;
+      if (ok_pop) {
+      rect(out, padX, cursor, 300.0f, w3H, mWordPop ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, mWordPop ? kAccent : kTextMain,
+           mWordPop ? std::string("弹出特效  开")
+                    : std::string("弹出特效  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (ok_pop && cursor < mMineListBottom) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "字出现时先放大再收回，有弹性");
+      }
+
+      // 逐字抖动
+      cursor += 30.0f;
+      const bool ok_wig = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMineWiggleY = ok_wig ? cursor : 0.0f;
+      if (ok_wig) {
+      rect(out, padX, cursor, 300.0f, w3H, mCharWiggle ? 0xFF2F4C6E : kTrack);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, mCharWiggle ? kAccent : kTextMain,
+           mCharWiggle ? std::string("抖动  开") : std::string("抖动  关"));
+      }
+      cursor += w3H + 8.0f;
+      if (ok_wig && cursor < mMineListBottom) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "每个字小幅随机位移，看着更活");
+      }
+
+      // 打开 3D 设置卡片
+      cursor += 30.0f;
+      const bool ok3d = (cursor > mMineListTop - w3H && cursor < mMineListBottom);
+      mMine3DBtnY = ok3d ? cursor : 0.0f;
+      if (ok3d) {
+        mMine3DBtnY = cursor;
+      rect(out, padX, cursor, 300.0f, w3H, kRowActive);
+      rect(out, padX, cursor, 300.0f, 2.0f, kAccent);
+      text(out, padX + 20.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, kAccent, "3D歌词设置");
+      text(out, padX + 262.0f, cursor + (w3H - 16.0f * mFontScale) * 0.5f,
+           16.0f * mFontScale, kAccent, ">");
+      }
+      cursor += w3H + 8.0f;
+      if (ok3d) {
+        text(out, padX, cursor, 15.0f * mFontScale, kTextDim,
+             "距离、高度、字号、穿墙、恢复默认");
+      }
+      // 记下整列内容总高：cursor 已经被减过 mMineScroll，加回来才是真实高度。
+      mLastMineContentH = cursor + mMineScroll - mMineListTop + 46.0f;
+      // 滚动指示条：之前「我的」页只有拖空白滚动，屏幕上没有任何滑块，
+      // 拖的时候看不到反馈，观感就是「能拖但没动画」。
+      // 左栏宽约 540，右栏从 x+600 开始，滑块贴左栏右缘画，不会压到右栏。
+      if (mMineMaxScroll > 1.0f) {
+        const float listH = std::max(80.0f, mMineListBottom - mMineListTop);
+        // 左栏分隔线是 x+24 起、宽 540，右缘在 x+564。
+        // 面板太窄时向右钳一下，避免画到面板外面去。
+        const float trackX = std::min(x + 552.0f, x + w - 12.0f);
+        const float trackW = 5.0f;
+        // 只画滑块，不画轨道：两者位置只差 1px，一起画看起来就是两条线。
+        // 滑块长度表示可见比例，最短 36px，避免内容很长时滑块细到看不见。
+        float thumbH = listH * listH / (listH + mMineMaxScroll);
+        if (thumbH < 36.0f) {
+          thumbH = 36.0f;
+        }
+        if (thumbH > listH) {
+          thumbH = listH;
+        }
+        const float travel = listH - thumbH;
+        float ratio = mMineScroll / mMineMaxScroll;
+        ratio = std::min(1.0f, std::max(0.0f, ratio));
+        rect(out, trackX - 1.0f, mMineListTop + travel * ratio, trackW + 2.0f,
+             thumbH, kAccent);
+      }
 
       // ---- 右栏：三形态独立透明度 + 主题 ----
       // 三个形态分开设置，因为大小面板对透明度的接受度完全不同：
@@ -6129,6 +7121,207 @@ bool HudUi::submit() {
       mRippleStartMs = 0;
     }
   }
+  // ---- 悬浮字幕：画在面板之外，位置固定在屏幕下方 ----
+  // 它是 2D HUD 图元，坐标就是屏幕像素，本身不会随玩家视角旋转；
+  // 位置也不跟手指、不跟面板形态变化，生成后就是定在那里的。
+  // 把当前歌词行送给「世界内 3D 绘制」模块。它在游戏世界的三维空间里画，
+  // 和这里的屏幕图元是两套东西：这里只负责送文字，失败也不影响屏幕版。
+  // 「悬浮字幕」开关同时控制世界内 3D 歌词。
+  // 之前这里的调用无条件执行，开关关掉了 3D 歌词照样在画。
+  // 真正开始播放过才允许显示 3D 歌词。
+  // 启动时从状态恢复出 mLyrics，紧接着播放位置还是 0 被清空，
+  // 表现为「歌词闪一下就没」，很丑。
+  if (mPlaying && !mPaused) {
+    mLyricArmed = true;
+  }
+  if (mShowFloatingLyric && mHasTrack && mLyricArmed &&
+      !mLyrics.empty()) {
+    const std::size_t wi = std::min(mCurrentLyric, mLyrics.size() - 1);
+    const long long lineStart = mLyrics[wi].timeMs;
+    const long long lineEnd = (wi + 1 < mLyrics.size()) ? mLyrics[wi + 1].timeMs
+                                                        : (lineStart + 6000);
+    // 带时间信息：世界内歌词据此做卡拉 OK 逐字高亮
+    musicmod::setWorldTextTimed(mLyrics[wi].text, lineStart, lineEnd);
+    // 逐字时间一起送过去：增强型 LRC 才有，没有就送空，
+    // 3D 那边会自动退回按字数均分。
+    musicmod::setWorldCharStarts(mLyrics[wi].charStarts);
+    // 再叠加一个 3D 专用偏移：玩家常觉得字比声音慢半拍，
+    // 这里可以单独把 3D 提前，不影响面板里别的时间显示。
+    // 不能直接用 mPositionMs：它每约 166ms 才从引擎同步一次，
+    // 逐字判定会以这个为基准跳格，字就明显落后于声音。
+    // 用「上次同步值 + 同步后经过的时间」外推，两次同步之间也是连续的，
+    // 每次同步再用真实值校正回来。暂停时不能外推，否则暂停了字还在往前跑。
+    // 提前量：音频从解码位置到真正出声还有一段链路延迟
+    //（播放缓冲 + 系统混音），这段时间里画面已经该动了。
+    // 60ms 是保守估计，够补掉「慢半拍」又不至于明显超前。
+    constexpr long long kLeadMs = 60;
+    // 目标位置：引擎同步值 + 外推（窗口 300ms，防止刷新被卡住时越跑越偏）。
+    const long long nowPos = nowMs();
+    long long targetPos = mPositionMs + kLeadMs;
+    if (!mPaused && mPosSyncedAtMs > 0) {
+      const long long since = nowPos - mPosSyncedAtMs;
+      if (since > 0 && since < 300) {
+        targetPos += since;
+      }
+    }
+    // 平滑：不能每帧直接用 targetPos。
+    // 同步点硬赋值会让位置来回跳几十毫秒，逐词出现就会忽快忽慢。
+    // 这里以上一帧的推算值为基准按 1x 前进，再向 targetPos 收敛四分之一，
+    // 误差在几百毫秒内吸收掉；跳得太远（seek/切歌）才直接对齐。
+    const long long posDiff = targetPos - mSmoothPlayPos;
+    if (mSmoothAtMs == 0 || posDiff > 200 || posDiff < -200) {
+      mSmoothPlayPos = targetPos;
+    } else {
+      const long long adv = nowPos - mSmoothAtMs;
+      long long predicted = mSmoothPlayPos + (mPaused ? 0 : adv);
+      predicted += (targetPos - predicted) / 4;
+      mSmoothPlayPos = predicted;
+    }
+    mSmoothAtMs = nowPos;
+    musicmod::setWorldPlayPos(mSmoothPlayPos - mLyricDelay.load() -
+                              static_cast<long long>(mWorldLyricDelayMs));
+  } else {
+    // 空字符串 = 让世界里的歌词面板播完消失动画后清空
+    musicmod::setWorldTextTimed("", 0, 0);
+  }
+  // 屏幕版悬浮歌词已移除：歌词只在世界内以 3D 形式显示。
+  // 加载界面、主菜单里也不会再出现那条黑底小字。
+
+  // 记住面板命令的结尾位置：开了「仅暂停页显示」时，
+  // 非暂停状态下要把这部分命令全丢掉（不是画透明——透明照样会误点）。
+  const std::size_t kLyricMark = out.size();
+
+  // 暂停页左下角的「沉浸播放」入口。
+  // 原版暂停菜单按钮是深色半透明底 + 上沿高光 + 白字、小圆角，
+  // 这里照同样样式画一个，视觉上并进原版那一列；
+  // 但它只在 tick 停下来（游戏暂停）时才画，平时既看不见也点不到。
+  // 按钮只在「仅暂停页模式」下出现，用来显隐面板。
+  // 画在左下角、尺寸收小，不挡原版按钮。
+  mPauseBtnShown = mPauseOnly;
+  if (mPauseBtnShown) {
+    mPauseBtnW = 208.0f;
+    mPauseBtnH = 56.0f;
+    mPauseBtnX = 28.0f;
+    mPauseBtnY = mScreenH - 28.0f - mPauseBtnH;
+    roundRect(out, mPauseBtnX, mPauseBtnY, mPauseBtnW, mPauseBtnH, 4.0f,
+              0xC4141414);
+    rect(out, mPauseBtnX + 1.0f, mPauseBtnY + 1.0f, mPauseBtnW - 2.0f, 1.0f,
+         0x33FFFFFF);
+    rect(out, mPauseBtnX + 1.0f, mPauseBtnY + 1.0f, 1.0f, mPauseBtnH - 2.0f,
+         0x22FFFFFF);
+    const float btw = estimateTextWidth("沉浸播放", 20.0f * mFontScale);
+    text(out, mPauseBtnX + (mPauseBtnW - btw) * 0.5f,
+         mPauseBtnY + (mPauseBtnH - 20.0f * mFontScale) * 0.5f,
+         20.0f * mFontScale, 0xFFFFFFFF, "沉浸播放");
+  } else {
+    mPauseBtnW = 0.0f;
+    mPauseBtnH = 0.0f;
+  }
+
+  // ---- 屏幕悬浮歌词（2D）：无底板、居中、可拖动 ----
+  // 上一句的消失动画：620ms 内逐字向外炸开并淡出。
+  // 这一层是屏幕图元，做不到 3D 那样按像素炸，所以退化到「逐字炸」，
+  // 但时间曲线、位移倍率、收缩比例都和 3D 端保持一致（e=t²、1.6 倍字号、
+  // 尺寸收到 15%），看起来是同一个动效。
+  if (mFloatLyric && !mFloatPrevText.empty()) {
+    const long long pdt = nowMs() - mFloatPrevMs;
+    if (pdt >= 0 && pdt < 620) {
+      const float pe = static_cast<float>(pdt) / 620.0f;
+      const float pdie = pe * pe;
+      const float pfs = 26.0f * mFontScale;
+      const float pcx = (mFloatX < 0.0f) ? (mScreenW * 0.5f) : mFloatX;
+      const float pcy = (mFloatY < 0.0f) ? (mScreenH * 0.14f) : mFloatY;
+      const float ptotal = estimateTextWidth(mFloatPrevText, pfs);
+      float ppen = pcx - ptotal * 0.5f;
+      const float palpha = std::max(0.0f, 1.0f - pe) * 255.0f;
+      const std::uint32_t pcol =
+          (static_cast<std::uint32_t>(palpha) << 24) | 0xFFFFFFu;
+      const float pscale = 1.0f - 0.85f * pdie;
+      for (std::size_t i = 0; i < mFloatPrevText.size();) {
+        const unsigned char cc = static_cast<unsigned char>(mFloatPrevText[i]);
+        std::size_t st = 1;
+        if ((cc & 0xE0) == 0xC0) {
+          st = 2;
+        } else if ((cc & 0xF0) == 0xE0) {
+          st = 3;
+        } else if ((cc & 0xF8) == 0xF0) {
+          st = 4;
+        }
+        const float cw = (cc < 0x80) ? pfs * 0.80f : pfs * 1.05f;
+        // 用字符下标做种子：同一个字每帧方向固定，才是「炸开」不是「乱跳」。
+        std::uint32_t hh = static_cast<std::uint32_t>(i) * 2654435761u;
+        hh ^= hh >> 13;
+        hh *= 0x5bd1e995u;
+        hh ^= hh >> 15;
+        const float hx =
+            (static_cast<float>(hh & 0xFFu) / 255.0f - 0.5f) * 2.0f;
+        const float hy =
+            (static_cast<float>((hh >> 8) & 0xFFu) / 255.0f - 0.5f) * 2.0f;
+        const float dx = hx * pfs * 1.6f * pdie;
+        const float dy = hy * pfs * 1.6f * pdie;
+        const std::string one = mFloatPrevText.substr(i, st);
+        text(out, ppen + dx, pcy - pfs * 0.5f + dy, pfs * pscale, pcol, one);
+        ppen += cw;
+        i += st;
+      }
+    } else {
+      mFloatPrevText.clear();
+    }
+  }
+  // 居中而不是左对齐：句子长的时候向两边同时生长，不会只往右跑。
+  if (mFloatLyric && mHasTrack && !mLyrics.empty()) {
+    const std::size_t fi2 = std::min(mCurrentLyric, mLyrics.size() - 1);
+    const std::string ftext2 = mLyrics[fi2].text;
+    if (!ftext2.empty()) {
+      if (ftext2 != mFloatShown) {
+        // 换句：先把上一句交给消失动画，再接受新句。
+        if (!mFloatShown.empty()) {
+          mFloatPrevText = mFloatShown;
+          mFloatPrevMs = nowMs();
+        }
+        mFloatShown = ftext2;
+        mFloatShowMs = nowMs();
+      }
+      const long long age = nowMs() - mFloatShowMs;
+      const float fs = 26.0f * mFontScale;
+      const float tw = estimateTextWidth(ftext2, fs);
+      const float cx = (mFloatX < 0.0f) ? (mScreenW * 0.5f) : mFloatX;
+      const float cy = (mFloatY < 0.0f) ? (mScreenH * 0.14f) : mFloatY;
+      float appear = 1.0f;
+      if (age < 420) {
+        const float t = static_cast<float>(age < 0 ? 0 : age) / 420.0f;
+        appear = t * t * (3.0f - 2.0f * t);  // smoothstep
+      }
+      // 原来是 0.78 + 0.22*sin(周期 2.6 秒)：白字在 56%~100% 之间来回摆，
+      // 每秒摆近 0.4 次，眼睛看到的是「闪」而不是「明灭」。
+      // 现在幅度收到 0.06、周期放到 4.2 秒，成了缓慢的呼吸。
+      const float pulse =
+          0.94f + 0.06f *
+                      std::sin(static_cast<float>(nowMs() % 4200) / 4200.0f *
+                               6.2831853f);
+      const float fade = appear * pulse;
+      const std::uint32_t col =
+          (static_cast<std::uint32_t>(fade * 255.0f) << 24) | 0xFFFFFFu;
+      // 出现动画原来从 0.86 倍放大到 1.0，字符会明显「弹」一下；
+      // 收到 0.95 倍，只留一点生长感。
+      const float k = 0.95f + 0.05f * appear;
+      const float useFs = fs * k;
+      const float drawX = cx - tw * k * 0.5f;
+      const float drawY = cy - useFs * 0.5f;
+      // 只给一圈暗边，不做底板：任何背景上都读得清，又不挡画面
+      const std::uint32_t edge =
+          (static_cast<std::uint32_t>(fade * 150.0f) << 24) | 0x000000u;
+      text(out, drawX - 1.7f, drawY, useFs, edge, ftext2);
+      text(out, drawX + 1.7f, drawY, useFs, edge, ftext2);
+      text(out, drawX, drawY - 1.7f, useFs, edge, ftext2);
+      text(out, drawX, drawY + 1.7f, useFs, edge, ftext2);
+      text(out, drawX, drawY, useFs, col, ftext2);
+    }
+  } else if (!mFloatLyric) {
+    mFloatShown.clear();
+    mFloatPrevText.clear();
+  }
+
   // 退出登录确认框：整屏压暗 + 居中卡片 + 取消/退出两个按钮。
   // 画在所有内容之后，保证盖在最上层。
   if (mLogoutConfirm) {
@@ -6153,7 +7346,153 @@ bool HudUi::submit() {
          18.0f * mFontScale, 0xFFFFE2E2, "确认退出");
   }
 
+  // ── 3D 歌词设置卡片 ──
+  // 全部直接改内存里的值：立刻推给世界渲染、松手立刻落盘。
+  // 不走模组菜单，因为宿主没有写回配置当前值的接口，
+  // 而且它回放旧值会把这里改掉的值再冲回去（「恢复默认点了没用」的根源）。
+  if (m3DSettingsOpen) {
+    rect(out, 0.0f, 0.0f, mScreenW, mScreenH, 0xC0000000);
+    const float c3w = std::min(mScreenW * 0.72f, 900.0f);
+    const float c3h = 784.0f;
+    m3DCardX = (mScreenW - c3w) * 0.5f;
+    m3DCardY = (mScreenH - c3h) * 0.5f;
+    m3DCardW = c3w;
+    m3DCardH = c3h;
+    const float px3 = m3DCardX;
+    const float py3 = m3DCardY;
+    roundRect(out, px3, py3, c3w, c3h, 18.0f, 0xF21D2026);
+    rect(out, px3 + 18.0f, py3 + 1.0f, c3w - 36.0f, 1.0f, 0x33FFFFFF);
+    text(out, px3 + 40.0f, py3 + 28.0f, 24.0f * mFontScale, kTextMain,
+         "3D 歌词设置");
+    text(out, px3 + 40.0f, py3 + 62.0f, 15.0f * mFontScale, kTextDim,
+         "拖动滑块立刻生效，松手自动保存");
+
+    struct Row3 {
+      const char *name;
+      float v;
+      float lo;
+      float hi;
+      int dec;
+    };
+    const Row3 rows3[7] = {
+        {"距离", mWorldDist, 1.0f, 10.0f, 2},
+        {"高度", mWorldLift, -0.5f, 1.5f, 2},
+        {"左右范围", mWorldSpreadH, 0.0f, 3.0f, 2},
+        {"上下范围", mWorldSpreadV, 0.0f, 1.5f, 2},
+        {"字号", mWorldPxSize, 0.004f, 0.014f, 4},
+        // dec 传 -1 表示按百分比显示
+        {"自适应强度", mWorldAdaptiveStrength, 0.0f, 1.0f, -1},
+        // dec 传 -2 表示按毫秒显示
+        {"3D歌词延迟", mWorldLyricDelayMs, -500.0f, 500.0f, -2},
+    };
+    m3DSliderX = px3 + 240.0f;
+    m3DSliderW = std::max(160.0f, c3w - 400.0f);
+    m3DSliderH = 10.0f;
+    float ry3 = py3 + 116.0f;
+    for (int i = 0; i < 7; ++i) {
+      m3DRowY[i] = ry3;
+      text(out, px3 + 44.0f, ry3 - 5.0f, 17.0f * mFontScale, kTextMain,
+           rows3[i].name);
+      roundRect(out, m3DSliderX, ry3, m3DSliderW, m3DSliderH,
+                m3DSliderH * 0.5f, kTrack);
+      const float span3 = rows3[i].hi - rows3[i].lo;
+      const float t3 =
+          std::min(1.0f, std::max(0.0f, (rows3[i].v - rows3[i].lo) / span3));
+      const float fill3 = m3DSliderW * t3;
+      if (fill3 > 1.0f) {
+        roundRect(out, m3DSliderX, ry3, fill3, m3DSliderH,
+                  m3DSliderH * 0.5f, kAccent);
+      }
+      const float kx3 = m3DSliderX + fill3;
+      circleFill(out, kx3, ry3 + m3DSliderH * 0.5f, 18.0f, kAccent);
+      circleFill(out, kx3, ry3 + m3DSliderH * 0.5f, 8.0f, 0xFF12151A);
+      char vb3[32];
+      if (rows3[i].dec == -2) {
+        std::snprintf(vb3, sizeof(vb3), "%+.0fms",
+                      static_cast<double>(rows3[i].v));
+      } else if (rows3[i].dec < 0) {
+        std::snprintf(vb3, sizeof(vb3), "%.0f%%",
+                      static_cast<double>(rows3[i].v) * 100.0);
+      } else {
+        std::snprintf(vb3, sizeof(vb3), "%.*f", rows3[i].dec,
+                      static_cast<double>(rows3[i].v));
+      }
+      text(out, m3DSliderX + m3DSliderW + 18.0f, ry3 - 6.0f,
+           16.0f * mFontScale, kAccent, vb3);
+      ry3 += 62.0f;
+    }
+
+    m3DWallY = py3 + 566.0f;
+    rect(out, px3 + 40.0f, m3DWallY, 300.0f, 48.0f,
+         mWorldThroughWall ? 0xFF2F4C6E : kTrack);
+    text(out, px3 + 60.0f, m3DWallY + 13.0f, 16.0f * mFontScale,
+         mWorldThroughWall ? kAccent : kTextMain,
+         mWorldThroughWall ? std::string("穿墙可见  开")
+                           : std::string("穿墙可见  关"));
+    text(out, px3 + 360.0f, m3DWallY + 15.0f, 15.0f * mFontScale, kTextDim,
+         "开：不会被方块挡住；关：会被正确遮挡");
+
+    m3DResetY = py3 + 624.0f;
+    rect(out, px3 + 40.0f, m3DResetY, 300.0f, 48.0f, 0xFF3A2E18);
+    rect(out, px3 + 40.0f, m3DResetY, 300.0f, 2.0f, 0xFFFFC46B);
+    text(out, px3 + 60.0f, m3DResetY + 13.0f, 16.0f * mFontScale,
+         0xFFFFC46B, "恢复默认");
+
+    m3DCloseY = py3 + 684.0f;
+    rect(out, px3 + 40.0f, m3DCloseY, 300.0f, 48.0f, kRowActive);
+    text(out, px3 + 60.0f, m3DCloseY + 13.0f, 16.0f * mFontScale,
+         kTextMain, "关闭");
+  }
+
+  // 头像放大层：画在所有内容之上。
+  // 动画在绘制侧按时间推进（180ms），不用每帧累加，避免掉帧时变形。
+  {
+    const long long avatarNow = nowMs();
+    if (mAvatarZoomOn || mAvatarZoomT > 0.001f) {
+      float t = static_cast<float>(avatarNow - mAvatarZoomAtMs) / 180.0f;
+      t = std::min(1.0f, std::max(0.0f, t));
+      const float goal = mAvatarZoomOn ? 1.0f : 0.0f;
+      mAvatarZoomT = mAvatarZoomFrom + (goal - mAvatarZoomFrom) * t;
+      if (t >= 1.0f) {
+        mAvatarZoomT = goal;
+      }
+      mDirty = true;
+    }
+    if (mAvatarZoomT > 0.001f) {
+      const float ease =
+          mAvatarZoomT * mAvatarZoomT * (3.0f - 2.0f * mAvatarZoomT);
+      const float px = mPanelX;
+      const float py = mPanelY;
+      const float pw = mPanelW;
+      const float ph = mPanelH;
+      const float maxS = std::min(pw, ph) * 0.62f;
+      const float sz = 40.0f + (maxS - 40.0f) * ease;
+      const float cx = px + pw * 0.5f;
+      const float cy = py + ph * 0.5f;
+      const std::uint32_t veil =
+          (static_cast<std::uint32_t>(170.0f * ease) << 24) | 0x00101418u;
+      roundRect(out, px, py, pw, ph, 20.0f, veil);
+      circleFill(out, cx, cy, sz * 0.5f + 8.0f, kAccent);
+      circleFill(out, cx, cy, sz * 0.5f + 4.0f, 0xFF3C5170);
+      if (mAvatarReady) {
+        image(out, cx - sz * 0.5f, cy - sz * 0.5f, sz, sz,
+              avatarId().c_str());
+      } else {
+        circleFill(out, cx, cy - sz * 0.18f, sz * 0.16f, 0xFFDCE6F2);
+        roundRect(out, cx - sz * 0.22f, cy + sz * 0.04f, sz * 0.44f,
+                  sz * 0.24f, sz * 0.12f, 0xFFDCE6F2);
+      }
+    }
+  }
   auto submitFn = reinterpret_cast<SubmitDrawFn>(mSubmitDraw);
+  if (mPauseOnly && mPanelHidden && kLyricMark <= out.size()) {
+    // 只保留悬浮歌词那一层。
+    // 不原地 erase：构造一份新数组交给宿主，避免宿主还持有旧下标/引用
+    // 时出现越界（Kimi 复核特别点了这一条）。
+    std::vector<Cmd> onlyLyric(out.begin() + static_cast<std::ptrdiff_t>(kLyricMark),
+                               out.end());
+    out.swap(onlyLyric);
+  }
   if (mLoginPage) {
     __android_log_print(ANDROID_LOG_INFO, kTag, "登录页命令=%zu", out.size());
   }
@@ -6221,6 +7560,16 @@ void HudUi::refresh(bool syncEngine) {
           mDirty = true;
         }
       } else {
+        // 队列视图打开期间定期同步。
+        // 原来只在「打开的那一瞬间」同步一次，之后自动切歌、插播、
+        // 换标签页都不会更新，表现就是「不同页面看到的播放列表不一样」。
+        if (mQueueView == 1) {
+          const long long nowQ = nowMs();
+          if (mQueueSyncAtMs == 0 || nowQ - mQueueSyncAtMs > 600) {
+            mQueueSyncAtMs = nowQ;
+            mQueueSyncRequest.store(1);
+          }
+        }
         // 列表由菜单缓存提供：只按曲目 id 找当前播放项，不用队列下标覆盖。
         mCurrentIndex = static_cast<std::size_t>(-1);
         const Track *cur = mEngine->currentTrack();
@@ -6303,6 +7652,7 @@ void HudUi::refresh(bool syncEngine) {
         // 之前只按整秒更新，歌词看起来就是一秒跳一格。
         if (mDrag != Drag::Progress && newPos != mPositionMs) {
           mPositionMs = newPos;
+          mPosSyncedAtMs = nowMs();
           mDirty = true;
         }
         if (fullDur != mDurationMs || playable != mPlayableMs) {
@@ -6354,15 +7704,27 @@ void HudUi::refresh(bool syncEngine) {
       // 否则长歌名在迷你条上不会触发滚动刷新。
       const bool bar = (mMode == Mode::Bar);
       const bool mini = (mMode == Mode::Mini);
-      // 单行条标题宽 = 面板宽 - 左边距12 - 右侧整串 - 中缝12。
-      // 右侧整串（从右往左）：放大40 + 3 + 爱心40 + 3 + 模式40 + 3
-      //   + 下曲40 + 3 + 播放46 + 3 + 上曲40 = 261。
-      // 可用宽 = 面板宽 - 12 - 261 - 12 = 面板宽 - 285。
-      // 这个数必须跟着绘制侧一起改，否则会出现「判定放得下、实际被截断」。
+      // 单行条标题可用宽必须与绘制侧完全一致，否则会出现
+      // 「绘制认为该滚动、刷新判定认为不用滚动」，结果画面根本不重建，
+      // 表现为长歌名一动不动地卡在开头。
+      //
+      // 绘制侧（Bar 分支）的实际算式：
+      //   expandX = w - 12 - 40
+      //   heartX  = expandX - 3 - 40
+      //   nextX   = heartX  - 3 - 40
+      //   playX   = nextX   - 3 - 46
+      //   prevX   = playX   - 3 - 40        → w - 230
+      //   titleW  = prevX - 12 - 10         → w - 252
+      // 所以这里是 mPanelW - 252，别再改回 285。
       const float titleSize = (bar ? 19.0f : (mini ? 27.0f : 30.0f)) * mFontScale;
-      const float avail = bar ? (mPanelW - 285.0f)
+      const float avail = bar ? (mPanelW - 252.0f)
                               : (mini ? (mPanelW - 78.0f) : (mPanelW - 500.0f));
-      const bool overflow = estimateTextWidth(mTitle, titleSize) * 1.03f > avail;
+      // 单行条一律高频刷新：估算宽度不可靠，宁可按 60fps 重画，
+      // 也不要出现"该滚但不刷新"的静止画面。单行条命令数很少，开销可接受。
+      const bool barForce = bar && !mTitle.empty();
+      const float guard = bar ? 1.15f : 1.15f;
+      const bool overflow = barForce ||
+                            estimateTextWidth(mTitle, titleSize) * guard > avail;
       mTitleScrolling.store(overflow);
       if (overflow) {
         // 像素级滚动需要每拍重绘，不能按字符节拍跳。
@@ -6388,6 +7750,10 @@ void HudUi::refresh(bool syncEngine) {
     // 整段动画就只剩 4~6 帧，看起来一格一格跳。
     // 标题超宽需要滚动时，250ms 一拍会让文字一顿一顿地跳。
     long long forceInterval = mTitleScrolling.load() ? 16 : 250;
+    // 头像放大/缩回动画期间按最高帧率提交，否则 180ms 只有几帧。
+    if (mAvatarZoomOn || mAvatarZoomT > 0.001f) {
+      forceInterval = 16;
+    }
     if (mAnimating) {
       forceInterval = 16;
     } else if (mDrag == Drag::List || mDrag == Drag::ScrollThumb ||

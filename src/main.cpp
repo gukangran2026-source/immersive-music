@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "AudioEngine.hpp"
+#include "WorldDraw.hpp"
+#include "WorldMesh.hpp"
 #include "HudUi.hpp"
 #include "HttpClient.hpp"
 #include "PlaylistProvider.hpp"
@@ -40,7 +42,10 @@ constexpr int kWorldWaitSeconds = 600;
 // 主循环节拍，界面刷新用它保证跟手。50 毫秒在手机上明显发涩，改成 16 毫秒。
 constexpr int kTickMs = 16;
 // 每几拍轮询一次播放器状态。节拍变快后同步间隔也缩短，状态跟得更紧。
-constexpr int kEngineTickTicks = 10;
+// 引擎位置同步间隔。原来是 10（约 166ms），逐词歌词在变速、密集段落
+// 里会明显落后；降到 5（约 83ms）让外推的起点更近。
+// 每次同步是一次 getCurrentPosition 的 JNI 调用，频率翻倍的代价可接受。
+constexpr int kEngineTickTicks = 5;
 
 // base64 解码：忽略换行与非法字符，遇到 '=' 结束。
 int base64Value(char c) {
@@ -424,9 +429,14 @@ public:
     //   每次保存都同步写镜像。
     {
       const std::string base = mDataDir;
-      // 从 .../mods/MusicMod/data 往回退两级，得到 .../minecraft
+      // 路径是 <minecraft>/<版本>/mods/<模组名>/data。
+      // 原来只退两级，镜像落在 mods/MusicModData —— 跟模组一起躺在 mods 里，
+      // 更新模组或重新导入 .levipack 清空 mods 时会被一起删掉，
+      // 于是「每次更新都要重配」。
+      // 现在退四级退到 <minecraft>，镜像与所有版本目录平级，
+      // 既不会被模组更新清掉，也能被多个游戏版本共用同一份配置。
       std::string root = base;
-      for (int i = 0; i < 2; ++i) {
+      for (int i = 0; i < 4; ++i) {
         const std::size_t slash = root.find_last_of('/');
         if (slash == std::string::npos) {
           break;
@@ -462,13 +472,16 @@ public:
         const std::string bakPath = mBackupDir + "/" + name;
         const bool mainOk = std::filesystem::exists(mainPath, ec);
         const bool bakOk = std::filesystem::exists(bakPath, ec);
-        if (!mainOk && bakOk) {
+        if (bakOk) {
+          // 一律以镜像为准：重新导入模组后，主文件是安装包里的默认值，
+          // 镜像才是玩家真实配置。原来只在「主文件缺失」时才恢复，
+          // 主文件存在（新装的默认值）就不会覆盖，玩家设置看起来全丢了。
           std::filesystem::copy_file(
               bakPath, mainPath,
               std::filesystem::copy_options::overwrite_existing, ec);
           __android_log_print(ANDROID_LOG_INFO, "MusicMod",
                               "数据恢复: %s <- 镜像", name);
-        } else if (mainOk && !bakOk) {
+        } else if (mainOk) {
           std::filesystem::copy_file(
               mainPath, bakPath,
               std::filesystem::copy_options::overwrite_existing, ec);
@@ -479,7 +492,7 @@ public:
       // 版本戳：每次启动写一次，用于确认当前加载的是哪一版模组。
       std::ofstream stamp(mDataDir + "/build_stamp.txt");
       if (stamp) {
-        stamp << "ui_version=67\nbuild=2026-11-28 01:05\n"
+        stamp << "ui_version=170\nbuild=2026-11-28 23:15\n"
                  "fix=modid_from_dirname,dark_theme_default,cover_toggle_batch,"
                  "cover_switch_saved,marquee_slow_smooth,ascii_width_062,"
                  "bar_3btn_shift,expanded_fixed_no_drag,modmenu_pos_removed,"
@@ -505,6 +518,8 @@ public:
 
     __android_log_print(ANDROID_LOG_INFO, kTag, "load: v%s 数据目录=%s", kVersion,
                         mDataDir.c_str());
+    __android_log_print(ANDROID_LOG_INFO, kTag, "镜像目录=%s",
+                        mBackupDir.c_str());
     return true;
   }
 
@@ -527,6 +542,13 @@ public:
     const bool uiOk = mUi.install();
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 界面注册结果=%d",
                         uiOk ? 1 : 0);
+    // GL 探测（临时）：只读当前着色器的 uniform 矩阵，用于判断能否不依赖
+    // 游戏内部偏移拿到视图投影矩阵。采样 6000 帧后自动停止。
+    // 回滚：世界内绘制已停用（0.90）。这条路线会往渲染管线里插钩子，
+    // 实测会污染 tessellator 批次状态，导致 UI 隐形和卡死。
+    // 世界内 3D 歌词：hook RenderLevel，用游戏自己的 Tessellator 提交几何。
+    musicmod::startWorldMesh(mDataDir + "/world_mesh.log");
+    __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 世界内文字已启动");
     // 记录真实屏幕尺寸，触摸坐标要按它换算到绘制面，否则面板会「看得见点不中」。
     {
       int realW = 0;
@@ -537,6 +559,8 @@ public:
       if (sizeOk) {
         mUi.setRealScreen(static_cast<float>(realW),
                           static_cast<float>(realH));
+        // 世界绘制要知道真实屏幕尺寸：游戏内部可能只渲染 1024x512。
+        musicmod::setWorldScreenSize(realW, realH);
       }
     }
 
@@ -676,16 +700,14 @@ public:
       // 会把正在播的歌弄没（历史上就是这样把队列清空的）。
       if (tab == 0) {
         mUi.setListTracks(mSearchList);
-        if (!mSearchList.empty()) {
-          mEngine->setQueueKeepCurrent(mSearchList, currentId);
-        }
+        // 不预置待切队列：原来这里会把搜索列表设成「下一首要切换到的队列」，
+        // 于是点「下一首」时整个播放队列被换成搜索结果、从第 0 首重放，
+        // 刚点「下一首播放」插入的那首歌被直接覆盖。
       } else if (tab == 1) {
         const int sub = std::max(0, std::min(2, mUi.currentRecTab()));
         const std::vector<musicmod::Track> &list = mRecCache[sub];
         mUi.setListTracks(list);
-        if (!list.empty()) {
-          mEngine->setQueueKeepCurrent(list, currentId);
-        }
+        // 同上：只换显示列表，不碰播放队列。
       }
     });
     // 点列表行才真正替换播放队列并播放。
@@ -931,6 +953,8 @@ private:
             if (!worldSeen && worldHits >= 2) {
               worldSeen = true;
               __android_log_print(ANDROID_LOG_INFO, kTag, "检测到世界已加载");
+              // 新存档：把界面复位到「推荐」页，避免带上次的页签进来。
+              mUi.resetForNewWorld();
             }
           }
           if (worldSeen) {
@@ -1028,6 +1052,14 @@ private:
         const musicmod::Track *lyricTrack = mEngine->currentTrack();
         if (lyricTrack != nullptr && lyricTrack->id != mLastLyricId) {
           mLastLyricId = lyricTrack->id;
+          if (std::FILE *lf =
+                  std::fopen((mDataDir + "/lyric.log").c_str(), "a")) {
+            std::fprintf(lf, "换歌 id=%.32s title=%s audioId=%.32s dur=%lld\n",
+                         lyricTrack->id.c_str(), lyricTrack->title.c_str(),
+                         lyricTrack->audioId.c_str(),
+                         static_cast<long long>(lyricTrack->durationMs));
+            std::fclose(lf);
+          }
           // 先清掉旧词：宁可空白，也不能拿上一首的词配这一首。
           mUi.clearLyric();
           {
@@ -1050,6 +1082,12 @@ private:
             }
           }
           if (!readyText.empty()) {
+            if (std::FILE *lf =
+                    std::fopen((mDataDir + "/lyric.log").c_str(), "a")) {
+              std::fprintf(lf, "交付 id=%.32s 字节=%zu\n", readyId.c_str(),
+                           readyText.size());
+              std::fclose(lf);
+            }
             // setLyric 内部还会用引擎当前曲目再校验一次，双保险。
             mUi.setLyric(readyId, readyText);
           }
@@ -1240,6 +1278,10 @@ private:
               // 行号全错，看起来就是彻底失灵。
               // 队列内容在「打开队列侧栏」时同步，界面保持原样。
               const std::vector<musicmod::Track> &full = mEngine->tracks();
+              // 插播后立刻把新队列回写给界面：
+              // 原来只打日志，队列视图里看不到刚加的歌，
+              // 用户会以为「添加到下一首没生效」。
+              mUi.setQueueTracks(full);
               mUi.notify("已加入下一首播放", 1800);
               __android_log_print(ANDROID_LOG_INFO, kTag,
                                   "下一首播放: %s（队列 %zu 首）",
@@ -1346,10 +1388,8 @@ private:
                 mEngine->currentTrack() != nullptr ? mEngine->currentTrack()->id
                                                    : std::string();
             mUi.setListTracks(mRecCache[0]);
-            mEngine->setQueueKeepCurrent(mRecCache[0], keepId);
-            const musicmod::Track *cur = mEngine->currentTrack();
-            mEngine->setQueueKeepCurrent(
-                mRecCache[0], cur != nullptr ? cur->id : std::string());
+            // 原来这里连着调了两次 setQueueKeepCurrent（第二次还把 keepId
+            // 重新算了一遍），等于把待切队列焊死在推荐列表上。
           }
         }
         mUi.refresh(true);
@@ -1408,9 +1448,6 @@ private:
             mSearchList = std::move(list);
             if (mUi.currentTab() == 0) {
               mUi.setListTracks(mSearchList);
-              const musicmod::Track *cur = mEngine->currentTrack();
-              mEngine->setQueueKeepCurrent(
-                  mSearchList, cur != nullptr ? cur->id : std::string());
             }
           } else {
             mRecommendList = std::move(list);
@@ -1420,9 +1457,6 @@ private:
             mRecCache[sub] = mRecommendList;
             if (mUi.currentTab() == 1 && mUi.currentRecTab() == sub) {
               mUi.setListTracks(mRecCache[sub]);
-              const musicmod::Track *cur = mEngine->currentTrack();
-              mEngine->setQueueKeepCurrent(
-                  mRecCache[sub], cur != nullptr ? cur->id : std::string());
             }
           }
         } else {
@@ -1933,6 +1967,11 @@ private:
           }
         }
         attempts = 3;
+        if (std::FILE *lf = std::fopen((mDataDir + "/lyric.log").c_str(), "a")) {
+          std::fprintf(lf, "成功 id=%.32s 第%d次 字节=%zu\n", target.id.c_str(),
+                       attemptNo, text.size());
+          std::fclose(lf);
+        }
         __android_log_print(ANDROID_LOG_INFO, kTag,
                             "歌词已获取 第%d次 %.16s", attemptNo,
                             target.id.c_str());
@@ -1940,6 +1979,12 @@ private:
         const long long backoffMs =
             (attemptNo == 1) ? 3000 : (attemptNo == 2 ? 8000 : 20000);
         nextTryMs = now + backoffMs;
+        if (std::FILE *lf = std::fopen((mDataDir + "/lyric.log").c_str(), "a")) {
+          std::fprintf(lf, "为空 id=%.32s title=%s audioId=%.32s 第%d次\n",
+                       target.id.c_str(), target.title.c_str(),
+                       target.audioId.c_str(), attemptNo);
+          std::fclose(lf);
+        }
         __android_log_print(ANDROID_LOG_WARN, kTag,
                             "歌词为空 第%d次 %.16s 下次重试 %lldms后", attemptNo,
                             target.id.c_str(), backoffMs);

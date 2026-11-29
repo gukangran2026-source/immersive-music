@@ -17,6 +17,7 @@ add_library(musicmod SHARED
     src/HttpClient.cpp
     src/HudUi.cpp
     src/RenderHook.cpp
+    src/WorldMesh.cpp
     src/qrcodegen.cpp
     # 酷狗服务库以二进制目标文件的形式链接进主 so（objcopy 产物），
     # 运行时释放到应用私有目录再 dlopen。这样分发包里只有一个 .so，
