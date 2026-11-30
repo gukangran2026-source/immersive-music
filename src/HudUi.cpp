@@ -2885,6 +2885,8 @@ std::string HudUi::takeOpenPlaylistRequest() {
 
 void HudUi::enterFavoritePlaylist(const std::string &id,
                                   const std::string &name) {
+  mNoMoreTracks = false;
+  mMoreTracksAtMs = 0;
   std::lock_guard<std::mutex> lock(mMutex);
   mFavOpenId = id;
   mFavOpenName = name;
@@ -4306,9 +4308,31 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
     // 「我的」页上这块区域属于透明度滑块，不能再当作播放进度条，
     // 否则调透明度会顺带把播放进度拖走。
     const bool progressHitAllowed = !(mTab == Tab::Mine);
-    if (progressHitAllowed && mShowProgress &&
-        insideRect(x, y, barX, barY - 28.0f, barW, 60.0f) &&
-        mDurationMs > 0) {
+    const bool progressHit =
+        progressHitAllowed && mShowProgress &&
+        insideRect(x, y, barX, barY - 28.0f, barW, 60.0f) && mDurationMs > 0;
+    // 中面板显示着进度条却没命中：把断在哪一环写清楚，
+    // 点一次就能判断是「没命中」还是「命中了但拖不动」。
+    if (!progressHit && mMode == Mode::Mini && mShowProgress &&
+        gTouchLog != nullptr) {
+      std::fprintf(gTouchLog,
+                   "进度条未命中 x=%.0f y=%.0f | 条 %.0f,%.0f 宽%.0f"
+                   " 时长=%lld 允许=%d 距条y=%.0f\n",
+                   x, y, barX, barY, barW,
+                   static_cast<long long>(mDurationMs),
+                   progressHitAllowed ? 1 : 0, y - barY);
+      std::fflush(gTouchLog);
+    }
+    if (progressHit) {
+      if (gTouchLog != nullptr) {
+        std::fprintf(gTouchLog,
+                     "进度条命中 x=%.0f y=%.0f | 条 %.0f,%.0f 宽%.0f"
+                     " 时长=%lld 形态=%d\n",
+                     x, y, barX, barY, barW,
+                     static_cast<long long>(mDurationMs),
+                     static_cast<int>(mMode));
+        std::fflush(gTouchLog);
+      }
       mDrag = Drag::Progress;
       // 必须置位：移动事件在分发前面就有一道 `if (!mTracking) return false`，
       // 而进度条的拖动处理在那道门之后。不置位的话每次移动都被挡住，
@@ -4435,6 +4459,22 @@ bool HudUi::handleTouchLocked(int action, float x, float y, long long timeMs,
       mListScroll -= (y - mGrabY) / kRowH;
       if (mListScroll < 0.0f) {
         mListScroll = 0.0f;
+      }
+      // 滑到底部时请求下一批。必须在钳制之前判断，否则永远等于上限。
+      //
+      // 只对「收藏页 → 某个歌单的第二层」生效。
+      // 推荐页（红心/探索/小众）和搜索结果是固定列表，没有下一页；
+      // 1.64 漏了这个限制，在这些页面滑到底时也发请求，
+      // main 会按「上一次打开的收藏歌单」去拉第 N 页，
+      // 把不相干的歌追加到当前列表里 —— 表现为列表越滑越长。
+      if (!mNoMoreTracks && mTrackCount > 0 &&
+          mListScroll >= maxScroll - 0.5f && mTab == Tab::Favorites &&
+          mFavView == 1 && mQueueView == 0) {
+        const long long nowT = nowMs();
+        if (mMoreTracksAtMs == 0 || nowT - mMoreTracksAtMs > 800) {
+          mMoreTracksAtMs = nowT;
+          mMoreTracksRequest.store(1);
+        }
       }
       if (mListScroll > maxScroll) {
         mListScroll = maxScroll;
@@ -5401,6 +5441,23 @@ bool HudUi::submit() {
       }
       marqueeFit(out, x + padL, cyMid - titleSize * 0.5f, titleSize, titleW,
                  tref, kTextMain, nowMs(), barGuard, true);
+    }
+
+    // 底部进度条：只表示「播到哪了」。
+    // 不可拖动 —— 触摸侧完全没有为它写判定，点它只会落到
+    // 「按住歌名」的拖动候选上，不会改变播放位置。
+    // 也不画「已播 / 总时长」文字。
+    if (mShowProgress && mDurationMs > 0) {
+      const float pbX = x + padL;
+      const float pbW = std::max(40.0f, w - padL * 2.0f);
+      const float pbY = y + h - 6.0f;
+      roundRect(out, pbX, pbY, pbW, 4.0f, 2.0f, kTrack);
+      const float pr = std::min(
+          1.0f, std::max(0.0f, static_cast<float>(mPositionMs) /
+                                  static_cast<float>(mDurationMs)));
+      if (pr > 0.001f) {
+        roundRect(out, pbX, pbY, pbW * pr, 4.0f, 2.0f, kAccent);
+      }
     }
 
     // 单行条不放播放顺序按钮：它只在大面板里出现。

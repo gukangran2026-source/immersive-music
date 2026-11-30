@@ -76,7 +76,22 @@ public:
   // 当前缓存里的歌单列表。
   const std::vector<PlaylistInfo> &playlists() const { return mPlaylists; }
   // 按 listid 拉某个歌单的全部歌曲，成功返回 true，结果放 tracks()。
-  bool loadPlaylistTracks(const std::string &listId);
+  // gid 是歌单的 list_create_gid。收藏来的别人的歌单必须靠它走公开歌单
+  // 接口，只传 listid 是查不到内容的。
+  bool loadPlaylistTracks(const std::string &listId,
+                          const std::string &gid = std::string());
+  // 当前歌单的分页上下文。
+  std::string mCurListId;
+  std::string mCurGid;
+  int mCurPage{0};
+  bool mCurUseGcid{false};
+  int mPlaylistTotal{0};
+  bool mHasMore{false};
+  // 网络诊断日志：游戏进程的 logcat 抓不到，问题只能落盘。
+  void netLog(const std::string &line);
+  // 追加下一批歌单曲目（滑到底时调用）。没有更多时返回 false。
+  bool loadPlaylistTracksMore();
+  int playlistTotal() const { return mPlaylistTotal; }
   // 记住玩家选中的歌单，之后 addToFavorites 就往这个歌单里加。
   void setActivePlaylist(const std::string &listId) { mFavListId = listId; }
   const std::string &activePlaylistId() const { return mFavListId; }

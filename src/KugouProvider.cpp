@@ -106,6 +106,22 @@ const nlohmann::json *pickTrackArray(const nlohmann::json &root) {
       return &(*data)[key];
     }
   }
+  // 字段名未知时按内容兜底。
+  // 公开歌单接口 /playlist/track/all 的返回里，data 下只有
+  // begin_idx / pagesize / count / userid / list_info 等，
+  // 曲目数组挂在别的键上，名字不是 lists/info/list/songs 之一。
+  // 判定条件：非空数组、首元素是对象、且带 hash / mixsongid / name。
+  for (auto it = data->begin(); it != data->end(); ++it) {
+    const auto &value = it.value();
+    if (!value.is_array() || value.empty() || !value.front().is_object()) {
+      continue;
+    }
+    const auto &first = value.front();
+    if (first.contains("hash") || first.contains("mixsongid") ||
+        first.contains("name")) {
+      return &value;
+    }
+  }
   return nullptr;
 }
 
@@ -869,7 +885,23 @@ bool KugouProvider::loadPlaylists() {
   }
 }
 
-bool KugouProvider::loadPlaylistTracks(const std::string &listId) {
+namespace {
+// 每次拉取的条数。实测 500 会让服务库回 502，100 稳定。
+constexpr int kPlaylistPage = 100;
+} // namespace
+
+void KugouProvider::netLog(const std::string &line) {
+  if (mDataDir.empty()) {
+    return;
+  }
+  std::ofstream out(mDataDir + "/kugou.log", std::ios::app);
+  if (out) {
+    out << line << '\n';
+  }
+}
+
+bool KugouProvider::loadPlaylistTracks(const std::string &listId,
+                                       const std::string &gid) {
   // pagesize 必须小一点：实测 500 会让服务库回 HTTP 502，
   // 表现为「点歌单打开失败」。100 稳定。
   if (mPort <= 0 || mToken.empty()) {
@@ -886,26 +918,92 @@ bool KugouProvider::loadPlaylistTracks(const std::string &listId) {
   const std::string path = "/playlist/track/all/new?listid=" +
                            urlEncode(listId) + "&page=1&pagesize=100" +
                            cookieArg;
-  const HttpResult result = httpGet(mPort, path, 12000);
+  HttpResult result = httpGet(mPort, path, 12000);
+  // 服务库偶发 5xx：代码里已记录「pagesize 500 会回 HTTP 502」，
+  // 说明 5xx 是这个服务库的已知行为，重试一次通常能过。
+  // 只重试 5xx，超时不重试，免得把一次失败拖成两次等待。
+  if (!result.ok && result.status >= 500) {
+    netLog("歌单歌曲 5xx 重试 listid=" + listId + " status=" +
+           std::to_string(result.status));
+    result = httpGet(mPort, path, 8000);
+  }
+  // 数一数响应里有几首歌：-1 表示结构不对（没有 data.info），
+  // 0 表示承认是歌单但里面没歌，>0 才有内容。
+  auto infoCount = [](const std::string &body) -> int {
+    try {
+      const auto j = nlohmann::json::parse(body);
+      const nlohmann::json *arr = pickTrackArray(j["data"]);
+      return arr != nullptr ? static_cast<int>(arr->size()) : -1;
+    } catch (const std::exception &) {
+      return -1;
+    }
+  };
+
+  const int primaryCount =
+      (result.ok && !result.body.empty()) ? infoCount(result.body) : -1;
+
+  // 第二路：收藏的别人的歌单。
+  //
+  // 路由区分（来自服务库源码 reference/md3rust/modules/playlist.rs）：
+  //   /playlist/track/all/new → 内部转发 /v4/get_list_all_file，
+  //                             只认 listid + userid，只能取【自己】的歌单；
+  //                             拿收藏项 id 去调，服务端回
+  //                             502 + {"status":0,"error_code":30203}。
+  //   /playlist/track/all     → 内部转发 /pubsongs/v2/get_other_list_file_nofilt，
+  //                             参数是 global_collection_id，能取任何公开歌单。
+  //                             注意：不能直接请求 pubsongs 那条，它不是暴露端点。
+  bool usedGcid = false;
+  if (primaryCount <= 0 && !gid.empty()) {
+    const std::string path2 = "/playlist/track/all?global_collection_id=" +
+                              urlEncode(gid) + "&page=1&pagesize=100" + cookieArg;
+    netLog("歌单改走 global_collection_id listid=" + listId + " gid=" + gid +
+           " 主路状态=" + std::to_string(result.status) +
+           " 主路歌曲数=" + std::to_string(primaryCount));
+    const HttpResult r2 = httpGet(mPort, path2, 12000);
+    const int secondCount =
+        (r2.ok && !r2.body.empty()) ? infoCount(r2.body) : -1;
+    if (secondCount > 0) {
+      result = r2;
+      usedGcid = true;
+      netLog("global_collection_id 命中 gid=" + gid +
+             " 歌曲数=" + std::to_string(secondCount));
+      __android_log_print(ANDROID_LOG_INFO, kTag,
+                          "歌单走 global_collection_id ok gid=%.24s 共 %d 首",
+                          gid.c_str(), secondCount);
+    } else {
+      netLog("global_collection_id 未命中 gid=" + gid + " status=" +
+             std::to_string(r2.status) + " 歌曲数=" +
+             std::to_string(secondCount) + " body=" + r2.body.substr(0, 240));
+    }
+  }
+
   if (!result.ok || result.body.empty()) {
-    mLastError = "歌单歌曲请求失败";
+    const std::string why =
+        result.status > 0 ? std::to_string(result.status) : std::string("无响应");
+    mLastError = "歌单歌曲请求失败(" + why + ")";
+    netLog("歌单歌曲失败 listid=" + listId + " status=" + why +
+           " body=" + result.body.substr(0, 240));
+    __android_log_print(ANDROID_LOG_WARN, kTag,
+                        "歌单歌曲失败 listid=%.24s status=%d body=%.200s",
+                        listId.c_str(), result.status, result.body.c_str());
     return false;
   }
   try {
     const auto root = nlohmann::json::parse(result.body);
     const auto &data = root["data"];
-    // 空歌单的返回里没有 info 数组。这是正常状态，不是解析失败：
-    // 清空当前列表并返回 true，让 UI 进到第二层显示「这个歌单还是空的」。
-    if (!data.is_object() || !data.contains("info") ||
-        !data["info"].is_array()) {
+    // 曲目数组的字段名在不同接口下不一样，按内容找，不写死 info。
+    const nlohmann::json *trackArr = pickTrackArray(data);
+    if (trackArr == nullptr) {
       mTracks.clear();
+      netLog("歌单找不到曲目数组 listid=" + listId +
+             " body=" + result.body.substr(0, 800));
       __android_log_print(ANDROID_LOG_INFO, kTag,
-                          "歌单 %s 为空(无 info 数组)", listId.c_str());
+                          "歌单 %s 为空(找不到曲目数组)", listId.c_str());
       return true;
     }
     std::vector<Track> parsed;
-    parsed.reserve(data["info"].size());
-    for (const auto &item : data["info"]) {
+    parsed.reserve(trackArr->size());
+    for (const auto &item : *trackArr) {
       Track track;
       track.id = jsonString(item, "hash");
       track.fileId = jsonString(item, "fileid");
@@ -950,14 +1048,145 @@ bool KugouProvider::loadPlaylistTracks(const std::string &listId) {
       parsed.push_back(std::move(track));
     }
     mTracks = std::move(parsed);
-    __android_log_print(ANDROID_LOG_INFO, kTag, "歌单 %s 加载 %zu 首",
-                        listId.c_str(), mTracks.size());
+    // 记下分页上下文，供「滑到底自动加载下一批」使用。
+    mCurListId = listId;
+    mCurGid = gid;
+    mCurPage = 1;
+    mCurUseGcid = usedGcid;
+    mPlaylistTotal = 0;
+    if (data.is_object() && data.contains("count") &&
+        data["count"].is_number()) {
+      mPlaylistTotal = data["count"].get<int>();
+    }
+    mHasMore = (mPlaylistTotal > 0)
+                   ? (static_cast<int>(mTracks.size()) < mPlaylistTotal)
+                   : (mTracks.size() >= static_cast<std::size_t>(kPlaylistPage));
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+                        "歌单 %s 加载 %zu 首 总数=%d 还有更多=%d 走gcid=%d",
+                        listId.c_str(), mTracks.size(), mPlaylistTotal,
+                        mHasMore ? 1 : 0, usedGcid ? 1 : 0);
+    netLog("歌单加载 listid=" + listId + " 首数=" +
+           std::to_string(mTracks.size()) + " 总数=" +
+           std::to_string(mPlaylistTotal) + " 还有更多=" +
+           std::to_string(mHasMore ? 1 : 0) + " gcid=" +
+           std::to_string(usedGcid ? 1 : 0));
     // 解析出 0 首也返回 true：空歌单是可进入的正常状态。
     return true;
   } catch (const std::exception &error) {
     mLastError = "歌单歌曲解析失败";
     __android_log_print(ANDROID_LOG_WARN, kTag, "歌单歌曲解析失败: %s",
                         error.what());
+    return false;
+  }
+}
+
+bool KugouProvider::loadPlaylistTracksMore() {
+  if (mPort <= 0 || mToken.empty()) {
+    return false;
+  }
+  if (!mHasMore || mCurListId.empty()) {
+    return false;
+  }
+  const int nextPage = mCurPage + 1;
+  const std::string cookieText = "token=" + mToken + "; userid=" + mUserId;
+  const std::string cookieArg = "&cookie=" + urlEncode(cookieText);
+  const std::string pageArg =
+      "&page=" + std::to_string(nextPage) + "&pagesize=" +
+      std::to_string(kPlaylistPage);
+  // 走哪条路由必须与第一页一致，否则页码语义不同会取到重复内容。
+  std::string path;
+  if (mCurUseGcid && !mCurGid.empty()) {
+    path = "/playlist/track/all?global_collection_id=" + urlEncode(mCurGid) +
+           pageArg + cookieArg;
+  } else {
+    path = "/playlist/track/all/new?listid=" + urlEncode(mCurListId) +
+           pageArg + cookieArg;
+  }
+  const HttpResult result = httpGet(mPort, path, 12000);
+  if (!result.ok || result.body.empty()) {
+    netLog("歌单更多页失败 page=" + std::to_string(nextPage) + " status=" +
+           std::to_string(result.status) + " body=" +
+           result.body.substr(0, 240));
+    return false;
+  }
+  try {
+    const auto root = nlohmann::json::parse(result.body);
+    const nlohmann::json *arr = pickTrackArray(root["data"]);
+    if (arr == nullptr) {
+      mHasMore = false;
+      netLog("歌单更多页无曲目数组 page=" + std::to_string(nextPage) +
+             " body=" + result.body.substr(0, 400));
+      return false;
+    }
+    // 字段映射必须与 loadPlaylistTracks 首次解析保持一致，
+    // 否则第一页和第二页的曲目会出现「能播/不能播」的差异。
+    std::vector<Track> parsed;
+    parsed.reserve(arr->size());
+    for (const auto &item : *arr) {
+      Track track;
+      track.id = jsonString(item, "hash");
+      track.fileId = jsonString(item, "fileid");
+      track.albumId = jsonString(item, "album_id");
+      track.audioId = jsonString(item, "mixsongid");
+      if (track.audioId.empty()) {
+        track.audioId = jsonString(item, "audio_id");
+      }
+      if (item.contains("singerinfo") && item["singerinfo"].is_array() &&
+          !item["singerinfo"].empty()) {
+        std::string joined;
+        for (const auto &singer : item["singerinfo"]) {
+          const std::string one = cleanText(jsonString(singer, "name"));
+          if (one.empty()) {
+            continue;
+          }
+          if (!joined.empty()) {
+            joined += "、";
+          }
+          joined += one;
+        }
+        track.artist = joined;
+      }
+      track.title = stripAudioName(cleanText(jsonString(item, "name")));
+      if (track.title.empty()) {
+        track.title = cleanText(jsonString(item, "name"));
+      }
+      if (item.contains("timelen") && item["timelen"].is_number()) {
+        track.durationMs = item["timelen"].get<long long>();
+      }
+      if (track.id.empty() || track.title.empty()) {
+        continue;
+      }
+      parsed.push_back(std::move(track));
+    }
+    if (parsed.empty()) {
+      mHasMore = false;
+      return false;
+    }
+    // 去重：翻页期间歌单可能被编辑，重复项会让列表里出现两首一样的。
+    std::set<std::string> seen;
+    for (const auto &t : mTracks) {
+      seen.insert(t.id);
+    }
+    std::size_t added = 0;
+    for (auto &t : parsed) {
+      if (seen.insert(t.id).second) {
+        mTracks.push_back(std::move(t));
+        ++added;
+      }
+    }
+    mCurPage = nextPage;
+    if (mPlaylistTotal > 0) {
+      mHasMore = static_cast<int>(mTracks.size()) < mPlaylistTotal;
+    } else {
+      mHasMore = arr->size() >= static_cast<std::size_t>(kPlaylistPage);
+    }
+    netLog("歌单更多页 page=" + std::to_string(nextPage) + " 新增=" +
+           std::to_string(added) + " 累计=" + std::to_string(mTracks.size()) +
+           " 总数=" + std::to_string(mPlaylistTotal) + " 还有更多=" +
+           std::to_string(mHasMore ? 1 : 0));
+    return added > 0;
+  } catch (const std::exception &error) {
+    netLog(std::string("歌单更多页解析失败: ") + error.what());
     return false;
   }
 }

@@ -492,7 +492,7 @@ public:
       // 版本戳：每次启动写一次，用于确认当前加载的是哪一版模组。
       std::ofstream stamp(mDataDir + "/build_stamp.txt");
       if (stamp) {
-        stamp << "ui_version=170\nbuild=2026-11-28 23:15\n"
+        stamp << "ui_version=176\nbuild=2026-11-28 23:15\n"
                  "fix=modid_from_dirname,dark_theme_default,cover_toggle_batch,"
                  "cover_switch_saved,marquee_slow_smooth,ascii_width_062,"
                  "bar_3btn_shift,expanded_fixed_no_drag,modmenu_pos_removed,"
@@ -1161,6 +1161,23 @@ private:
         }
         // 进收藏页时重新拉歌单列表（第一层）。
         // 收藏页不做缓存：玩家刚点过爱心，切过来必须看到最新结果。
+        // 歌单列表滑到底：追加下一批。
+        // 先把标志取出来（exchange 会清零），再做条件判断：
+        // 条件不满足时也要把标志清掉，否则它会一直挂着，
+        // 下次进收藏歌单时立刻误触发一次。
+        const int moreTracksReq = mUi.takeMoreTracksRequest();
+        if (moreTracksReq != 0 && mKugou != nullptr && mKugou->loggedIn() &&
+            mUi.currentTab() == 3) {  // Tab::Favorites
+          
+          if (mKugou->loadPlaylistTracksMore()) {
+            mFavoriteList = mKugou->tracks();
+            mUi.setListTracks(mFavoriteList);
+            mUi.setNoMoreTracks(false);
+          } else {
+            // 没有更多了：告诉界面别再请求。
+            mUi.setNoMoreTracks(true);
+          }
+        }
         if (mUi.takeFavoriteListRequest() != 0 && mKugou != nullptr &&
             mKugou->loggedIn()) {
           if (mKugou->loadPlaylists()) {
@@ -1318,7 +1335,21 @@ private:
         // 点了某个歌单：拉它的曲目，然后进第二层。
         const std::string openId = mUi.takeOpenPlaylistRequest();
         if (!openId.empty() && mKugou != nullptr && mKugou->loggedIn()) {
-          if (mKugou->loadPlaylistTracks(openId)) {
+          // 歌单名先查出来：打开失败的提示里也要用它，
+          // 所以不能声明在成功分支里。
+          std::string openName = openId;
+          std::string openGid;
+          bool isDefaultList = false;
+          for (const auto &pl : mKugou->playlists()) {
+            if (pl.id == openId) {
+              openName = pl.name;
+              openGid = pl.gid;
+              isDefaultList = pl.isDefault;
+              break;
+            }
+          }
+          // gid 必须传：收藏来的别人的歌单只能靠它查到歌曲。
+          if (mKugou->loadPlaylistTracks(openId, openGid)) {
             const std::vector<musicmod::Track> songs = mKugou->tracks();
             mFavoriteList = songs;
             mUi.setListTracks(songs);
@@ -1327,16 +1358,6 @@ private:
             // 之前这一行会让爱心加到你正在浏览的歌单，
             // 然后你去「默认收藏」里找当然找不到。
             // 收藏目标固定由 is_def==1 决定，见 favoritesListId()。
-            // 从歌单列表里找名字，交给 UI 显示在页头。
-            std::string name = openId;
-            bool isDefaultList = false;
-            for (const auto &pl : mKugou->playlists()) {
-              if (pl.id == openId) {
-                name = pl.name;
-                isDefaultList = pl.isDefault;
-                break;
-              }
-            }
             // 「默认收藏」这一层的歌曲本身就是收藏内容：把 id 灌进集合，
             // 行内心形才会显示实心。这条路径原来从不灌集合，
             // 所以收藏页第二层整列都是空心，看起来像「收藏了却没收藏」。
@@ -1349,12 +1370,14 @@ private:
               }
               mUi.setFavoriteIds(favIds);
             }
-            mUi.enterFavoritePlaylist(openId, name);
+            mUi.enterFavoritePlaylist(openId, openName);
             __android_log_print(ANDROID_LOG_INFO, kTag,
-                                "歌单已打开 %s 共 %zu 首", name.c_str(),
+                                "歌单已打开 %s 共 %zu 首", openName.c_str(),
                                 songs.size());
           } else {
-            mUi.notify("打开歌单失败: " + mKugou->lastError(), 4000);
+            mUi.notify("打开歌单失败[" + openName + "]: " +
+                           mKugou->lastError(),
+                       4000);
             __android_log_print(ANDROID_LOG_WARN, kTag, "打开歌单失败: %s",
                                 mKugou->lastError().c_str());
           }

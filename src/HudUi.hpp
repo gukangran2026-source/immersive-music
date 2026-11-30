@@ -35,6 +35,15 @@ public:
   std::string takeFavoriteQuery();
   // 取出一次「重新拉收藏列表」请求。非 0 表示要拉。
   int takeFavoriteListRequest() { return mFavoriteListRequest.exchange(0); }
+  // 歌单列表滑到底时的「加载下一批」请求。
+  int takeMoreTracksRequest() { return mMoreTracksRequest.exchange(0); }
+  void setNoMoreTracks(bool v) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mNoMoreTracks = v;
+    if (!v) {
+      mMoreTracksAtMs = 0;
+    }
+  }
   // 填入收藏页第一层的歌单列表（由 main 调用）。
   void setFavoritePlaylists(const std::vector<PlaylistInfo> &list);
   // 取出一次「打开某个歌单」的请求，返回 listid，空表示没有。
@@ -774,6 +783,9 @@ private:
   std::atomic<int> mFavoriteQueryPending{0};
   // 有非 0 表示需要重新拉取「收藏」页列表。
   std::atomic<int> mFavoriteListRequest{0};
+  std::atomic<int> mMoreTracksRequest{0};
+  bool mNoMoreTracks{false};
+  long long mMoreTracksAtMs{0};
   // 收藏页当前层级：0=歌单列表，1=某歌单的歌曲列表。
   int mFavView{0};
   // 收藏页第一层的数据（歌单摘要）。
