@@ -1,6 +1,6 @@
 # Immersive Music
 
-A native Minecraft **Bedrock Edition** mod that renders an interactive music player overlay directly on top of the game world. It streams music from Kugou Music (酷狗概念版), with synced lyrics, album art, search, and QR-code login.
+A native Minecraft **Bedrock Edition** mod that renders an interactive music player overlay directly on top of the game world. It supports several music sources — Kugou Concept Edition, Kugou Music (web), NetEase Cloud Music and local files — and playlists can mix sources. Synced lyrics, album art, search and QR-code login included.
 
 > The primary documentation is in Chinese — see [README.md](README.md). This file is the English translation.
 
@@ -24,7 +24,8 @@ The panel is a complete music player UI: album art, track info, progress bar, tr
 | Playback | Play / pause / previous / next / seek by dragging the progress bar |
 | Lyrics | Line-by-line highlighting, KRC per-character format, follows playback |
 | Album art | Fetched from the platform, can be toggled in the mod menu |
-| Search | Keyword search over the online catalogue |
+| Search | Keyword search (Kugou Concept Edition / Kugou Music web) |
+| Music sources | Kugou Concept Edition / Kugou Music (web) / NetEase Cloud / local files; switch the foreground source at any time |
 | Recommendations | Recommended playlists and daily picks |
 | Library | Favourites and user playlists once signed in |
 | QR login | Scan-to-authorise; tokens are stored on device only |
@@ -32,6 +33,20 @@ The panel is a complete music player UI: album art, track info, progress bar, tr
 | Appearance | Theme (dark / light / follow-time), font scale, panel opacity |
 | Position memory | The bar and medium panels each remember where you dragged them |
 | Autosave | All settings and playback state are written to disk in real time |
+
+## Music sources
+
+Status is stated as-implemented; unfinished sources are marked as such.
+
+| Source | Status | What works | Limits |
+|---|---|---|---|
+| Kugou Concept Edition | Complete (primary) | QR / SMS login, search (songs / albums / artists), favourites, saved playlists, Explore / Niche, artist & album pages, similar-continuation, add/remove favourites | Login required |
+| Kugou Music (web) | Usable | No login needed: recommendations, search, playback; paid tracks fall back to the service library | No login state, no favourites, cannot open online playlists in-mod |
+| NetEase Cloud | Partial | QR login, daily picks, hot chart, roam, playlist list, playback | No in-mod favourites; keyword search still returns Kugou results |
+| Local files | Usable | Pick a folder and play local audio files | No playlists or favourites |
+| QQ Music | **Unfinished** | Only the chart endpoint is wired up; search returns 500 and playback needs login | Entry hidden from the source panel |
+
+The queue may mix tracks from several sources: each track is resolved through its own source, regardless of which source is in the foreground.
 
 ## Requirements
 
@@ -60,6 +75,25 @@ Cycled by the resize button, with an animated transition:
 3. Launch the game and enter any world.
 
 Players never have to place files by hand. The mod creates its own data directory on first run.
+
+### Which package to install (ABI)
+Two builds with identical features; only the C++ runtime ABI differs.
+
+| Set | Filename tag | ABI tag | Host |
+|---|---|---|---|
+| A (try first) | `LLVM19` | `ne190000` | preloader built with LLVM 19 (most common) |
+| B | `LLVM18` | `ne180000` | preloader built with LLVM 18 |
+
+Do **not** guess from the launcher version — identical launcher versions can ship different preloader ABIs. Read the tag directly:
+
+```bash
+PID=$(pidof com.mojang.minecraftpe)
+P=$(grep libpreloader.so /proc/$PID/maps | head -1 | sed 's/.* //')
+strings "$P" | grep -c ne190000   # >0 -> set A
+strings "$P" | grep -c ne180000   # >0 -> set B
+```
+
+Rather not run commands? Try **LLVM19** first and restart the game; if the panel does not appear, remove it and install **LLVM18**, then restart again. Never keep both installed — they overwrite each other. If neither works, the launcher is too old (logcat shows `界面: module=0 draw=0`) and switching ABI will not help.
 
 > The directory name inside the `levipack` becomes the mod ID. The package ships with a directory named `MusicMod`. If it gets renamed, the mod adapts automatically — see *Mod ID must equal the directory name* below.
 
@@ -209,6 +243,9 @@ This is an **unofficial, independent third-party mod**. It is **not affiliated w
 One more note: if you found this via a search engine — **this is not a ready-to-use product for regular players.** It requires a specific launcher (LeviLauncher) on a specific architecture (arm64-v8a), and you must supply the service library dependency yourself.
 
 ## Credits
+
+### Contributors
+- **Jeno081209** — development and testing.
 
 ### MD3 Music
 
