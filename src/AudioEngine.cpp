@@ -44,6 +44,14 @@ std::string AudioEngine::resolveUri(const Track &track) {
     const auto it = mProviders.find(track.source);
     if (it != mProviders.end() && it->second != nullptr) {
       prov = it->second;
+    } else {
+      // 登记表里没有这个 source：只能回落到当前前台源。
+      // 跨源队列里出现这条日志，就说明某个 Provider 赋的 source 值
+      // 与 main.cpp 的 setProviderFor 键名不一致。回落到别的平台后
+      // 取流必然失败，界面显示「没有版权」，但真实原因是源没登记。
+      __android_log_print(ANDROID_LOG_WARN, kTag,
+                          "曲目的 source 未登记，回落到当前源: %s (source=%s)",
+                          track.title.c_str(), track.source.c_str());
     }
   } else {
     // 空 source 会退回当前源解析。跨源队列里出现这条日志，

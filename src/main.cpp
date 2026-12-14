@@ -866,16 +866,12 @@ public:
       const std::string selfInfo = mNetease->selfTest();
       __android_log_print(ANDROID_LOG_INFO, kTag, "网易云加密自检: %s",
                           selfInfo.c_str());
-      if (mEngine != nullptr) {
-        mEngine->setProviderFor("netease", mNetease.get());
-        mEngine->setProviderFor("kugou", mKugouWeb.get());
-        mEngine->setProviderFor("local", mLocal.get());
-        mEngine->setProviderFor("qq", mQq.get());
-        // 酷狗音乐源的播放兜底：同一个酷狗账号走服务库取 VIP 直链。
-        if (mKugouWeb != nullptr && mKugou != nullptr) {
-          mKugouWeb->setFallbackProvider(mKugou.get());
-        }
-      }
+      // 多源解析器登记不在这里做：load() 运行时 mEngine 还是 nullptr
+      // （enable() 才 new），这一整块 if 恒为假，历史上从未执行过一次，
+      // 于是 mProviders 始终是空表 —— 这是「跨源播放报没有版权」的
+      // 最深层原因。真正的登记已移到 enable() 建引擎之后，
+      // 见那里的「多源解析器登记（必须在这里，不能在 load()）」段。
+      // 留这段注释是为了防止有人再把登记搬回 load()。
       // 上次填过的本地目录：启动就读回来，切到本地源不用再输一次。
       const std::string savedDir = mUi.localDir();
       if (!savedDir.empty() && mLocal != nullptr) {
@@ -1034,6 +1030,28 @@ public:
     mEngine = std::make_unique<musicmod::AudioEngine>(mJavaVm);
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 音频引擎已建");
     mEngine->setProvider(mProvider.get());
+    // ===== 多源解析器登记（必须在这里，不能在 load()）=====
+    // 必须在 AudioEngine 构造之后登记：load() 阶段 mEngine 还是 nullptr，
+    // 那里原先那整块 if (mEngine != nullptr) 恒为假、从未执行过一次。
+    // 键必须与各 Provider 真正写进 Track.source 的值逐字一致：
+    //   KugouProvider(概念版) -> "kugoucon"
+    //   KugouWebProvider       -> "kugou"
+    //   NeteaseProvider        -> "netease"
+    //   LocalProvider          -> "local"
+    //   QqProvider             -> "qq"
+    // 少登记一个键的后果：跨源队列播到该源曲目时，resolveUri/providerFor
+    // 查不到就静默回落到「当前前台源」，拿别人的 id 去请求，取流必然为空，
+    // 界面只会说「当前曲目没有播放版权」—— 这就是本 bug 的真实成因。
+    mEngine->setProviderFor("kugoucon", mKugou.get());
+    mEngine->setProviderFor("kugou", mKugouWeb.get());
+    mEngine->setProviderFor("netease", mNetease.get());
+    mEngine->setProviderFor("local", mLocal.get());
+    mEngine->setProviderFor("qq", mQq.get());
+    // 酷狗音乐源的播放兜底：同一个酷狗账号走服务库取 VIP 直链。
+    // 这段也必须在引擎创建后执行，否则 mFallback 永远是空指针。
+    if (mKugouWeb != nullptr && mKugou != nullptr) {
+      mKugouWeb->setFallbackProvider(mKugou.get());
+    }
     mEngine->setStatePath(mDataDir + "/progress.json");
     // 播放降级缓存目录：CDN 抖动时把音频取到本地再播。
     mEngine->setCacheDir(mDataDir + "/cache");
@@ -1411,9 +1429,11 @@ private:
     }
     if (kugouReady) {
       mEngine->setProvider(mKugou.get());
-      // 登记到多源表：队列里 source=="kugou" 的条目永远走它解析，
-      // 即使当前前台源已经切到别的平台。
-      mEngine->setProviderFor("kugou", mKugou.get());
+      // 解析器登记已在 enable() 统一完成（kugoucon -> 概念版服务库、
+      // kugou -> 网页版，并挂好网页版到概念版的 fallback）。
+      // 这里原来还有一行 setProviderFor("kugou", mKugou)：
+      // 它会把"kugou"键从网页版顶成概念版，让 KugouWebProvider 的
+      // 网页直链路径和 fallback 链永远走不到，故删除。
       // 启动时 mKugou->tracks() 还留着上一次搜索的结果（下面 target=2 是
       // 「探索」，所以多半就是探索/每日推荐那批），直接 setListTracks
       // 等于把探索的内容摆进红心页 —— 这就是「刚进游戏红心是探索歌单」。
