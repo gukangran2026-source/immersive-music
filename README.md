@@ -57,6 +57,7 @@ Minecraft 基岩版（Bedrock）原生模组。在游戏世界内绘制一个可
 | 架构 | arm64-v8a |
 | 系统 | Android 8.0 以上（已在 Android 14 验证） |
 | 模组类型 | `preload-native`，入口 `libmusicmod.so` |
+| C++ 运行库 | 分两套：LLVM 19（`ne190000`）与 LLVM 18（`ne180000`）。必须与宿主 preloader 的版本一致，否则 dlopen 之后生命周期调用会崩。详见「安装」 |
 
 ## 三种形态
 
@@ -70,7 +71,32 @@ Minecraft 基岩版（Bedrock）原生模组。在游戏世界内绘制一个可
 
 ## 安装
 
-1. 下载 `.levipack` 包。
+1. 下载 `.levipack` 包。**先确认该下哪一套** —— 本模组提供两套构建，
+   功能完全相同，只有 C++ 运行库 ABI 不同：
+
+   | 套 | 文件名标记 | ABI 标记 | 适用宿主 |
+   |---|---|---|---|
+   | A | `5802585c` | `ne190000` | preloader 用 LLVM 19 编 |
+   | B | `LLVM18` | `ne180000` | preloader 用 LLVM 18 编 |
+
+   **不要按启动器版本号猜该装哪套。** 实测出现过「同样是 LeviLauncher 1.7.1，
+   一个用户能用、一个不能用」的情况 —— 版本号相同不代表 preloader 的
+   libc++ 版本相同。可靠办法是直接读宿主 preloader 里的 ABI 标记：
+
+   ```bash
+   PID=$(pidof com.mojang.minecraftpe)
+   P=$(grep libpreloader.so /proc/$PID/maps | head -1 | sed 's/.* //')
+   strings "$P" | grep -c ne190000   # >0 -> 装 A 套
+   strings "$P" | grep -c ne180000   # >0 -> 装 B 套
+   ```
+
+   仓库根目录的 `沉浸播放-自查.sh` 会把这一项、宿主接口解析结果、
+   已装模组的 ABI 一起打印出来，出问题直接跑它。
+
+   **另一种「面板根本不出现」的情况**：如果 logcat 里出现
+   `界面: module=0 draw=0 ...`，说明宿主 preloader 缺少
+   `pl::modmenu::registerModule` 等函数，属于启动器版本过旧，
+   换 ABI 包解决不了，需要升级启动器。
 2. 打开 LeviLauncher，进入「模组」页面，导入该包。
 3. 启动游戏并进入任意世界，面板会出现。
 
@@ -212,6 +238,15 @@ E Preloader: Rejected Mod Menu module musicmod.hud:
 3. 只支持 LeviLauncher，其它启动器的加载路径不同。
 4. 大面板固定居中，不可拖动（设计决定，不是缺陷）。
 5. 音乐来源依赖第三方服务，接口随时可能变化导致失效。
+
+## 已知限制补充（4.3.7）
+
+- 3D 歌词开启「方向锁定」后，绕到歌词背面看到的字是**左右镜像**的。
+  4.3.7 起背面可见（此前是整块空白），但补的是同一组顶点反序提交，
+  几何上就是镜像。不开启方向锁定（默认关）时字永远正对相机，不存在此问题。
+- 3D 歌词的「准星挤开」只在「跟随玩家」和「超出视野自动拉回」
+  两个开关都打开时生效。这是早期定下的设计：只开跟随时，
+  字应该老实跟着相机走，玩家主动把准星移到字上它不该弹开。
 
 ## 免责声明
 

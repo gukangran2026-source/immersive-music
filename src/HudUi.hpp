@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -46,6 +47,60 @@ public:
   }
   // 填入收藏页第一层的歌单列表（由 main 调用）。
   void setFavoritePlaylists(const std::vector<PlaylistInfo> &list);
+  // 收藏目标变更（选歌单）时通知 main，由它转给当前音源。
+  void onFavTargetChanged(
+      std::function<void(const std::string &, const std::string &)> cb) {
+    mFavTargetChanged = std::move(cb);
+  }
+  const std::string favTargetId() const { return favTargetIdOf(mMusicSource); }
+  const std::string favTargetName() const {
+    return favTargetNameOf(mMusicSource);
+  }
+  // 切歌源时由 main 通知，收藏目标随之切换。
+  // 切源：同时把 mLoggedIn / mUserLabel 换成该源的登录态镜像。
+  void setMusicSource(const std::string &src);
+  // 切源后强制回到推荐页第一栏：否则停在「我的/收藏」时
+  // 列表区显示的是旧页内容，看起来像「切源没刷新」。
+  void resetToRecommendTab();
+  // 当前源的显示名（酷狗概念版 / 酷狗 / 网易云 / QQ音乐 / 本地）。
+  std::string currentSourceName() const;
+  // 当前源是否已登录。网易云看 mNeteaseLogged，其余看 mLoggedIn 镜像。
+  bool loggedInCurrent() const;
+  // 当前源是否已登录。绘制与命中都走这里，不再各自读不同字段。
+  // 网易云：mNeteaseLogged 才是扫码写进来的真值。
+  // 酷狗音乐：与酷狗概念版同一个酷狗账号，看 kugoucon 那份。
+  bool currentLogged() const;
+  // 当前源的账号显示名。
+  std::string currentUserLabel() const;
+  // 网易云登录凭证（MUSIC_U 等），随 ui.json 持久化。
+  std::string musicSource() const;
+  std::string neteaseCookie() const;
+  // 本地音乐目录（玩家在搜索框里填的绝对路径）。
+  std::string localDir() const;
+  void setLocalDir(const std::string &dir);
+  // 取走待扫描的目录；没有请求时返回空串。
+  std::string takeLocalDirRequest();
+  // 跳到搜索页。本地源下这一页兼作「目录输入框」。
+  void focusSearchTab();
+  // 按当前 mMusicSource 刷新子页签与登录态显示（不改源、不读默认值）。
+  // 启动恢复时必须用它：loadState 已经把源读对了，这里只是把界面刷成一致的。
+  void reloadSourceUi();
+  // 取走「请求 QQ 登录」的标志。界面线程只置位，网络动作在 main 侧做。
+  int takePendingQqLogin() { return mPendingQqLogin.exchange(0); }
+  void setNeteaseCookie(const std::string &ck);
+  // 让 UI 主动落盘（登录成功、收藏变更后调用）。
+  void persistState();
+  // 玩家在延伸面板里选了歌源，通知 main 去切 Provider。
+  int takePendingSource() { return mPendingSource.exchange(-1); }
+  int takePendingNeteaseLogin() { return mPendingNeteaseLogin.exchange(0); }
+  void setNeteaseLogged(bool v) { mNeteaseLogged.store(v); }
+  // 切源前调用：缓存旧名并启动 300ms 动画。
+  void markSourceSwitch();
+  // 左侧列表的当前滑入偏移（像素）。绘制与触摸共用，保证同源。
+  float listSlideOffset() const;
+  void setSourceHandler(std::function<void(const std::string &)> handler) {
+    mSourceHandler = std::move(handler);
+  }
   // 取出一次「打开某个歌单」的请求，返回 listid，空表示没有。
   std::string takeOpenPlaylistRequest();
   // 进入某个歌单的第二层（main 拉到曲目后调用，同时把曲目塞进列表）。
@@ -139,10 +194,50 @@ public:
   // 所以不能在代码里写死，必须由调用方把真实目录名传进来。
   void setModId(const std::string &id) { mModId = id; }
   void loadState();
+  // 从 mod 自带的 config/config.json 读界面语言（启动器里可改）。
+  void loadLanguageFromModConfig();
   void saveState();
   void setTabHandler(std::function<void(int tab)> handler);
   bool install();
   void uninstall();
+
+  // ── 外部渲染层接管 ──
+  // 置 true 后自己不再提交任何图元，但完整保留触摸判定与全部状态。
+  // 用于「C++ 只接触摸、HTML 负责画面」的混合模式。
+  // 不走 mPanelAlpha=0 的原因：那个值有下限（0.05），做不到完全看不见。
+  void setSkipDraw(bool v);
+  bool skipDraw() const { return mSkipDraw; }
+  // 是否在世界内。false 时整层不绘制、也不吃触摸。
+  // 退出世界后主菜单上会残留一层看不见却挡按钮的界面，玩家报过；
+  // 根因是绘制被清空而触摸判定照旧，所以必须有一个总开关。
+  void setWorldActive(bool active);
+  bool worldActive() const { return mWorldActive.load(); }
+  // 面板当前实际矩形（宿主绘制面坐标）。
+  // 动画期间这里是插值中间值，外部必须用它而不是目标值，
+  // 否则会画在面板还没走到的地方。
+  void panelRect(float &x, float &y, float &w, float &h) const {
+    x = mPanelX;
+    y = mPanelY;
+    w = mPanelW;
+    h = mPanelH;
+  }
+  // 宿主绘制面坐标 → 真实屏幕像素的比例。
+  // 两者不一定相等：绘制面由宿主给，真实尺寸由 setRealScreen 给。
+  void coordScale(float &sx, float &sy) const {
+    sx = (mRealW > 0.0f && mScreenW > 0.0f) ? (mRealW / mScreenW) : 1.0f;
+    sy = (mRealH > 0.0f && mScreenH > 0.0f) ? (mRealH / mScreenH) : 1.0f;
+  }
+  // 0=Mini（中） 1=Expanded（大） 2=Bar（单行条）
+  int modeCode() const {
+    switch (mMode) {
+      case Mode::Bar:
+        return 2;
+      case Mode::Expanded:
+        return 1;
+      default:
+        return 0;
+    }
+  }
 
   void refresh(bool syncEngine);
   void processPending(AudioEngine &engine);
@@ -190,6 +285,10 @@ public:
   void setSmsHint(const std::string &text);
   // 同步登录状态：已登录时右上角显示头像，而不是「登录」。
   void setAccountState(bool loggedIn, const std::string &label);
+  // 按指定源写账号状态。用于酷狗那种「token 异步载入」的补齐：
+  // 不影响当前源显示，除非这个源正好就是当前源。
+  void setAccountStateFor(const std::string &src, bool loggedIn,
+                          const std::string &label);
   // 切换菜单时只替换列表显示，不动播放队列。
   void setListTracks(const std::vector<Track> &tracks);
   // 当前正在显示的列表。点歌时必须以它为准，
@@ -197,6 +296,10 @@ public:
   const std::vector<Track> &shownTracks() const { return mShownTracks; }
   // 当前推荐子页：0 红心，1 探索，2 小众。
   int currentRecTab() const { return mRecTab; }
+  // 主循环取走「按当前子页签重载」请求，返回 1 表示要加载。
+  int takeRecReload() { return mRecReloadPending.exchange(0); }
+  // 切源后调用：让主循环按该源的记忆子页签重新加载。
+  void requestRecReload() { mRecReloadPending.store(1); }
   // 某个偏好的强度：0 少推，1 适中，2 多推。可同时给多个偏好设权重。
   int prefWeight(int index) const {
     if (index < 0 || index >= 12) {
@@ -220,6 +323,11 @@ public:
   void cancelLogout();
   // 取出一次领取会员请求，返回非 0 表示有请求。
   int takeVipRequest();
+  // 设置当前曲目的可听区间与权限：fee 0 免费/1 VIP/4 数字专辑/8 低音质免费。
+  // endMs<=0 表示整首可听；否则只放出 [startMs, endMs) 这一段。
+  void setTrackAccess(int fee, long long startMs, long long endMs);
+  // 看广告领会员请求（仅酷狗概念版有这个入口）。
+  int takeAdVipRequest();
   bool uploadListen() const { return mUploadListen.load(); }
   const char *tr(const char *zh, const char *en) const {
     return mEnglish.load() ? en : zh;
@@ -249,6 +357,8 @@ private:
     AlphaSlider,
     WorldSlider,  // 面板里 3D 歌词的五根滑块
     MineScroll,   // 「我的」页左栏上下滚动
+    RecTabScroll, // 推荐页栏目条左右滚动
+    Lyric,        // 大面板歌词区上下拖动预览
   };
 
   enum PendingAction : int {
@@ -271,6 +381,14 @@ private:
   bool handleTouch(int action, float x, float y, long long timeMs);
   // 锁内版本：所有会调用宿主的动作（弹键盘、发码、登录）都塞进 deferred，
   // 由 handleTouch 在解锁之后执行，避免宿主回调或网络请求在持锁时进行。
+  // 「我的」页按钮命中判定（从 handleTouchLocked 抽出，供抬手补判复用）。
+  // 收藏夹弹层独占命中：打开期间第一优先级，命中或落空都吞掉。
+  bool favPickHitLocked(int action, float x, float y,
+                        std::function<void()> &deferred);
+  bool mineButtonsHitLocked(int action, float x, float y,
+                            std::function<void()> &deferred);
+  // 推荐页栏目条命中选择。供按下即时判定与抬手补判共用。
+  bool recTabTapLocked(float x, float y, std::function<void()> &deferred);
   bool handleTouchLocked(int action, float x, float y, long long timeMs,
                          std::function<void()> &deferred);
   bool handleTextInput(const std::string &text);
@@ -403,6 +521,8 @@ private:
   }
 
   std::atomic<int> mPendingVip{0};
+  // 看广告领会员（仅酷狗概念版）。
+  std::atomic<int> mPendingAdVip{0};
   std::atomic<bool> mUploadListen{true};
   std::atomic<bool> mEnglish{false};
   std::atomic<int> mPrefLevel{1};
@@ -431,20 +551,65 @@ private:
   Tab mTab{Tab::Recommend};
   // 推荐页顶部三个子分类：0 红心 1 探索 2 小众。
   int mRecTab{1};
+  // 推荐页栏目条：名字表 + 横向滚动。
+  // 表是数据源，将来接「新版推送」时只换表，绘制与触摸不用动。
+  std::vector<std::string> mRecTabNames{"红心", "探索", "小众"};
+  // 推荐页子页签按歌源记忆：源 key -> 子页签序号。
+  // 没有记忆时默认「探索」（1）。
+  std::map<std::string, int> mRecTabBySrc;
+  // 需要按当前子页签重新加载一次（进世界 / 切源后置位，主循环取走）。
+  std::atomic<int> mRecReloadPending{0};
+  float mRecTabScroll{0.0f};     // 当前横向偏移（像素，>=0）
+  float mRecTabMaxScroll{0.0f};  // 最大可滚动量，绘制时刷新
+  float mRecTabGrabX{0.0f};      // 拖动时上一帧的手指 x
+  float mRecTapX{0.0f};          // 按下点 x，用于判断是滚动还是点击
+  bool mRecTapPending{false};    // 按下被栏目条捕获，等待抬手定夺
   // 我的页里选择的推荐偏好，只影响推荐关键词。
   std::string mInputText;
   bool mInputActive{false};
   int mPressedAction{0};
   long long mPressedUntil{0};
+  // 播放键按住状态：绘制侧据此缩放（松手回弹）。命中区不变。
+  bool mPlayKeyDown{false};
+  // 进度条拖拽放大过渡 0..1，逐帧逼近目标值。
+  float mProgGrow{0.0f};
+  // 播放键按下程度 0..1（松手回弹时会短暂为负），逐帧插值。
+  float mPlayAnimV{0.0f};
+  float mPlayAnimFrom{0.0f};
+  float mPlayAnimGoal{0.0f};
+  long long mPlayAnimAtMs{0};
+  // 歌词预览：行单位偏移（正=看更早的行），松手后自动回零。
+  float mLyricUserScroll{0.0f};
+  bool mLyricDragOn{false};
+  long long mLyricScrollAtMs{0};
+  // 左右板块比例：0 = 播放器窄(720)，1 = 播放器宽(1180)。
+  // 歌源切换：右侧延伸面板。mSrcT 0=收起 1=展开。
+  float mSrcT{0.0f};
+  float mSrcTarget{0.0f};
+  float mSrcAnimFrom{0.0f};
+  long long mSrcAnimAtMs{0};
+  int mSrcIndex{0};
+  // 触摸线程只登记「玩家想切到第几个源」，实际切换交给 main 主循环。
+  // 原因：触摸处理持有 mMutex，在里面调 notify/setNotice 会二次加锁把界面锁死。
+  std::atomic<int> mPendingSource{-1};
+  float mSideT{0.0f};
+  float mSideTarget{0.0f};
+  float mSideAnimFrom{0.0f};
+  long long mSideAnimAtMs{0};
   bool mSearchActive{false};
   std::string mNotice;
   long long mNoticeUntil{0};
 
-  std::mutex mMutex;
+  // mutable：neteaseCookie() / listSlideOffset() 等 const 查询也要加锁。
+  mutable std::mutex mMutex;
   Mode mMode{Mode::Mini};
   // 是否已进入过播放状态。初次进游戏时没有歌，迷你条虽然画着，
   // 但触摸不应被它吞掉——否则会挡住游戏主界面的开始按钮。
-  bool mHudArmed{false};
+  // 默认就是 true：面板从进游戏起就可见、可点。
+  // 旧默认 false 时有一个死锁——没有曲目 → 不绘制 → 点不到 →
+  // 永远不 Armed → 永远不绘制。音源一失败，整个模组就从屏幕上消失。
+  // 代价是进游戏会看到一条面板，这是玩家要找的东西，不是遮挡。
+  bool mHudArmed{true};
   // 是否已经提交过绘制。用于在「无歌」时清掉上一帧残留。
   bool mSubmittedOnce{false};
   // 歌词平滑滚动状态：记录上一步的行下标与插值，
@@ -455,6 +620,10 @@ private:
   float mSmoothLyricPos{0.0f};
   long long mSmoothLyricStartMs{0};
   bool mInstalled{false};
+  // 只接触摸、不绘制。外部渲染层（HTML）接管画面时置位。
+  bool mSkipDraw{false};
+  // 世界内标志。用原子量：handleTouch 在锁外先读一次做短路。
+  std::atomic<bool> mWorldActive{true};
 
   float mScreenW{1920.0f};
   float mScreenH{1080.0f};
@@ -492,6 +661,11 @@ private:
   long long mAnimStartMs{0};
   bool mAnimating{false};
   bool mDirty{true};
+  // 记忆的「想展开」意图：主菜单先不展开（否则拦截区会吃掉游戏按钮的点击），
+  // 进入世界后再恢复成大面板。
+  bool mModeWantedExpanded{false};
+  // 抑制一次落盘：启动把 Expanded 降成小形态时用，避免把记忆改掉。
+  bool mSuppressSave{false};
   // 强制重提交的时间戳，防宿主丢清单导致界面停更。
   long long mLastForceMs{0};
   // 自适应提交节拍：按上一次实际提交耗时决定下一拍间隔，
@@ -513,6 +687,11 @@ private:
   long long mDurationMs{0};
   // 当前可播放到的毫秒位置；小于总时长时说明只能试听这一段。
   long long mPlayableMs{0};
+  // 可听区间与权限标记（会员/试听）。
+  // mAccessEndMs 为 0 表示整首可听；否则只放出 [start, end) 这一段。
+  long long mAccessStartMs{0};
+  long long mAccessEndMs{0};
+  int mTrackFee{0};
   // 当前进度条对应的曲目 id，用于切歌时重置旧进度。
   std::string mDisplayedId;
   bool mPaused{false};
@@ -523,6 +702,8 @@ private:
   std::size_t mCurrentIndex{0};
   std::size_t mTrackCount{0};
   std::vector<std::string> mTrackTitles;
+  // 已同步过的队列版本号；相同就跳过标题重建。
+  unsigned long long mQueueVersionSeen{0};
   std::vector<std::string> mTrackArtists;
   std::vector<std::string> mTrackIds;
   // true 时列表由菜单缓存提供，refresh 不再从播放队列覆盖。
@@ -553,6 +734,12 @@ private:
   float mWorldSpreadV{0.45f};  // 垂直随机散布（格）
   float mWorldPxSize{0.0075f}; // 字号（每像素格数）
   bool mWorldAdaptive{false};  // 3D 歌词自适应（跑动时后移）
+  // 跟随模式：歌词贴着玩家眼前走。默认关，由设置里的开关打开。
+  bool mWorldFollow{false};
+  // 上下跟随：只对纵向生效。关掉时字高度锁死，只做左右跟随。
+  bool mFollowV{false};
+  // 超出视野自动拉回。默认关：字固定在世界里，转头会把它转出屏幕。
+  bool mKeepInView{false};
   // 自适应强度 0..1：0 等于关。原来只有开关、固定后移 1.6 格，
   // 玩家反馈「几乎看不出来」，所以改成滑块，拉满可退 4 格。
   float mWorldAdaptiveStrength{0.4f};
@@ -561,6 +748,19 @@ private:
   float mWorldLyricDelayMs{0.0f};
   // 穿墙可见：换成不测深度的材质，字不会被方块挡住。
   bool mWorldThroughWall{false};
+  // 方向锁定（默认关）：歌词朝向不随转头。
+  bool mWorldFaceLock{false};
+
+  // ── 3D 歌词屏幕圆环范围 ──
+  // 半径单位 = 屏幕短边的一半（1.0 正好内切上下边）。
+  // 整块歌词被约束在 [mRingInner, mRingOuter] 之间，且不出屏。
+  // 具体约束由 WorldMesh 的 spawnPanel 执行，这里只负责取值与可视化。
+  float mRingInner{0.15f};
+  float mRingOuter{1.30f};
+  // 默认关闭：范围圈是调参辅助，不该常驻挡视线。
+  bool mRingDraw{false};
+  // 「范围圈」开关这一行在卡片里的 y，绘制侧写、触摸侧读。
+  float m3DRingY{0.0f};
 
   // ── 面板内的「3D 歌词设置」卡片 ──
   // 这些设置原来放在模组菜单里，但宿主没有「写回配置当前值」的接口，
@@ -569,6 +769,9 @@ private:
   bool m3DSettingsOpen{false};
   float mMineWorld3DY{0.0f};  // 世界内 3D 歌词开关
   float mMineScreenY{0.0f};   // 屏幕悬浮歌词开关
+  float mMineFollowY{0.0f};   // 3D歌词跟随玩家开关
+  float mMineFollowVY{0.0f};  // 3D歌词上下跟随开关
+  float mMineKeepY{0.0f};     // 3D歌词超出拉回开关
   float mMine3DBtnY{0.0f};    // 打开设置卡片的按钮
   float m3DCardX{0.0f};
   float m3DCardY{0.0f};
@@ -607,6 +810,9 @@ private:
   float mMineListBottom{0.0f};
   float mLastMineContentH{0.0f};
   float mMineGrabY{0.0f};  // 滚动拖动时上一帧的手指位置
+  // 「我的」页点击候选：按下被滚动捕获，抬手没滑动才补发。
+  bool mMineTapPending{false};
+  float mMineTapY{0.0f};
   // 启动时为 false：只有真正播放过才允许显示 3D 歌词，
   // 避免「上次退出时是暂停，启动后歌词闪一下就消失」。
   bool mLyricArmed{false};
@@ -629,8 +835,6 @@ private:
   // ── 触摸防误触 ──
   long long mPressDownMs{0};   // 当前按键按下的时刻，用于丢事件时强制解锁
 
-  // ── 仅暂停页显示 ──
-  bool mPauseOnly{false};
 
   // ── 屏幕悬浮歌词（2D，居中，可拖动）──
   bool mFloatLyric{false};
@@ -683,6 +887,8 @@ private:
   // 避免删改布局后两边硬编码坐标对不上（历史上多次出现「看得见点不到」）。
   float mMineLogoutY{0.0f};
   float mMineVipY{0.0f};
+  // 「看广告领会员」行的纵向位置，0 表示本帧没画。
+  float mMineAdVipY{0.0f};
   float mMineUploadY{0.0f};
   // 「关闭中面板」开关：开启后跳过中面板，单行条直接展开成大面板。
   bool mDisableMini{false};
@@ -695,6 +901,10 @@ private:
   float mMineDisableMiniY{0.0f};
   float mDownX{0.0f};
   float mDownY{0.0f};
+  // 本次手势的按下点是否落在底部导航栏内。
+  // tab 切换只认这个，不认抬手位置 —— 否则从内容区按下、
+  // 抬手时手指滑到导航栏，就会误切页。
+  bool mTabPressOnBar{false};
   float mPressRectX{0.0f};
   float mPressRectY{0.0f};
   float mPressRectW{0.0f};
@@ -790,6 +1000,56 @@ private:
   int mFavView{0};
   // 收藏页第一层的数据（歌单摘要）。
   std::vector<PlaylistInfo> mFavPlaylists;
+  // 收藏目标歌单：按音源分开存。空 = 交给该音源自选「我喜欢」。
+  // 切了哪个源就写哪个源的收藏夹，互不干扰。
+  std::string mMusicSource{"kugoucon"};
+  // 本地音乐目录。空表示玩家还没设置。
+  std::string mLocalDir;
+  // 界面刚提交的目录，等 main 工作线程取走扫描（锁外执行）。
+  std::string mLocalDirPending;
+  std::atomic<int> mPendingLocalScan{0};
+  // 请求 QQ 扫码登录
+  std::atomic<int> mPendingQqLogin{0};
+  // 登录页当前是否 QQ 模式（决定文案）
+  bool mQqLoginMode{false};
+  std::map<std::string, std::string> mFavIdBySrc;
+  std::map<std::string, std::string> mFavNameBySrc;
+  // 每个源各自的登录态与显示名：账号不互通，必须分开存。
+  std::map<std::string, bool> mLoggedInBySrc;
+  std::map<std::string, std::string> mUserLabelBySrc;
+  // 网易云登录凭证，写入 ui.json 的 neteaseCookie 键。
+  std::string mNeteaseCookie;
+  // 当前源下的收藏目标（读写都走这两个函数，避免各处散落 find）。
+  std::string favTargetIdOf(const std::string &src) const {
+    const auto it = mFavIdBySrc.find(src);
+    return it == mFavIdBySrc.end() ? std::string() : it->second;
+  }
+  std::string favTargetNameOf(const std::string &src) const {
+    const auto it = mFavNameBySrc.find(src);
+    return it == mFavNameBySrc.end() ? std::string() : it->second;
+  }
+  std::function<void(const std::string &, const std::string &)> mFavTargetChanged;
+  std::function<void(const std::string &)> mSourceHandler;
+  // 收藏夹选择弹层
+  bool mFavPickOpen{false};
+  float mMineFavY{0.0f};
+  // 「收藏到」那一行的实际高度，由绘制侧写入，触摸侧读它。
+  // 固定写 48 时，字号放大后行变高，下半截点了没反应。
+  float mMineFavH{0.0f};
+  // 网易云登录入口
+  float mMineNeteaseY{0.0f};
+  float mMineNeteaseH{0.0f};
+  std::atomic<int> mPendingNeteaseLogin{0};
+  std::atomic<bool> mNeteaseLogged{false};
+  // 为真时即使酷狗已登录，也强制显示二维码扫码区（用于登录网易云）。
+  bool mNeteaseLoginMode{false};
+  // 切源动画：切换时刻 + 切换前的音源名（供旧名飘散用）
+  long long mSrcSwitchAtMs{0};
+  std::string mPrevSourceName;
+  float mFavPickPX{0.0f};
+  float mFavPickPW{0.0f};
+  int mFavPickCount{0};
+  float mFavPickItemY[10]{};
   // 当前打开的歌单 id 与名字，供第二层页头显示。
   std::string mFavOpenId;
   std::string mFavOpenName;
@@ -835,7 +1095,8 @@ private:
   // 行内收藏请求的行号。
   std::atomic<int> mPendingFavTrack{-1};
   // 已收藏歌曲的 id 集合。来自「我的收藏」列表，供行内心形显示实心/空心。
-  std::set<std::string> mFavTrackIds;
+  // 收藏集合按源分桶：各家的收藏互不相干。
+  std::map<std::string, std::set<std::string>> mFavIdsBySrc;
   // 触摸路径已持锁，用这个不加锁的版本，避免死锁。
   void toggleQueueViewLocked();
   // 播放队列侧栏状态与数据。

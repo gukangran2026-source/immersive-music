@@ -3,6 +3,7 @@
 #include <jni.h>
 
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,24 @@ public:
   explicit AudioEngine(JavaVM *vm) : mPlayer(vm) {}
 
   void setProvider(IMusicProvider *provider) { mProvider = provider; }
+  // 按音源登记解析器：全局队列混装多源时按 Track.source 分流。
+  void setProviderFor(const std::string &source, IMusicProvider *provider) {
+    if (source.empty() || provider == nullptr) {
+      return;
+    }
+    mProviders[source] = provider;
+  }
+  // 这条曲目该由谁解析。歌词、封面、流地址三处共用这一个判断，
+  // 避免三个地方各写一套回落逻辑，出现「声音是一个源、封面是另一个源」。
+  IMusicProvider *providerFor(const std::string &source) const {
+    if (!source.empty()) {
+      const auto it = mProviders.find(source);
+      if (it != mProviders.end() && it->second != nullptr) {
+        return it->second;
+      }
+    }
+    return mProvider;
+  }
 
   bool loadQueue();
   // 直接替换播放队列，不触发播放；用于切菜单时只换列表。
@@ -28,7 +47,11 @@ public:
     mTracks = tracks;
     mIndex = 0;
     mHasPendingQueue = false;
+    ++mQueueVersion;
   }
+  // 队列内容版本号：任何改写 mTracks 的操作都要 ++。
+  // 界面靠它判断「要不要重建标题缓存」，避免每帧全队列比对。
+  unsigned long long queueVersion() const { return mQueueVersion; }
   // 切歌单但保持当前歌曲继续播放；下一首从新歌单接续。
   void setQueueKeepCurrent(const std::vector<Track> &tracks,
                            const std::string &currentId);
@@ -44,6 +67,9 @@ public:
   }
   const std::vector<Track> &tracks() const { return mTracks; }
   bool playIndex(std::size_t index);
+  // 从 start 开始按 step 方向找第一首能拿到地址的曲目。
+  // step=1 下一首，step=-1 上一首。整圈都不可播时返回 false 且不改状态。
+  bool playNextPlayable(std::size_t start, int step);
   // 把当前曲目准备好但保持暂停，供“记住暂停状态”启动时使用。
   bool playIndexPaused(std::size_t index);
   void setVolume(float volume);
@@ -82,6 +108,9 @@ public:
 
   // 播放进度持久化：记住上次是哪首、播到第几毫秒。
   void setStatePath(const std::string &path) { mStatePath = path; }
+  // 本地缓存目录。CDN 抖动导致直连 prepare 超时时，
+  // 会把整段音频取到这里再用本地文件播放。
+  void setCacheDir(const std::string &dir) { mCacheDir = dir; }
   void saveProgress();
   bool loadProgress(std::size_t &index, long long &positionMs,
                     bool *paused = nullptr) const;
@@ -92,6 +121,8 @@ public:
   bool paused() const { return mPaused; }
   std::string statusLine() const;
   // 最近一次播放失败原因，读取后清空。
+  // 只读查看：切歌失败时 main 需要把原因报给玩家，但不能把它从队列里取走。
+  const std::string &lastError() const { return mError; }
   std::string takeError() {
     std::string value = mError;
     mError.clear();
@@ -103,13 +134,18 @@ public:
 
 private:
   std::string resolveUri(const Track &track);
+  // 把整段音频下载到 mCacheDir，成功返回本地路径，失败返回空串。
+  // 只在直连超时后调用。
+  std::string prefetchToLocal(const std::string &uri);
   // 首曲常在世界刚加载时因服务或网络未就绪而失败，
   // 直接跳过会表现为“第一首永远播不了”。改为同曲延时重试。
   void scheduleRetry();
 
   IMusicProvider *mProvider{nullptr};
+  std::map<std::string, IMusicProvider *> mProviders;
   AudioPlayer mPlayer;
   std::vector<Track> mTracks;
+  unsigned long long mQueueVersion{1};
   std::vector<Track> mPendingTracks;
   bool mHasPendingQueue{false};
   bool mNeedMore{false};
@@ -125,6 +161,9 @@ private:
   bool mPendingRetry{false};
   long long mRetryAtMs{0};
   std::string mStatePath;
+  // 本地预取缓存目录与「本曲下一轮改走本地」的降级标志。
+  std::string mCacheDir;
+  bool mWantLocal{false};
   std::string mError;
   long long mPendingSeekMs{0};
   long long mLastSaveMs{0};

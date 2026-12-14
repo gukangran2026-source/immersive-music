@@ -14,10 +14,20 @@ add_library(musicmod SHARED
     src/AudioEngine.cpp
     src/PlaylistProvider.cpp
     src/KugouProvider.cpp
+    src/KugouWebProvider.cpp
+    src/LocalProvider.cpp
+    src/QqProvider.cpp
+    src/NeteaseProvider.cpp
     src/HttpClient.cpp
+    src/CryptoBridge.cpp
     src/HudUi.cpp
+    src/FontPick.cpp
     src/RenderHook.cpp
     src/WorldMesh.cpp
+    src/Gfx2D.cpp
+    src/JavaBridge.cpp
+    src/WebUi.cpp
+    src/LoginWeb.cpp
     src/qrcodegen.cpp
     # 酷狗服务库以二进制目标文件的形式链接进主 so（objcopy 产物），
     # 运行时释放到应用私有目录再 dlopen。这样分发包里只有一个 .so，
@@ -37,11 +47,12 @@ target_include_directories(musicmod PRIVATE
 
 target_compile_definitions(musicmod PRIVATE FMT_HEADER_ONLY=1)
 
-# 静态链接 C++ 运行库的位置，从工具链的 sysroot 推导，避免写死本机 NDK 路径
-if(NOT DEFINED CMAKE_SYSROOT)
-  message(FATAL_ERROR "CMAKE_SYSROOT 未设置，请通过工具链文件指定 NDK sysroot")
+# libc++ 静态库目录。默认指向 LLVM 19 的那套（LeviLauncher 1.7.3+）。
+# 出 LLVM 18 版本时，由 cmake/android-arm64-legacy18.cmake 在 project() 之前
+# 先把它设成 /opt/libcxx18/usr/lib/aarch64-linux-android，这里就不再覆盖。
+if(NOT DEFINED ANDROID_SYSROOT_LIB)
+    set(ANDROID_SYSROOT_LIB "/opt/libcxx19/usr/lib/aarch64-linux-android")
 endif()
-set(ANDROID_SYSROOT_LIB "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android")
 
 target_link_libraries(musicmod PRIVATE
     log

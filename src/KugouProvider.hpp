@@ -94,6 +94,13 @@ public:
   int playlistTotal() const { return mPlaylistTotal; }
   // 记住玩家选中的歌单，之后 addToFavorites 就往这个歌单里加。
   void setActivePlaylist(const std::string &listId) { mFavListId = listId; }
+  // 玩家在「我的」页选定的收藏目标：id + 名称一起记，UI 要显示名字。
+  void setActivePlaylist(const std::string &listId,
+                         const std::string &listName) {
+    mFavListId = listId;
+    mFavListName = listName;
+  }
+  const std::string &activePlaylistName() const { return mFavListName; }
   const std::string &activePlaylistId() const { return mFavListId; }
 
   // 拉账号资料：昵称与头像图片地址。成功返回 true。

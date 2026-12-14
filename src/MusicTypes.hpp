@@ -21,6 +21,17 @@ struct Track {
   // 歌单内的数字 fileid。删除收藏必须用它——实测传 hash 无效。
   // 搜索结果里没有这个字段，为空时删除前会去歌单里查一次。
   std::string fileId;
+  // 该曲目来自哪个音源（"kugou"/"netease"/"qq"）。
+  // 空 = 跟随当前源，行为与改动前一致。
+  // 全局队列可以混装多个源：播到哪条就按这条的 source 去要流地址，
+  // 播放位置在后台切，界面与触控都不变。
+  std::string source;
+  // 版权/付费标记（网易云 fee）：0 免费、1 VIP、4 数字专辑、8 低音质免费。
+  int fee{0};
+  // 可听区间，毫秒。playEndMs 为 0 表示整首可听；
+  // 两者都非 0 时表示只有中间这一段有播放权限（试听）。
+  long long playStartMs{0};
+  long long playEndMs{0};
 };
 
 // 搜索结果的三种类型。
@@ -78,6 +89,16 @@ public:
 
   // 取歌词文本，空表示没有。
   virtual std::string lyric(const Track &) { return {}; }
+  // 下载封面到 path。默认不支持，由具体平台覆盖。
+  virtual bool fetchCover(const Track &, const std::string &) { return false; }
+  // 该曲目在当前账号下的可听区间与权限标记。
+  // 默认「整首可听、免费」；平台覆盖后由 UI 画在进度条上。
+  virtual void accessInfo(const Track &, long long &startMs, long long &endMs,
+                          int &fee) {
+    startMs = 0;
+    endMs = 0;
+    fee = 0;
+  }
 };
 
 } // namespace musicmod

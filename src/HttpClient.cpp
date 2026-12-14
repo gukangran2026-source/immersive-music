@@ -1,5 +1,7 @@
 #include "HttpClient.hpp"
 
+#include <android/log.h>
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -324,7 +326,7 @@ std::string md5Hex(const std::string &text) {
 HttpResult httpGetUrl(
     const std::string &url,
     const std::vector<std::pair<std::string, std::string>> &headers,
-    int timeoutMs) {
+    int timeoutMs, bool followRedirects) {
   HttpResult result;
   if (gJavaVm == nullptr || url.empty()) {
     return result;
@@ -401,7 +403,8 @@ HttpResult httpGetUrl(
       env->CallVoidMethod(connection, setReadTimeout, timeoutMs);
     }
     if (setRedirect != nullptr) {
-      env->CallVoidMethod(connection, setRedirect, JNI_TRUE);
+      env->CallVoidMethod(connection, setRedirect,
+                          followRedirects ? JNI_TRUE : JNI_FALSE);
     }
     for (const auto &header : headers) {
       if (setProperty == nullptr) {
@@ -427,10 +430,28 @@ HttpResult httpGetUrl(
 
     stream = env->CallObjectMethod(connection, getInput);
     if (env->ExceptionCheck() || stream == nullptr) {
+      // 打印真正的 Java 异常，否则只能看到「body 为空」这种表象。
+      __android_log_print(ANDROID_LOG_WARN, "MusicMod.Http",
+                          "getInputStream 失败 status=%d，尝试 errorStream",
+                          result.status);
+      env->ExceptionDescribe();
       env->ExceptionClear();
       stream = nullptr;
-      result.ok = (result.status == 200);
-      break;
+      // 4xx/5xx 的响应体在错误流里；status 是 200 也兜一次。
+      jmethodID getError =
+          env->GetMethodID(httpClass, "getErrorStream",
+                           "()Ljava/io/InputStream;");
+      if (getError != nullptr) {
+        stream = env->CallObjectMethod(connection, getError);
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          stream = nullptr;
+        }
+      }
+      if (stream == nullptr) {
+        result.ok = false;
+        break;
+      }
     }
 
     jclass outputClass = env->FindClass("java/io/ByteArrayOutputStream");
@@ -475,6 +496,87 @@ HttpResult httpGetUrl(
                                 reinterpret_cast<jbyte *>(result.body.data()));
       }
     }
+    // 收集 Set-Cookie：按索引遍历响应头，getHeaderFieldKey 越界返回 null。
+    // 只取 name=value，丢掉 Path/Domain/Expires/HttpOnly 等属性。
+    {
+      jmethodID getFieldKey = env->GetMethodID(
+          httpClass, "getHeaderFieldKey", "(I)Ljava/lang/String;");
+      jmethodID getField = env->GetMethodID(
+          httpClass, "getHeaderField", "(I)Ljava/lang/String;");
+      jclass strCls = env->FindClass("java/lang/String");
+      jmethodID toLower =
+          env->GetMethodID(strCls, "toLowerCase", "()Ljava/lang/String;");
+      if (getFieldKey != nullptr && getField != nullptr && toLower != nullptr) {
+        for (int i = 0; i < 80; ++i) {
+          jstring key = static_cast<jstring>(
+              env->CallObjectMethod(connection, getFieldKey, i));
+          if (key == nullptr) {
+            break;
+          }
+          bool isSetCookie = false;
+          bool isLocation = false;
+          jstring lower =
+              static_cast<jstring>(env->CallObjectMethod(key, toLower));
+          if (lower != nullptr) {
+            const char *ck = env->GetStringUTFChars(lower, nullptr);
+            if (ck != nullptr) {
+              const std::string lk(ck);
+              isSetCookie = (lk == "set-cookie");
+              isLocation = (lk == "location");
+              env->ReleaseStringUTFChars(lower, ck);
+            }
+            env->DeleteLocalRef(lower);
+          }
+          if (isLocation) {
+            jstring val = static_cast<jstring>(
+                env->CallObjectMethod(connection, getField, i));
+            if (val != nullptr) {
+              const char *lv = env->GetStringUTFChars(val, nullptr);
+              if (lv != nullptr) {
+                result.location = lv;
+                env->ReleaseStringUTFChars(val, lv);
+              }
+              env->DeleteLocalRef(val);
+            }
+          }
+          if (isSetCookie) {
+            jstring val = static_cast<jstring>(
+                env->CallObjectMethod(connection, getField, i));
+            if (val != nullptr) {
+              const char *cv = env->GetStringUTFChars(val, nullptr);
+              if (cv != nullptr) {
+                std::string item(cv);
+                env->ReleaseStringUTFChars(val, cv);
+                if (!result.rawSetCookie.empty()) {
+                  result.rawSetCookie += " | ";
+                }
+                result.rawSetCookie += item;
+                const std::size_t semi = item.find(';');
+                if (semi != std::string::npos) {
+                  item.resize(semi);
+                }
+                if (!item.empty()) {
+                  if (!result.setCookie.empty()) {
+                    result.setCookie += "; ";
+                  }
+                  result.setCookie += item;
+                }
+              }
+              env->DeleteLocalRef(val);
+            }
+          }
+          env->DeleteLocalRef(key);
+        }
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+        }
+        if (!result.setCookie.empty()) {
+          __android_log_print(ANDROID_LOG_INFO, "MusicMod.Http",
+                              "Set-Cookie 收集到 %zu 字符",
+                              result.setCookie.size());
+        }
+      }
+    }
     result.ok = (result.status == 200);
   } while (false);
 
@@ -498,6 +600,277 @@ HttpResult httpGetUrl(
         env->CallVoidMethod(connection, disconnect);
       }
     }
+    env->DeleteLocalRef(connection);
+  }
+  if (attached) {
+    gJavaVm->DetachCurrentThread();
+  }
+  return result;
+}
+
+
+// 外网 HTTPS POST。骨架与 httpGetUrl 一致，差别只在请求方法与写出 body。
+HttpResult httpPostUrl(
+    const std::string &url,
+    const std::vector<std::pair<std::string, std::string>> &headers,
+    const std::string &body, const std::string &contentType,
+    int timeoutMs) {
+  HttpResult result;
+  if (gJavaVm == nullptr || url.empty()) {
+    return result;
+  }
+
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (gJavaVm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) !=
+      JNI_OK) {
+    if (gJavaVm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+      return result;
+    }
+    attached = true;
+  }
+
+  jobject connection = nullptr;
+  jobject stream = nullptr;
+  jobject outStream = nullptr;
+  jbyteArray buffer = nullptr;
+  jobject output = nullptr;
+
+  do {
+    jclass urlClass = env->FindClass("java/net/URL");
+    if (urlClass == nullptr) {
+      break;
+    }
+    jmethodID urlCtor =
+        env->GetMethodID(urlClass, "<init>", "(Ljava/lang/String;)V");
+    jmethodID openConnection = env->GetMethodID(
+        urlClass, "openConnection", "()Ljava/net/URLConnection;");
+    if (urlCtor == nullptr || openConnection == nullptr) {
+      break;
+    }
+    jstring jUrl = env->NewStringUTF(url.c_str());
+    jobject urlObject = env->NewObject(urlClass, urlCtor, jUrl);
+    env->DeleteLocalRef(jUrl);
+    if (urlObject == nullptr) {
+      break;
+    }
+    connection = env->CallObjectMethod(urlObject, openConnection);
+    env->DeleteLocalRef(urlObject);
+    if (env->ExceptionCheck() || connection == nullptr) {
+      env->ExceptionClear();
+      break;
+    }
+
+    jclass httpClass = env->FindClass("java/net/HttpURLConnection");
+    if (httpClass == nullptr) {
+      break;
+    }
+    jmethodID setMethod = env->GetMethodID(httpClass, "setRequestMethod",
+                                           "(Ljava/lang/String;)V");
+    // setDoOutput / getOutputStream 是 javax.net.URLConnection 上的方法。
+    // 从 HttpURLConnection 去查不保证命中，查不到就会静默跳过，
+    // 结果是 POST 根本不带 body（服务端回 200 空响应）。
+    jclass connClass = env->FindClass("java/net/URLConnection");
+    jmethodID setDoOutput =
+        (connClass != nullptr)
+            ? env->GetMethodID(connClass, "setDoOutput", "(Z)V")
+            : nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "MusicMod.Http",
+                        "setDoOutput 查到=%d", setDoOutput != nullptr ? 1 : 0);
+    jmethodID setFixedLen =
+        env->GetMethodID(httpClass, "setFixedLengthStreamingMode", "(I)V");
+    jmethodID setConnectTimeout =
+        env->GetMethodID(httpClass, "setConnectTimeout", "(I)V");
+    jmethodID setReadTimeout =
+        env->GetMethodID(httpClass, "setReadTimeout", "(I)V");
+    jmethodID setRedirect = env->GetMethodID(
+        httpClass, "setInstanceFollowRedirects", "(Z)V");
+    jmethodID setProperty = env->GetMethodID(
+        httpClass, "setRequestProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)V");
+    jmethodID getOutput = env->GetMethodID(
+        httpClass, "getOutputStream", "()Ljava/io/OutputStream;");
+    jmethodID getCode = env->GetMethodID(httpClass, "getResponseCode", "()I");
+    jmethodID getInput = env->GetMethodID(
+        httpClass, "getInputStream", "()Ljava/io/InputStream;");
+    if (setMethod == nullptr || getCode == nullptr || getInput == nullptr ||
+        getOutput == nullptr) {
+      break;
+    }
+
+    jstring post = env->NewStringUTF("POST");
+    env->CallVoidMethod(connection, setMethod, post);
+    env->DeleteLocalRef(post);
+    if (setDoOutput != nullptr) {
+      env->CallVoidMethod(connection, setDoOutput, JNI_TRUE);
+    }
+    if (setConnectTimeout != nullptr) {
+      env->CallVoidMethod(connection, setConnectTimeout, timeoutMs);
+    }
+    if (setReadTimeout != nullptr) {
+      env->CallVoidMethod(connection, setReadTimeout, timeoutMs);
+    }
+    if (setRedirect != nullptr) {
+      env->CallVoidMethod(connection, setRedirect, JNI_TRUE);
+    }
+    if (setProperty != nullptr && !contentType.empty()) {
+      jstring key = env->NewStringUTF("Content-Type");
+      jstring value = env->NewStringUTF(contentType.c_str());
+      env->CallVoidMethod(connection, setProperty, key, value);
+      env->DeleteLocalRef(key);
+      env->DeleteLocalRef(value);
+    }
+    for (const auto &header : headers) {
+      if (setProperty == nullptr) {
+        break;
+      }
+      jstring key = env->NewStringUTF(header.first.c_str());
+      jstring value = env->NewStringUTF(header.second.c_str());
+      env->CallVoidMethod(connection, setProperty, key, value);
+      env->DeleteLocalRef(key);
+      env->DeleteLocalRef(value);
+    }
+    if (setFixedLen != nullptr) {
+      env->CallVoidMethod(connection, setFixedLen,
+                          static_cast<jint>(body.size()));
+    }
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      break;
+    }
+
+    // 写 body
+    outStream = env->CallObjectMethod(connection, getOutput);
+    if (env->ExceptionCheck() || outStream == nullptr) {
+      env->ExceptionClear();
+      outStream = nullptr;
+      break;
+    }
+    {
+      jclass osClass = env->FindClass("java/io/OutputStream");
+      jmethodID osWrite = env->GetMethodID(osClass, "write", "([BII)V");
+      jmethodID osFlush = env->GetMethodID(osClass, "flush", "()V");
+      jmethodID osClose = env->GetMethodID(osClass, "close", "()V");
+      if (osWrite != nullptr) {
+        jbyteArray payload = env->NewByteArray(
+            static_cast<jsize>(body.size()));
+        if (payload != nullptr) {
+          env->SetByteArrayRegion(
+              payload, 0, static_cast<jsize>(body.size()),
+              reinterpret_cast<const jbyte *>(body.data()));
+          env->CallVoidMethod(outStream, osWrite, payload, 0,
+                              static_cast<jint>(body.size()));
+          env->DeleteLocalRef(payload);
+        }
+      }
+      if (osFlush != nullptr) {
+        env->CallVoidMethod(outStream, osFlush);
+      }
+      if (osClose != nullptr) {
+        env->CallVoidMethod(outStream, osClose);
+      }
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+      }
+      __android_log_print(ANDROID_LOG_INFO, "MusicMod.Http",
+                          "POST body 已写出 %zu 字节", body.size());
+    }
+
+    const jint code = env->CallIntMethod(connection, getCode);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      break;
+    }
+    result.status = static_cast<int>(code);
+
+    stream = env->CallObjectMethod(connection, getInput);
+    if (env->ExceptionCheck() || stream == nullptr) {
+      // 打印真正的 Java 异常，否则只能看到「body 为空」这种表象。
+      __android_log_print(ANDROID_LOG_WARN, "MusicMod.Http",
+                          "getInputStream 失败 status=%d，尝试 errorStream",
+                          result.status);
+      env->ExceptionDescribe();
+      env->ExceptionClear();
+      stream = nullptr;
+      // 4xx/5xx 的响应体在错误流里；status 是 200 也兜一次。
+      jmethodID getError =
+          env->GetMethodID(httpClass, "getErrorStream",
+                           "()Ljava/io/InputStream;");
+      if (getError != nullptr) {
+        stream = env->CallObjectMethod(connection, getError);
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          stream = nullptr;
+        }
+      }
+      if (stream == nullptr) {
+        result.ok = false;
+        break;
+      }
+    }
+
+    jclass outputClass = env->FindClass("java/io/ByteArrayOutputStream");
+    jmethodID outputCtor = env->GetMethodID(outputClass, "<init>", "()V");
+    jmethodID outputWrite =
+        env->GetMethodID(outputClass, "write", "([BII)V");
+    jmethodID outputBytes =
+        env->GetMethodID(outputClass, "toByteArray", "()[B");
+    jclass streamClass = env->FindClass("java/io/InputStream");
+    jmethodID read = env->GetMethodID(streamClass, "read", "([B)I");
+    if (outputCtor == nullptr || outputWrite == nullptr ||
+        outputBytes == nullptr || read == nullptr) {
+      break;
+    }
+    output = env->NewObject(outputClass, outputCtor);
+    buffer = env->NewByteArray(4096);
+    if (output == nullptr || buffer == nullptr) {
+      break;
+    }
+    for (;;) {
+      const jint got = env->CallIntMethod(stream, read, buffer);
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        break;
+      }
+      if (got <= 0) {
+        break;
+      }
+      env->CallVoidMethod(output, outputWrite, buffer, 0, got);
+    }
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      break;
+    }
+    jbyteArray bytes = static_cast<jbyteArray>(
+        env->CallObjectMethod(output, outputBytes));
+    if (bytes != nullptr) {
+      const jsize len = env->GetArrayLength(bytes);
+      result.body.resize(static_cast<std::size_t>(len));
+      if (len > 0) {
+        env->GetByteArrayRegion(bytes, 0, len,
+                                reinterpret_cast<jbyte *>(&result.body[0]));
+      }
+      env->DeleteLocalRef(bytes);
+    }
+    result.ok = (result.status == 200);
+    __android_log_print(ANDROID_LOG_INFO, "MusicMod.Http",
+                        "POST 响应 status=%d bodyLen=%zu", result.status,
+                        result.body.size());
+  } while (false);
+
+  if (buffer != nullptr) {
+    env->DeleteLocalRef(buffer);
+  }
+  if (output != nullptr) {
+    env->DeleteLocalRef(output);
+  }
+  if (outStream != nullptr) {
+    env->DeleteLocalRef(outStream);
+  }
+  if (stream != nullptr) {
+    env->DeleteLocalRef(stream);
+  }
+  if (connection != nullptr) {
     env->DeleteLocalRef(connection);
   }
   if (attached) {

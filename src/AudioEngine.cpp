@@ -1,6 +1,10 @@
 #include "AudioEngine.hpp"
 
+#include <filesystem>
 #include <fstream>
+#include <utility>
+
+#include "HttpClient.hpp"
 #include <algorithm>
 #include <chrono>
 
@@ -25,6 +29,7 @@ bool AudioEngine::loadQueue() {
     return false;
   }
   mTracks = mProvider->tracks();
+  ++mQueueVersion;
   mIndex = 0;
   mSilentTicks = 0;
   __android_log_print(ANDROID_LOG_INFO, kTag, "队列就绪, 音源=%s 曲目数=%zu",
@@ -33,11 +38,25 @@ bool AudioEngine::loadQueue() {
 }
 
 std::string AudioEngine::resolveUri(const Track &track) {
-  if (mProvider == nullptr) {
+  // 有 source 就按条目自己的音源解析；没有则跟随当前源，行为不变。
+  IMusicProvider *prov = mProvider;
+  if (!track.source.empty()) {
+    const auto it = mProviders.find(track.source);
+    if (it != mProviders.end() && it->second != nullptr) {
+      prov = it->second;
+    }
+  } else {
+    // 空 source 会退回当前源解析。跨源队列里出现这条日志，
+    // 说明某个 Provider 又漏了 source 赋值，照着标题去补。
+    __android_log_print(ANDROID_LOG_WARN, kTag,
+                        "队列曲目缺 source，按当前源兜底: %s",
+                        track.title.c_str());
+  }
+  if (prov == nullptr) {
     return track.uri;
   }
   // 平台地址通常带时效，每次播放前重新解析。
-  const std::string uri = mProvider->streamUrl(track);
+  const std::string uri = prov->streamUrl(track);
   return uri.empty() ? track.uri : uri;
 }
 
@@ -56,6 +75,7 @@ void AudioEngine::setQueueKeepCurrent(const std::vector<Track> &tracks,
     for (std::size_t i = 0; i < tracks.size(); ++i) {
       if (tracks[i].id == currentId) {
         mTracks = tracks;
+        ++mQueueVersion;
         mIndex = i;
         mPendingTracks.clear();
         mHasPendingQueue = false;
@@ -70,6 +90,7 @@ void AudioEngine::setQueueKeepCurrent(const std::vector<Track> &tracks,
     return;
   }
   mTracks = tracks;
+  ++mQueueVersion;
   mIndex = 0;
   mPendingTracks.clear();
   mHasPendingQueue = false;
@@ -87,6 +108,7 @@ std::size_t AudioEngine::appendQueue(const std::vector<Track> &tracks) {
     }
     if (!exists) {
       mTracks.push_back(track);
+      ++mQueueVersion;
     }
   }
   return oldSize;
@@ -98,6 +120,7 @@ bool AudioEngine::insertNext(const Track &track) {
   }
   if (mTracks.empty()) {
     mTracks.push_back(track);
+    ++mQueueVersion;
     mIndex = 0;
     return true;
   }
@@ -107,6 +130,7 @@ bool AudioEngine::insertNext(const Track &track) {
     pos = mTracks.size();
   }
   mTracks.insert(mTracks.begin() + static_cast<std::ptrdiff_t>(pos), track);
+  ++mQueueVersion;
   return true;
 }
 
@@ -116,39 +140,70 @@ bool AudioEngine::playIndex(std::size_t index) {
   if (mTracks.empty()) {
     return false;
   }
-  mIndex = index % mTracks.size();
+  const std::size_t target = index % mTracks.size();
+  const Track &track = mTracks[target];
+
+  // 先取播放地址，成功才真正切歌。
+  // 原来先把 mIndex 改成目标再取流：取不到地址时 mIndex 已经指向那首，
+  // 而上一首的 MediaPlayer 又没停，于是出现
+  // 「背后还有歌在放、界面却显示暂停」。现在取不到就原地不动。
+  const std::string uri = resolveUri(track);
+  if (uri.empty()) {
+    mError = (track.fee >= 1) ? "该曲需要 VIP 或无版权"
+                              : "当前曲目没有播放版权";
+    __android_log_print(ANDROID_LOG_WARN, kTag,
+                        "不可播，保持当前曲目: %s - %s (fee=%d)",
+                        track.title.c_str(), track.artist.c_str(), track.fee);
+    audioLog("取流失败 fee=%d title=%s artist=%s", track.fee,
+             track.title.c_str(), track.artist.c_str());
+    return false;
+  }
+
+  // 换曲就清掉降级标志：只有同一首连续超时才需要本地预取。
+  if (target != mIndex) {
+    mWantLocal = false;
+  }
+  const std::size_t prevIndex = mIndex;
+  mIndex = target;
   // 换曲一律作废上一首的重试计划。
   mPendingRetry = false;
   mRetryLeft = 2;
-  const Track &track = mTracks[mIndex];
-  const std::string uri = resolveUri(track);
-  if (uri.empty()) {
-    __android_log_print(ANDROID_LOG_ERROR, kTag, "无可用播放地址: %s",
-                        track.title.c_str());
-    mPlaying = false;
-    mPaused = false;
-    mPendingStart = false;
-    mPendingRetry = false;
-    mRetryLeft = 0;
-    mError = "当前曲目没有播放版权";
-    return true;
-  }
   mError.clear();
 
   __android_log_print(ANDROID_LOG_INFO, kTag, "准备播放 [%zu/%zu] %s - %s",
                       mIndex + 1, mTracks.size(), track.title.c_str(),
                       track.artist.c_str());
   __android_log_print(ANDROID_LOG_INFO, kTag, "音源地址: %s", uri.c_str());
+  audioLog("准备播放 [%zu/%zu] title=%s uri=%s", mIndex + 1, mTracks.size(),
+           track.title.c_str(), uri.c_str());
 
-  const bool ok = mPlayer.beginPrepare(uri);
+  // 直连超时过：改为先取到本地再播，本地 prepare 是毫秒级。
+  std::string playUri = uri;
+  if (mWantLocal) {
+    const std::string local = prefetchToLocal(uri);
+    if (!local.empty()) {
+      playUri = local;
+      audioLog("改播本地缓存 path=%s", local.c_str());
+    } else {
+      audioLog("本地预取失败，退回直连");
+    }
+  }
+  const bool ok = mPlayer.beginPrepare(playUri);
   if (!ok) {
+    // 这里原来只把状态置成「未播放」，既没停旧播放器，又返回 true。
+    // 结果：界面按 mIndex 切到了这首放不出来的歌，上一首却还在后台响。
+    // 现在先停旧曲，再把索引退回原处，并如实返回失败。
     __android_log_print(ANDROID_LOG_ERROR, kTag, "发起播放失败: %s",
                         track.title.c_str());
+    audioLog("发起播放失败 title=%s uri=%.120s", track.title.c_str(),
+             uri.c_str());
+    mPlayer.stop();
+    mIndex = prevIndex;
     mPlaying = false;
     mPaused = false;
     mPendingStart = false;
-    scheduleRetry();
-    return true;
+    mError = (track.fee >= 1) ? "该曲需要 VIP 或无版权" : "该曲暂时无法播放";
+    return false;
   }
 
   // 异步准备：不在这里等，交给 tick 轮询。
@@ -156,8 +211,28 @@ bool AudioEngine::playIndex(std::size_t index) {
   mPlaying = false;
   mPaused = false;
   mSilentTicks = 0;
-  mPrepareDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  // 8 秒：实测正常 TTFB ≤5.7s，20 秒只会让卡住的时间更长。
+  mPrepareDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
   return true;
+}
+
+bool AudioEngine::playNextPlayable(std::size_t start, int step) {
+  if (mTracks.empty()) {
+    return false;
+  }
+  const std::size_t total = mTracks.size();
+  // 最多试 3 首：resolveUri 是网络请求，整圈重试会把界面卡死。
+  const std::size_t limit = total < 3 ? total : 3;
+  std::size_t idx = start % total;
+  for (std::size_t tried = 0; tried < limit; ++tried) {
+    if (playIndex(idx)) {
+      return true;
+    }
+    idx = (step >= 0) ? ((idx + 1) % total) : ((idx + total - 1) % total);
+  }
+  __android_log_print(ANDROID_LOG_WARN, kTag,
+                      "连续 %zu 首都拿不到播放地址，保持当前状态", limit);
+  return false;
 }
 
 void AudioEngine::togglePause() {
@@ -280,6 +355,7 @@ void AudioEngine::next() {
                           "丢弃空的待切队列, 继续正常接续");
     } else {
       mTracks = std::move(mPendingTracks);
+      ++mQueueVersion;
       mPendingTracks.clear();
       mIndex = 0;
       playIndex(0);
@@ -322,7 +398,8 @@ void AudioEngine::next() {
     stop();
     return;
   }
-  playIndex(mIndex + 1);
+  // 跳过不可播曲目：整圈都不可播就保持原地，不要装作切了。
+  playNextPlayable(mIndex + 1, 1);
 }
 
 void AudioEngine::previous() {
@@ -346,7 +423,7 @@ void AudioEngine::previous() {
       return;
     }
   }
-  playIndex((mIndex + mTracks.size() - 1) % mTracks.size());
+  playNextPlayable((mIndex + mTracks.size() - 1) % mTracks.size(), -1);
 }
 
 void AudioEngine::stop() {
@@ -418,6 +495,62 @@ bool AudioEngine::loadProgress(std::size_t &index, long long &positionMs,
   return hasIndex;
 }
 
+std::string AudioEngine::prefetchToLocal(const std::string &uri) {
+  if (mCacheDir.empty() || uri.rfind("http", 0) != 0) {
+    return std::string();
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(mCacheDir, ec);
+  const std::string path = mCacheDir + "/cache.mp3";
+  std::vector<std::pair<std::string, std::string>> headers;
+  // 各家 CDN 对 Referer 的要求不同，与 AudioPlayer 里保持同一套规则。
+  if (uri.find("kugou.com") != std::string::npos) {
+    headers.emplace_back("Referer", "https://www.kugou.com/");
+  } else if (uri.find("126.net") != std::string::npos ||
+             uri.find("163.com") != std::string::npos) {
+    headers.emplace_back("Referer", "https://music.163.com/");
+  } else if (uri.find("qq.com") != std::string::npos) {
+    headers.emplace_back("Referer", "https://y.qq.com/");
+  }
+  headers.emplace_back(
+      "User-Agent",
+      "Mozilla/5.0 (Linux; Android 13; Redmi K40) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+  audioLog("本地预取开始 uri=%.120s", uri.c_str());
+  const auto t0 = std::chrono::steady_clock::now();
+  const HttpResult r = httpGetUrl(uri, headers, 20000);
+  const long long costMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  if (!r.ok || r.status < 200 || r.status >= 300 || r.body.size() < 200000) {
+    audioLog("本地预取失败 ok=%d status=%d 字节=%zu 耗时=%lldms", r.ok ? 1 : 0,
+             r.status, r.body.size(), costMs);
+    return std::string();
+  }
+  // 内容校验：CDN 偶尔回 HTML 错误页而不是音频。
+  const unsigned char c0 = static_cast<unsigned char>(r.body[0]);
+  const bool looksAudio = (c0 == 0xFF) ||
+                          (r.body.rfind("ID3", 0) == 0) ||
+                          (r.body.rfind("fLaC", 0) == 0) ||
+                          (r.body.rfind("OggS", 0) == 0) ||
+                          (r.body.rfind("RIFF", 0) == 0);
+  if (!looksAudio) {
+    audioLog("本地预取内容非音频 首字节=0x%02X 字节=%zu", c0, r.body.size());
+    return std::string();
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    audioLog("本地预取写文件失败 path=%s", path.c_str());
+    return std::string();
+  }
+  out.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+  out.close();
+  audioLog("本地预取完成 path=%s 字节=%zu 耗时=%lldms", path.c_str(),
+           r.body.size(), costMs);
+  return path;
+}
+
 void AudioEngine::scheduleRetry() {
   if (mRetryLeft > 0) {
     --mRetryLeft;
@@ -428,9 +561,11 @@ void AudioEngine::scheduleRetry() {
                  900;
     __android_log_print(ANDROID_LOG_WARN, kTag,
                         "本曲未就绪, 900 毫秒后重试, 剩余 %d 次", mRetryLeft);
+    audioLog("重试排程 剩余=%d", mRetryLeft);
     return;
   }
   __android_log_print(ANDROID_LOG_ERROR, kTag, "重试用尽, 跳过该曲目");
+  audioLog("重试用尽，跳过该曲目");
   mRetryLeft = 2;
   mPendingRetry = false;
   next();
@@ -493,13 +628,21 @@ void AudioEngine::tick() {
         }
         __android_log_print(ANDROID_LOG_INFO, kTag, "开始播放: %s",
                             mTracks[mIndex].title.c_str());
+        audioLog("开始播放 title=%s dur=%lld", mTracks[mIndex].title.c_str(),
+                 mPlayer.durationMs());
       } else {
         __android_log_print(ANDROID_LOG_ERROR, kTag, "启动播放失败");
+        audioLog("启动播放失败 title=%s 已准备=true",
+                 mTracks[mIndex].title.c_str());
         mPendingStart = false;
         scheduleRetry();
       }
     } else if (std::chrono::steady_clock::now() > mPrepareDeadline) {
       __android_log_print(ANDROID_LOG_ERROR, kTag, "准备超时");
+      audioLog("准备超时 title=%s 已等待=8s 已准备=false，下一轮改本地预取",
+               mTracks[mIndex].title.c_str());
+      // 直连 8 秒拿不到首字节：改走本地预取，避免继续用同一条地址空转。
+      mWantLocal = true;
       mPendingStart = false;
       mPlayer.stop();
       scheduleRetry();

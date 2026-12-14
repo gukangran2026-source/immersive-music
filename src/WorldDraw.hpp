@@ -28,10 +28,14 @@ void setWorldText(const std::string &text);
 void setWorldScreenSize(int width, int height);
 // 歌词是否穿墙可见（不被方块遮挡）。
 void setWorldThroughWall(bool on);
+// 方向锁定：true 时歌词朝向固定在生成那一刻（仅水平），不随玩家转头。
+void setWorldFaceLock(bool on);
 // 3D 歌词自适应强度 0..1，0 等于关闭。
 void setWorldAdaptiveStrength(float v);
 // 最后一次游戏 tick 的时刻（毫秒），0 表示还没 tick 过。
 long long lastTickMs();
+// 最后一次确认在世界内渲染的时刻（主菜单不会推进）。
+long long lastWorldRenderMs();
 // 3D 歌词逐字显示（唱到哪出现哪）。
 void setWorldRevealWords(bool on);
 

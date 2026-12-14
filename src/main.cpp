@@ -5,12 +5,14 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -20,19 +22,90 @@
 #include <vector>
 
 #include "AudioEngine.hpp"
+#include "AudioPlayer.hpp"
+#include "Gfx2D.hpp"
+#include "WorldDraw.hpp"
+#include "JavaBridge.hpp"
+#include "WebUi.hpp"
+#include "LoginWeb.hpp"
 #include "WorldDraw.hpp"
 #include "WorldMesh.hpp"
+#include "FontPick.hpp"
 #include "HudUi.hpp"
+#include "CryptoBridge.hpp"
 #include "HttpClient.hpp"
 #include "PlaylistProvider.hpp"
 #include "KugouProvider.hpp"
+#include "KugouWebProvider.hpp"
+#include "LocalProvider.hpp"
+#include "QqProvider.hpp"
+#include "NeteaseProvider.hpp"
 #include "RenderHook.hpp"
 #include "pl/Mod.hpp"
 
 namespace {
-
 constexpr const char *kTag = "MusicMod";
 constexpr const char *kVersion = "0.4.0";
+
+// ---- WebView 主线程挂载重试 ----
+// 主菜单阶段拿到的往往只有加载页 Activity，那里不能建 WebView：
+// 加载页会随启动流程销毁，而且 WebView 首次初始化要加载整个 provider，
+// 压在这条路径上会卡住加载画面。
+// 进入世界后 NormalTick 在主线程触发，那是唯一能安全执行 addContentView
+// 的时机（纯 JNI 造不出 Runnable，没法自行 post 到主线程）。
+JavaVM *gTickJvm = nullptr;
+std::string gTickHtml;
+std::string gTickLogPath;
+bool gTickArmed = false;
+
+void onGameTick() {
+  // 每个 tick 都把排队中的 JS 发出去。
+  // 这是唯一确认跑在游戏主线程的周期性入口 —— WebView 的
+  // evaluateJavascript 只能在主线程调，工作线程推过来的东西全在队列里等它。
+  musicmod::webui::flushPending();
+
+  // 前几帧确认线程身份。这条一旦显示「非主线程」，
+  // 说明 WorldMesh 的 NormalTick 并不在 UI 线程上，
+  // 队列投递这条路就不成立，得换方案。
+  {
+    static int probe = 0;
+    if (probe < 3) {
+      probe++;
+      __android_log_print(
+          ANDROID_LOG_INFO, kTag, "游戏 tick 线程 tid=%d pid=%d %s",
+          static_cast<int>(::gettid()), static_cast<int>(::getpid()),
+          (::gettid() == ::getpid()) ? "主线程" : "非主线程");
+    }
+  }
+
+  if (!gTickArmed) {
+    return;
+  }
+  // 每 40 tick（约 2 秒）试一次，避免每次 tick 都做反射查询。
+  static int counter = 0;
+  if ((counter++ % 40) != 0) {
+    return;
+  }
+  if (musicmod::webui::installed() || gTickJvm == nullptr || gTickHtml.empty()) {
+    gTickArmed = false;
+    return;
+  }
+  JNIEnv *env = nullptr;
+  if (gTickJvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) != JNI_OK) {
+    return;
+  }
+  jobject activity = musicmod::findCurrentActivity(env);
+  if (activity == nullptr) {
+    return;
+  }
+  const bool ok =
+      musicmod::webui::install(env, activity, gTickHtml, 0.53f, gTickLogPath);
+  if (ok) {
+    __android_log_print(ANDROID_LOG_INFO, kTag, "tick 重试: HTML UI 挂载成功");
+    gTickArmed = false;
+  }
+  env->DeleteGlobalRef(activity);
+}
 
 // 启动后等待游戏进入稳定状态的延时，单位秒。
 constexpr int kStartDelaySeconds = 10;
@@ -92,6 +165,49 @@ std::vector<unsigned char> base64Decode(const std::string &text) {
 
 // 世界存档的 LevelDB 文件只在真正加载世界时才会被游戏打开。
 // 主菜单不碰这些句柄，因此用它判断是否已进入世界，比按时间猜可靠。
+// 记录最后一次命中的判据：1=单人的 db 句柄，2=联机的普通文件。
+// 只用于日志，便于下次一眼看出走的是哪条路。
+std::atomic<int> sWorldGate{0};
+
+// 宿主主菜单状态。返回 1=主菜单显示 0=没显示 -1=接口不可用。
+//
+// 为什么要单独实现一份：worldLoaded() 是自由函数，拿不到 main 里的 mUi，
+// 而 mUi 的 menuChecker 是私有成员。这里用全局 gTickJvm 直接调同一个
+// Java 接口（org.levimc.launcher.preloader.PreloaderInput.isShowingMenu）。
+//
+// 返回 -1 而不是 false 是为了区分「接口说没显示菜单」和「接口根本拿不到」：
+// 前者可以当作「在游戏内」的证据，后者不能，否则主菜单会误显示整个模组。
+int hostMenuState() {
+  if (gTickJvm == nullptr) {
+    return -1;
+  }
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (gTickJvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) !=
+      JNI_OK) {
+    if (gTickJvm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+      return -1;
+    }
+    attached = true;
+  }
+  int state = -1;
+  jclass cls = env->FindClass("org/levimc/launcher/preloader/PreloaderInput");
+  if (cls != nullptr) {
+    jmethodID method = env->GetStaticMethodID(cls, "isShowingMenu", "()Z");
+    if (method != nullptr) {
+      state = (env->CallStaticBooleanMethod(cls, method) == JNI_TRUE) ? 1 : 0;
+    }
+    env->DeleteLocalRef(cls);
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+  }
+  if (attached) {
+    gTickJvm->DetachCurrentThread();
+  }
+  return state;
+}
+
 bool worldLoaded() {
   DIR *dir = opendir("/proc/self/fd");
   if (dir == nullptr) {
@@ -113,19 +229,151 @@ bool worldLoaded() {
     if (std::strstr(target, "minecraftWorlds/") == nullptr) {
       continue;
     }
+    // 单人存档：LevelDB 的 db/.ldb/MANIFEST/CURRENT 句柄常开。
+    // 联机/服务器：世界数据在服务端，本地只会打开缓存世界的普通文件
+    // （level.dat、levelname.txt 等），没有 db 句柄。
+    // 只认 db 句柄的话，服务器里会一直判成「不在世界」，整个模组都不显示。
+    // 所以这里放宽：打开了 minecraftWorlds 下任何文件，就算在世界里。
     if (std::strstr(target, "/db/") != nullptr ||
         std::strstr(target, ".ldb") != nullptr ||
         std::strstr(target, "MANIFEST") != nullptr ||
         std::strstr(target, "/CURRENT") != nullptr) {
+      sWorldGate.store(1, std::memory_order_relaxed);
+      found = true;
+      break;
+    }
+    // 次级判据：minecraftWorlds 下有普通文件被打开（联机模式的缓存世界）。
+    if (std::strstr(target, "minecraftWorlds/") != nullptr) {
+      sWorldGate.store(2, std::memory_order_relaxed);
       found = true;
       break;
     }
   }
   closedir(dir);
-  return found;
+  if (found) {
+    // 判据只用于诊断：1=单人 db 句柄，2=联机普通文件。
+    // 之前只写不读，等于死变量；这里接到 logcat，服务器模式一眼可查。
+    static int sLastGate = -1;
+    const int g = sWorldGate.load(std::memory_order_relaxed);
+    if (g != sLastGate) {
+      sLastGate = g;
+      __android_log_print(ANDROID_LOG_INFO, kTag, "世界门控命中 判据=%d", g);
+    }
+  }
+  if (found) {
+    return true;
+  }
+  // ── 服务器兜底（4.2.3）──
+  //
+  // 纯远程服务器（Realms / 第三方 / BDS）的世界数据在服务端，客户端不会在
+  // 本地打开 minecraftWorlds/ 下的任何文件，上面两条判据全部落空，
+  // worldLoaded() 恒为 false。
+  //
+  // 而 HudUi 的绘制（HudUi.cpp:6844）与触摸（HudUi.cpp:4349）都在最前面
+  // 判 if (!mWorldActive) return，于是整个模组在服务器里既不画也不响应，
+  // 表现就是「服务器内没有这个菜单」。
+  //
+  // 兜底：用宿主主菜单状态反推。isShowingMenu() 由启动器提供，
+  // 单人 / 服务器 / Realms 通用；返回 0（没显示主菜单）说明已在游戏内。
+  // 暂停菜单走的是 IsPauseMenuOpen，另一个接口，所以暂停时不受影响。
+  // hostMenuState() == -1 表示接口拿不到，此时不兜底，保持原行为，
+  // 避免 JNI 异常把主菜单误判成游戏内、导致模组出现在主菜单上。
+  {
+    const int ms = hostMenuState();
+    int gate = 0;
+    // 只保留「宿主明确说主菜单没显示」这一条兜底。
+    //
+    // 曾经还有一条「isShowingMenu 拿不到时用 tick 活性兜底」，
+    // 已于 4.3.4 删除：主菜单同样在 tick，gLastTickMs 一直在更新，
+    // 那条兜底会把「在主菜单」判成「在世界里」，导致
+    // main.cpp 的离开世界检测永远攒不够两次命中 -> 退出世界不暂停。
+    //
+    // 现在的语义：
+    //   ms == 0  -> 在游戏内（含服务器）           -> true
+    //   ms == 1  -> 明确在主菜单                   -> false
+    //   ms == -1 -> 接口不可用，按「不在世界」处理 -> false
+    //              （宁可服务器里不显示，也不要主菜单不暂停、
+    //                更不要回主菜单后音乐还在响）
+    if (ms == 0) {
+      gate = 3;   // 宿主明确说主菜单没显示 ⇒ 在游戏内
+    }
+    if (gate == 0) {
+      // 判据 5：世界渲染活性。
+      //
+      // 这是唯一能同时满足两件事的信号：
+      //   服务器里能用   —— 服务器每帧渲染世界，本判据恒真
+      //   主菜单能退出   —— 主菜单不调用 RenderLevel，本判据恒假
+      //
+      // 时间戳的更新点在 WorldMesh 的 renderHook 里，位置在
+      // validPtr(renderer->player) 检查之后、drawPanels 之前，
+      // 所以主菜单即使触发 RenderLevel 也拿不到有效 player，不会推进。
+      //
+      // 之前这里用的是「tick 活性」兜底，那个在主菜单也成立，
+      // 导致离开世界检测永远攒不够两次命中 -> 退出世界不暂停。
+      const long long wf = musicmod::lastWorldRenderMs();
+      const long long nowT =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      if (wf > 0 && nowT - wf < 2000) {
+        gate = 5;
+      }
+    }
+    if (gate != 0) {
+      sWorldGate.store(gate, std::memory_order_relaxed);
+      // 直接走 logcat，不经过 logLine —— 正式版 logLine 不写文件也不发 INFO，
+      // 这段必须有输出，否则服务器问题无法定位。
+      static int sLastGateLog = -1;
+      if (gate != sLastGateLog) {
+        sLastGateLog = gate;
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "世界门控命中 判据=%d (%s)", gate,
+                            (gate == 3) ? "菜单未显示"
+                                        : "接口不可用+tick活跃");
+      }
+      return true;
+    }
+    // 明确判定为不在世界。状态变化时打一次，便于确认门控正常。
+    static int sLastMiss = -1;
+    if (ms != sLastMiss) {
+      sLastMiss = ms;
+      __android_log_print(ANDROID_LOG_INFO, kTag,
+                          "世界门控未命中 主菜单状态=%d", ms);
+    }
+  }
+  return false;
 }
 
 // 用系统 BitmapFactory 解码封面并转成 RGBA，供 HUD 注册图片使用。
+// 取当前线程的 JNIEnv：主线程本来就有，别的线程临时 attach。
+// attached 为真时，调用方用完必须 DetachCurrentThread。
+JNIEnv *attachEnv(JavaVM *vm, bool &attached) {
+  attached = false;
+  if (vm == nullptr) {
+    return nullptr;
+  }
+  JNIEnv *env = nullptr;
+  if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK) {
+    return env;
+  }
+  if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+    attached = true;
+    return env;
+  }
+  return nullptr;
+}
+
+// 登录页里的「关闭」按钮：点一下把 title 改成 MUSICMOD_CLOSE，
+// 主循环读到就摘掉 WebView。按 id 判重，反复注入不会叠出多个按钮。
+constexpr const char *kLoginCloseJs =
+    R"((function(){if(document.getElementById('mmClose')){return;})"
+    R"(var b=document.createElement('div');b.id='mmClose';b.textContent='关闭';)"
+    R"(b.style.cssText='position:fixed;top:10px;right:10px;z-index:2147483647;)"
+    R"(background:#ff4d4f;color:#fff;padding:8px 14px;border-radius:8px;)"
+    R"(font:15px sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.3)';)"
+    R"(b.onclick=function(){document.title='MUSICMOD_CLOSE';};)"
+    R"(document.body.appendChild(b);})();)";
+
 bool decodeCover(JavaVM *vm, const std::string &path,
                  std::vector<unsigned char> &rgba, int &width, int &height) {
   if (vm == nullptr || path.empty()) {
@@ -400,7 +648,12 @@ class MusicMod {
 public:
   bool load(pl::mod::ModContext &ctx) {
     mJavaVm = ctx.javaVm();
+    // 提前就给全局赋值：worldLoaded() 的服务器兜底自 worldLoaded 第一次
+    // 被调用就要能用，不能等到 800 多行那个回调里才设。
+    gTickJvm = mJavaVm;
     musicmod::setHttpJavaVm(mJavaVm);
+    // 网易云 weapi 需要 AES/RSA，走 JNI 调系统 javax.crypto。
+    musicmod::setCryptoJavaVm(mJavaVm);
     mDataDir = ctx.dataDir().string();
     // 模组目录名 = 宿主认定的 lifecycle mod 名。
     // registerModule 要求 info.modId 与它完全一致，否则模块注册失败、
@@ -467,32 +720,83 @@ public:
       // 主数据缺失时从镜像恢复。
       const char *keep[] = {"ui.json", "session.json", "progress.json",
                             "device_info.json"};
+      // 双向同步：谁的时间戳新用谁。
+      // 原来一律「镜像覆盖主文件」，而镜像每 5 拍才同步一次。
+      // 登录成功写进 ui.json 后，如果马上杀进程或换版本启动，
+      // 镜像里还没有这份新凭证，下次启动就被旧镜像冲掉，
+      // 表现就是「每次测试都要重新登录」，还白白多扫几次码。
+      auto stampOf = [](const std::string &path) -> long long {
+        std::ifstream in(path);
+        if (!in.is_open()) {
+          return -1;
+        }
+        std::string line;
+        while (std::getline(in, line)) {
+          if (line.rfind("saveStamp=", 0) == 0) {
+            try {
+              return std::stoll(line.substr(10));
+            } catch (...) {
+              return -1;
+            }
+          }
+        }
+        return -1;
+      };
       for (const char *name : keep) {
         const std::string mainPath = base + "/" + name;
         const std::string bakPath = mBackupDir + "/" + name;
         const bool mainOk = std::filesystem::exists(mainPath, ec);
         const bool bakOk = std::filesystem::exists(bakPath, ec);
-        if (bakOk) {
-          // 一律以镜像为准：重新导入模组后，主文件是安装包里的默认值，
-          // 镜像才是玩家真实配置。原来只在「主文件缺失」时才恢复，
-          // 主文件存在（新装的默认值）就不会覆盖，玩家设置看起来全丢了。
+        if (bakOk && mainOk) {
+          const long long ms = stampOf(mainPath);
+          const long long bs = stampOf(bakPath);
+          // 主文件有 stamp 且不旧于镜像 → 主为准。
+          // 相等也必须主赢：镜像只是备份，玩家最后一次写下的在主文件里。
+          const bool mainWins = (ms >= 0) && (bs < 0 || ms >= bs);
+          if (mainWins) {
+            // 主文件更新（例如刚写入登录凭证）：主 -> 镜像。
+            std::filesystem::copy_file(
+                mainPath, bakPath,
+                std::filesystem::copy_options::overwrite_existing, ec);
+            __android_log_print(ANDROID_LOG_INFO, "MusicMod",
+                                "数据同步: %s 主文件较新 -> 镜像", name);
+          } else {
+            // 镜像更新，或老文件没有时间戳：沿用镜像优先。
+            std::filesystem::copy_file(
+                bakPath, mainPath,
+                std::filesystem::copy_options::overwrite_existing, ec);
+            __android_log_print(ANDROID_LOG_INFO, "MusicMod",
+                                "数据恢复: %s <- 镜像", name);
+          }
+        } else if (bakOk) {
           std::filesystem::copy_file(
               bakPath, mainPath,
               std::filesystem::copy_options::overwrite_existing, ec);
-          __android_log_print(ANDROID_LOG_INFO, "MusicMod",
-                              "数据恢复: %s <- 镜像", name);
+          __android_log_print(ANDROID_LOG_INFO, "MusicMod", "数据恢复: %s <- 镜像",
+                              name);
         } else if (mainOk) {
           std::filesystem::copy_file(
               mainPath, bakPath,
               std::filesystem::copy_options::overwrite_existing, ec);
+          __android_log_print(ANDROID_LOG_INFO, "MusicMod", "数据备份: %s -> 镜像",
+                              name);
         }
       }
     }
     {
       // 版本戳：每次启动写一次，用于确认当前加载的是哪一版模组。
+      // 每次启动覆盖：把真实编译时刻写进数据目录，用于核对加载的是哪一版。
+      {
+        std::ofstream rs(mDataDir + "/run_stamp.txt");
+        if (rs) {
+          rs << "built=" << __DATE__ << " " << __TIME__ << "\n";
+          rs << "pid=" << static_cast<long long>(getpid()) << "\n";
+          rs.close();
+        }
+      }
       std::ofstream stamp(mDataDir + "/build_stamp.txt");
       if (stamp) {
-        stamp << "ui_version=176\nbuild=2026-11-28 23:15\n"
+        stamp << "ui_version=177\nbuild=2026-11-28 23:15\n"
                  "fix=modid_from_dirname,dark_theme_default,cover_toggle_batch,"
                  "cover_switch_saved,marquee_slow_smooth,ascii_width_062,"
                  "bar_3btn_shift,expanded_fixed_no_drag,modmenu_pos_removed,"
@@ -515,11 +819,80 @@ public:
                                                              "/playlist.disabled.json");
     // 酷狗音源是首选，初始化放到工作线程里做，避免阻塞游戏启动。
     mKugou = std::make_unique<musicmod::KugouProvider>();
+    // 酷狗音乐走 m 站公开 web 接口；本地源只扫目录，两者都不依赖服务库。
+    mKugouWeb = std::make_unique<musicmod::KugouWebProvider>();
+    mLocal = std::make_unique<musicmod::LocalProvider>();
+    mQq = std::make_unique<musicmod::QqProvider>();
+    {
+      // 上次登录留下的 QQ cookie：启动直接灌进去。
+      std::ifstream qin(mDataDir + "/qq_cookie.txt");
+      std::string qline;
+      if (qin.is_open() && std::getline(qin, qline) && !qline.empty()) {
+        mQq->setCookie(qline);
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "QQ cookie 已恢复 %zu 字节", qline.size());
+      }
+    }
+    // 网易云：weapi 通道，不依赖任何本地服务库。
+    mNetease = std::make_unique<musicmod::NeteaseProvider>();
+    {
+      // 上次登录留下的 cookie：启动直接灌进去，不用重扫。
+      std::string savedCookie = mUi.neteaseCookie();
+      // ui.json 里没有（例如上一次被旧镜像冲掉）就从独立备份读回来。
+      if (savedCookie.empty()) {
+        std::ifstream cback(mBackupDir + "/netease_cookie.txt");
+        if (cback.is_open()) {
+          std::string line;
+          if (std::getline(cback, line) && !line.empty()) {
+            savedCookie = line;
+            mUi.setNeteaseCookie(savedCookie);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "网易云 cookie 从独立备份恢复 %zu 字节",
+                                savedCookie.size());
+          }
+        }
+      }
+      if (!savedCookie.empty()) {
+        mNetease->setCookie(savedCookie);
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "网易云 cookie 已恢复 长度=%zu",
+                            savedCookie.size());
+      }
+    }
+    {
+      // 加密自检：这里不联网，只验证 AES 两层 + RSA 是否产出正确长度。
+      // params 是 base64 后 urlencode 前的长度，encSecKey 为 256 字符
+      // （2048 位密钥 → 256 字节 → 512 个十六进制字符的一半，实测输出 256）。
+      const std::string selfInfo = mNetease->selfTest();
+      __android_log_print(ANDROID_LOG_INFO, kTag, "网易云加密自检: %s",
+                          selfInfo.c_str());
+      if (mEngine != nullptr) {
+        mEngine->setProviderFor("netease", mNetease.get());
+        mEngine->setProviderFor("kugou", mKugouWeb.get());
+        mEngine->setProviderFor("local", mLocal.get());
+        mEngine->setProviderFor("qq", mQq.get());
+        // 酷狗音乐源的播放兜底：同一个酷狗账号走服务库取 VIP 直链。
+        if (mKugouWeb != nullptr && mKugou != nullptr) {
+          mKugouWeb->setFallbackProvider(mKugou.get());
+        }
+      }
+      // 上次填过的本地目录：启动就读回来，切到本地源不用再输一次。
+      const std::string savedDir = mUi.localDir();
+      if (!savedDir.empty() && mLocal != nullptr) {
+        mLocal->setDir(savedDir);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "本地目录已恢复: %s",
+                            savedDir.c_str());
+      }
+    }
 
     __android_log_print(ANDROID_LOG_INFO, kTag, "load: v%s 数据目录=%s", kVersion,
                         mDataDir.c_str());
     __android_log_print(ANDROID_LOG_INFO, kTag, "镜像目录=%s",
                         mBackupDir.c_str());
+    // 注：启动恢复歌源不在这里做。
+    // HudUi 的 loadState 是在工作线程里跑的，比这里晚（实测晚约 200ms）。
+    // 在这里读 mUi.musicSource() 拿到的是默认值，再 setMusicSource 会把
+    // 文件里的真实设置覆盖成默认值，等于每次启动都把歌源重置。
     return true;
   }
 
@@ -538,6 +911,16 @@ public:
       mUi.setModId(mModDirName);
     }
     mUi.setStatePath(mDataDir + "/ui.json");
+    // QQ 已有 cookie（浏览器登录留下的）：启动即认作已登录，
+    // 否则界面一直显示「未登录」，看起来像没登录。
+    if (mQq != nullptr && mQq->loggedIn()) {
+      mUi.setAccountStateFor("qq", true, "QQ 用户");
+      // 启动就有 cookie：不需要再走一次「登录成功」流程，
+      // 否则每次进游戏都弹一条「QQ 音乐登录成功」，像刚登录一样。
+      mQqSaved = true;
+      __android_log_print(ANDROID_LOG_INFO, kTag,
+                          "QQ cookie 存在，界面置为已登录");
+    }
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 开始注册界面");
     const bool uiOk = mUi.install();
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 界面注册结果=%d",
@@ -547,8 +930,91 @@ public:
     // 回滚：世界内绘制已停用（0.90）。这条路线会往渲染管线里插钩子，
     // 实测会污染 tessellator 批次状态，导致 UI 隐形和卡死。
     // 世界内 3D 歌词：hook RenderLevel，用游戏自己的 Tessellator 提交几何。
+    // 玩家字体搜索目录：共享目录在前（更新模组不丢，三实例共用一份）。
+    musicmod::setUserFontDirs({mBackupDir + "/fonts/user",
+                               mDataDir + "/fonts/user"});
+    musicmod::reloadFontMode();
+    musicmod::setFontDataDir(mDataDir);
     musicmod::startWorldMesh(mDataDir + "/world_mesh.log");
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 世界内文字已启动");
+
+    // 自研 2D 渲染器：hook eglSwapBuffers，用 SDF 着色器直接画圆角/渐变/抗锯齿。
+    // 与上面的 Tessellator 路线互不相干，不碰游戏的批次状态。
+    // 只有 <数据目录>/enable_gfx2d 文件存在时才真正绘制，便于随时停用。
+    {
+      const bool gfxOk =
+          musicmod::gfx2d::install(mDataDir + "/gfx2d.log",
+                                   mDataDir + "/enable_gfx2d");
+      __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 2D 渲染器安装=%d",
+                          gfxOk ? 1 : 0);
+    }
+
+    // Activity 探测：HTML UI 需要 Activity 才能往窗口挂 WebView。
+    // 这里只验证能不能拿到，不改变任何行为。拿不到就走别的路。
+    {
+      JNIEnv *probeEnv = nullptr;
+      bool probeAttached = false;
+      if (mJavaVm != nullptr) {
+        if (mJavaVm->GetEnv(reinterpret_cast<void **>(&probeEnv), JNI_VERSION_1_6) !=
+            JNI_OK) {
+          if (mJavaVm->AttachCurrentThread(&probeEnv, nullptr) == JNI_OK) {
+            probeAttached = true;
+          }
+        }
+        if (probeEnv != nullptr) {
+          jobject activity = musicmod::findCurrentActivity(probeEnv);
+          if (activity != nullptr) {
+            __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: Activity 可用 %s",
+                                musicmod::describeObject(probeEnv, activity).c_str());
+            // 开关文件存在才挂 WebView，出问题删文件即可完全绕过。
+            {
+              const std::string flagPath = mDataDir + "/enable_webui";
+              const std::string htmlPath = mDataDir + "/ui/index.html";
+              std::error_code ec;
+              if (std::filesystem::exists(flagPath, ec)) {
+                std::string html;
+                if (std::filesystem::exists(htmlPath, ec)) {
+                  std::ifstream in(htmlPath, std::ios::binary);
+                  if (in) {
+                    html.assign(std::istreambuf_iterator<char>(in),
+                                std::istreambuf_iterator<char>());
+                  }
+                }
+                if (!html.empty()) {
+                  gTickJvm = mJavaVm;
+                  musicmod::webui::setJavaVm(mJavaVm);
+                  gTickHtml = html;
+                  gTickLogPath = mDataDir + "/webui.log";
+                  gTickArmed = true;
+                  // 若此刻已是主界面就当场挂上；否则留着 gTickArmed，
+                  // 等进入世界后由 NormalTick 在主线程重试。
+                  const bool webOk = musicmod::webui::install(
+                      probeEnv, activity, html, 0.53f, gTickLogPath);
+                  __android_log_print(
+                      ANDROID_LOG_INFO, kTag,
+                      "步骤: HTML UI 立即挂载=%d（失败则进世界后重试）",
+                      webOk ? 1 : 0);
+                  // 挂上之后 C++ 面板停止绘制，画面交给 HTML；
+                  // 触摸判定和全部状态仍由 HudUi 负责。
+                  // 只有真正挂上才停画——否则会出现两边都不画的黑屏。
+                  mUi.setSkipDraw(webOk);
+                  musicmod::setGameTickCallback(&onGameTick);
+                } else {
+                  __android_log_print(ANDROID_LOG_WARN, kTag,
+                                      "步骤: HTML 页面未找到 %s", htmlPath.c_str());
+                }
+              }
+            }
+            probeEnv->DeleteGlobalRef(activity);
+          } else {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "步骤: Activity 不可用");
+          }
+        }
+        if (probeAttached) {
+          mJavaVm->DetachCurrentThread();
+        }
+      }
+    }
     // 记录真实屏幕尺寸，触摸坐标要按它换算到绘制面，否则面板会「看得见点不中」。
     {
       int realW = 0;
@@ -569,6 +1035,10 @@ public:
     __android_log_print(ANDROID_LOG_INFO, kTag, "步骤: 音频引擎已建");
     mEngine->setProvider(mProvider.get());
     mEngine->setStatePath(mDataDir + "/progress.json");
+    // 播放降级缓存目录：CDN 抖动时把音频取到本地再播。
+    mEngine->setCacheDir(mDataDir + "/cache");
+    // 播放链路持久日志：logcat 会被刷掉，「播不了」必须落盘。
+    musicmod::setAudioLogPath(mDataDir + "/audio.log");
     mUi.setEngine(mEngine.get());
     mUi.setSearchHandler([this](const std::string &keyword) {
       std::lock_guard<std::mutex> lock(mSearchMutex);
@@ -656,14 +1126,42 @@ public:
           "电子音乐", "摇滚音乐", "民谣",     "说唱",
           "轻音乐",   "古典音乐", "爵士音乐", "二次元音乐"};
       std::string keyword;
+      // 网易云的子页签跟酷狗不同：推荐 / 热歌榜。
+      if (mUi.musicSource() == "netease") {
+        if (tab == 10) {
+          return;  // 推荐：列表在切源时已拉好
+        }
+        if (tab == 11) {
+          mNeteaseDailyPending.store(true);
+          return;
+        }
+        if (tab == 12) {
+          mNeteaseRankPending.store(true);
+          return;
+        }
+        if (tab == 13) {
+          mNeteaseRadioPending.store(true);
+          return;
+        }
+      }
+      // 酷狗音乐（web 源）：三个子页签对应三个真实榜单。
+      if (mUi.musicSource() == "kugou") {
+        // 10=推荐 11=歌单（-2） 12=热歌榜 13=TOP500 14=新歌榜
+        static const int kRanks[5] = {0, -2, 23784, 8888, 24971};
+        if (tab >= 10 && tab <= 14) {
+          mKugouRankPending.store(kRanks[tab - 10]);
+          return;
+        }
+      }
       if (tab == 0) {
         keyword = mLastKeyword;
         if (keyword.empty()) {
           return;
         }
       } else if (tab == 10) {
-        // 先显示红心缓存，再异步拉取，避免停留在上一个子页的列表上。
-        mUi.setListTracks(mRecCache[0]);
+        // 红心不显示缓存：缓存可能来自上一次会话或别的路径，
+        // 显示错内容比短暂空白更糟。先清空，等现拉结果。
+        mUi.setListTracks({});
         mFavoritesPending.store(true);
         return;
       } else if (tab >= 11 && tab <= 12) {
@@ -705,14 +1203,33 @@ public:
         // 刚点「下一首播放」插入的那首歌被直接覆盖。
       } else if (tab == 1) {
         const int sub = std::max(0, std::min(2, mUi.currentRecTab()));
-        const std::vector<musicmod::Track> &list = mRecCache[sub];
-        mUi.setListTracks(list);
+        if (sub == 0) {
+          // 红心缓存不可信，等 setTabHandler 现拉，这里先清空。
+          mUi.setListTracks({});
+        } else {
+          mUi.setListTracks(mRecCache[sub]);
+        }
         // 同上：只换显示列表，不碰播放队列。
       }
     });
     // 点列表行才真正替换播放队列并播放。
     // 收藏切换：点爱心时调用，联网在 main 线程里做（玩家主动操作，
     // 一次性等待可接受），结果回填给 UI。
+    // 收藏目标变更 -> 通知音源；重启后由 HudUi 从 ui.json 读回并再次应用。
+    mUi.onFavTargetChanged([this](const std::string &id,
+                                  const std::string &name) {
+      if (mKugou != nullptr) {
+        mKugou->setActivePlaylist(id, name);
+      }
+    });
+    {
+      const std::string ftid = mUi.favTargetId();
+      if (!ftid.empty() && mKugou != nullptr) {
+        mKugou->setActivePlaylist(ftid, mUi.favTargetName());
+      }
+    }
+    // 歌源切换不在 UI 线程处理：界面只登记 mPendingSource，
+    // 由下方主循环 takePendingSource() 取走再执行（见「歌源切换」块）。
     mUi.setFavoriteToggleHandler([this](const std::string &trackId) {
       if (mKugou == nullptr || trackId.empty()) {
         return;
@@ -751,7 +1268,21 @@ public:
         return;
       }
       mEngine->setQueue(list);
-      mEngine->playIndex(static_cast<std::size_t>(index));
+      // 取流失败要如实反馈：原来不看返回值，界面以为已经切歌，
+      // 实际上一首还在响，封面和标题却已经是新曲。
+      if (!mEngine->playIndex(static_cast<std::size_t>(index))) {
+        mUi.notify(mEngine->lastError().empty()
+                       ? std::string("该曲当前无法播放，保持原曲")
+                       : mEngine->lastError(),
+                   3200);
+        __android_log_print(ANDROID_LOG_WARN, kTag,
+                            "切歌被拒绝 index=%d 原因=%s，当前仍是 [%zu] %s",
+                            index, mEngine->lastError().c_str(),
+                            mEngine->currentIndex(),
+                            mEngine->currentTrack() != nullptr
+                                ? mEngine->currentTrack()->title.c_str()
+                                : "");
+      }
     });
 
     try {
@@ -866,23 +1397,45 @@ private:
     if (mKugou != nullptr &&
         mKugou->init(mDataDir + "/libkugou_server.so", mDataDir)) {
       kugouReady = mKugou->search("热门歌曲");
+      if (!kugouReady) {
+        // 本地服务库是「写出 .so → dlopen → 起监听」三步，
+        // 首帧搜索可能抢在它内部就绪之前，status=0 只是「还没通」。
+        // 等 2 秒再试一次，避免因为一次抢跑就整局没有曲目。
+        __android_log_print(ANDROID_LOG_WARN, kTag,
+                            "首次搜索失败，2 秒后重试一次");
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        kugouReady = mKugou->search("热门歌曲");
+        __android_log_print(ANDROID_LOG_INFO, kTag, "重试结果=%d",
+                            kugouReady ? 1 : 0);
+      }
     }
     if (kugouReady) {
       mEngine->setProvider(mKugou.get());
-      mRecommendList = mKugou->tracks();
-      mUi.setListTracks(mRecommendList);
-      // 登录后首屏就用官方每日推荐，避免每次启动都看到同一批热门歌。
+      // 登记到多源表：队列里 source=="kugou" 的条目永远走它解析，
+      // 即使当前前台源已经切到别的平台。
+      mEngine->setProviderFor("kugou", mKugou.get());
+      // 启动时 mKugou->tracks() 还留着上一次搜索的结果（下面 target=2 是
+      // 「探索」，所以多半就是探索/每日推荐那批），直接 setListTracks
+      // 等于把探索的内容摆进红心页 —— 这就是「刚进游戏红心是探索歌单」。
+      //
+      // 正确做法：三个缓存清空、显示列表清空，然后并发拉两条：
+      //   红心（写 mRecCache[0]）+ 探索（写 mRecCache[1]），互不覆盖。
+      for (auto &slot : mRecCache) {
+        slot.clear();
+      }
+      mRecommendList.clear();
+      mFavoriteList.clear();
+      mUi.setListTracks({});
       if (mKugou->loggedIn()) {
+        // 预取红心是安全的：收藏分支现在只 setListTracks，
+        // 不再用 setQueueKeepCurrent 覆盖播放队列（那是旧版的行为，
+        // 也是上面那条「绝不能预取」注释的来历）。
+        mFavoritesPending.store(true);
         std::lock_guard<std::mutex> lock(mSearchMutex);
         mSearchKeyword.clear();
         mSearchTarget = 2;
         mSearchPending = true;
       }
-      // 这里绝对不能再发「预取收藏」请求。
-      // 收藏请求的处理分支里有一条：若正停在推荐页红心子页，
-      // 会用收藏列表覆盖当前列表、并用 setQueueKeepCurrent 覆盖播放队列。
-      // 启动时 tab 默认就在推荐页红心，预取等于把列表和队列一起换掉，
-      // 与同时进行的「每日推荐」互相覆盖，表现就是歌单全乱。
       __android_log_print(ANDROID_LOG_INFO, kTag, "音源切换为酷狗概念版");
     } else {
       mEngine->setProvider(mProvider.get());
@@ -1030,10 +1583,12 @@ private:
         // 每 5 拍同步一次足够，避免每帧都调底层。
         {
           const float uiVol = mUi.volume();
-          if (std::fabs(uiVol - mLastAppliedVolume) > 0.005f) {
-            mLastAppliedVolume = uiVol;
-            mEngine->setVolume(uiVol);
-          }
+          // 无条件同步，不能只判「值变了」：
+          // 播放器未创建时 AudioPlayer::setVolume 会直接 return（值也不存），
+          // 启动阶段那次被丢弃后就没有第二次机会，表现为进世界默认 100%、
+          // 必须手动拖一下滑块才生效。
+          mLastAppliedVolume = uiVol;
+          mEngine->setVolume(uiVol);
         }
         mEngine->tick();
         // 每 5 拍把主数据镜像一次。
@@ -1152,7 +1707,8 @@ private:
         // 切歌后查一次收藏状态。只在曲目真的换了时才发起（UI 侧置的标志），
         // 不是每拍都查。
         const std::string favQuery = mUi.takeFavoriteQuery();
-        if (!favQuery.empty() && mKugou != nullptr && mKugou->loggedIn()) {
+        if (!favQuery.empty() && mUi.musicSource() == "kugoucon" &&
+            mKugou != nullptr && mKugou->loggedIn()) {
           const musicmod::Track *cur = mEngine->currentTrack();
           if (cur != nullptr && cur->id == favQuery) {
             const bool fav = mKugou->isFavorite(*cur);
@@ -1167,6 +1723,7 @@ private:
         // 下次进收藏歌单时立刻误触发一次。
         const int moreTracksReq = mUi.takeMoreTracksRequest();
         if (moreTracksReq != 0 && mKugou != nullptr && mKugou->loggedIn() &&
+            mUi.musicSource() == "kugoucon" &&
             mUi.currentTab() == 3) {  // Tab::Favorites
           
           if (mKugou->loadPlaylistTracksMore()) {
@@ -1178,26 +1735,37 @@ private:
             mUi.setNoMoreTracks(true);
           }
         }
-        if (mUi.takeFavoriteListRequest() != 0 && mKugou != nullptr &&
-            mKugou->loggedIn()) {
-          if (mKugou->loadPlaylists()) {
-            mUi.setFavoritePlaylists(mKugou->playlists());
-            // 顺手用已有缓存建一次收藏集合（只读内存，不发请求）。
-            if (!mRecCache[0].empty()) {
-              std::set<std::string> favIds;
-              for (const auto &t : mRecCache[0]) {
-                if (!t.id.empty()) {
-                  favIds.insert(t.id);
-                }
-              }
-              mUi.setFavoriteIds(favIds);
+        if (mUi.takeFavoriteListRequest() != 0) {
+          const std::string fsrc = mUi.musicSource();
+          if (fsrc == "netease" && mNetease != nullptr) {
+            // 网易云：拉自己账号的歌单列表。
+            if (mNetease->loadPlaylists()) {
+              mUi.setFavoritePlaylists(mNetease->playlists());
+              __android_log_print(ANDROID_LOG_INFO, kTag, "网易云歌单 %zu 个",
+                                  mNetease->playlists().size());
+            } else {
+              mUi.setFavoritePlaylists({});
+              __android_log_print(ANDROID_LOG_WARN, kTag,
+                                  "网易云歌单列表失败: %s",
+                                  mNetease->lastError().c_str());
             }
-            __android_log_print(ANDROID_LOG_INFO, kTag, "收藏页歌单 %zu 个",
-                                mKugou->playlists().size());
+          } else if ((fsrc == "kugoucon" || fsrc == "kugou") &&
+                     mKugou != nullptr && mKugou->loggedIn()) {
+            if (mKugou->loadPlaylists()) {
+              mUi.setFavoritePlaylists(mKugou->playlists());
+              __android_log_print(ANDROID_LOG_INFO, kTag, "收藏页歌单 %zu 个",
+                                  mKugou->playlists().size());
+            } else {
+              mUi.setFavoritePlaylists({});
+              __android_log_print(ANDROID_LOG_INFO, kTag, "歌单列表为空: %s",
+                                  mKugou->lastError().c_str());
+            }
           } else {
+            // 其余源没有歌单概念：清空，不要留上一个源的数据在屏幕上。
             mUi.setFavoritePlaylists({});
-            __android_log_print(ANDROID_LOG_INFO, kTag, "歌单列表为空: %s",
-                                mKugou->lastError().c_str());
+            mUi.notify(fsrc == "local" ? "本地音乐没有歌单"
+                                       : "酷狗音乐网页版不支持歌单，请用酷狗概念版",
+                       3000);
           }
         }
         // ---- 歌手页加载 ----
@@ -1245,7 +1813,7 @@ private:
             // 原来这一行会把正在播放的队列整个替换掉，
             // 玩家只是想浏览专辑，结果当前正在放的歌被顶掉。
             mUi.enterAlbumView();
-            mUi.notify("已载入专辑 " + std::to_string(songs.size()) + " 首",
+            mUi.notify("专辑已载入",
                        2600);
             __android_log_print(ANDROID_LOG_INFO, kTag, "专辑已载入 %zu 首",
                                 songs.size());
@@ -1306,10 +1874,575 @@ private:
             }
           }
         }
+        // ---- 网易云漫游 ----
+        if (mNeteaseRadioPending.exchange(false) && mNetease != nullptr) {
+          mUi.notify("正在生成漫游列表", 1500);
+          if (mNetease->loadRadio(10)) {
+            mUi.setListTracks(mNetease->tracks());
+            mUi.notify("漫游已更新", 1500);
+          } else {
+            mUi.notify("漫游失败: " + mNetease->lastError(), 2500);
+            __android_log_print(ANDROID_LOG_WARN, kTag, "漫游失败: %s",
+                                mNetease->lastError().c_str());
+          }
+        }
+        // ---- 网易云每日推荐 ----
+        {
+          const int rankId = mKugouRankPending.exchange(-1);
+          if (rankId >= 0 && mKugouWeb != nullptr) {
+            // rankId == 0 走精选推荐；-2 走歌单广场全量；其余是榜单。
+            const bool loaded =
+                (rankId == 0)
+                    ? mKugouWeb->loadRecommend(100)
+                    : ((rankId == -2) ? mKugouWeb->loadPlaylistSquare(12, 30)
+                                      : mKugouWeb->loadRank(rankId, 100));
+            if (loaded) {
+              const std::vector<musicmod::Track> list = mKugouWeb->tracks();
+              mUi.setListTracks(list);
+              mUi.notify(rankId == 0
+                             ? std::string("推荐已更新")
+                             : ((rankId == -2) ? std::string("歌单已载入")
+                                               : std::string("榜单已更新")),
+                         1500);
+              __android_log_print(ANDROID_LOG_INFO, kTag,
+                                  "酷狗 web %s(%d) -> %zu 首",
+                                  rankId == 0 ? "推荐" : "榜单", rankId,
+                                  list.size());
+            } else {
+              mUi.notify("榜单失败: " + mKugouWeb->lastError(), 3000);
+              __android_log_print(ANDROID_LOG_WARN, kTag,
+                                  "酷狗 web 榜单 %d 失败: %s", rankId,
+                                  mKugouWeb->lastError().c_str());
+            }
+          }
+        }
+        if (mNeteaseDailyPending.exchange(false) && mNetease != nullptr) {
+          if (mNetease->loadDailyRecommend()) {
+            mUi.setListTracks(mNetease->tracks());
+            mUi.notify("每日推荐已更新", 1500);
+          } else {
+            mUi.notify("每日推荐失败: " + mNetease->lastError(), 2500);
+            __android_log_print(ANDROID_LOG_WARN, kTag, "每日推荐失败: %s",
+                                mNetease->lastError().c_str());
+          }
+        }
+        // ---- 网易云热歌榜 ----
+        if (mNeteaseRankPending.exchange(false) && mNetease != nullptr) {
+          if (mNetease->loadRanking()) {
+            mUi.setListTracks(mNetease->tracks());
+            mUi.notify("热歌榜已更新", 1500);
+          } else {
+            mUi.notify("热歌榜失败: " + mNetease->lastError(), 2500);
+            __android_log_print(ANDROID_LOG_WARN, kTag, "热歌榜失败: %s",
+                                mNetease->lastError().c_str());
+          }
+        }
+        // ---- QQ 登录：把网页放出来，用户在页面里自己登录 ----
+        // 不用 ptqrshow/ptqrlogin 了：那条通道只发 graph.qq.com 域的 p_skey，
+        // 而播放要的是 y.qq.com 域的 qm_keyst，域对不上，扫多少次都换不到。
+        // 现在直接加载 y.qq.com，登录态落在 WebView 的 CookieManager 里，
+        // 从那里读出来就行，用户不需要导出任何东西。
+        if (mUi.takePendingQqLogin() != 0 && mQq != nullptr) {
+          // 先把现有面板收掉。下面任何一条失败路径都不允许把用户留在
+          // 一个「看不见但吃触摸」的空白登录页上。
+          mUi.closeLogin();
+          mQqLoginOpenAt = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          bool qAttached = false;
+          JNIEnv *qEnv = attachEnv(mJavaVm, qAttached);
+          if (qEnv == nullptr) {
+            mQqLoginOpenAt = 0;
+            mUi.closeLogin();
+            mUi.notify("登录页打开失败：JNI 不可用", 2500);
+          } else if (musicmod::loginweb::visible()) {
+            // 已经开着：再点一次登录就当关闭按钮用。
+            musicmod::loginweb::close(qEnv);
+            mUi.closeLogin();
+            mQqLoginOpenAt = 0;
+            mUi.notify("已关闭登录页", 1600);
+          } else {
+            jobject qAct = musicmod::findCurrentActivity(qEnv);
+            const bool qOk =
+                (qAct != nullptr) &&
+                musicmod::loginweb::open(qEnv, qAct,
+                                         "https://y.qq.com/portal/profile.html",
+                                         mDataDir + "/loginweb.log");
+            if (qAct != nullptr) {
+              // findCurrentActivity 返的是 NewGlobalRef，必须按全局引用删，
+              // DeleteLocalRef 删不动它，会永久泄漏。
+              qEnv->DeleteGlobalRef(qAct);
+            }
+            if (qOk) {
+              mUi.closeLogin();
+              mQqLoginOpenAt = 0;
+              mUi.notify("请在网页里登录，成功后自动返回", 3000);
+              mQqWebPollAt = 0;
+              __android_log_print(ANDROID_LOG_INFO, kTag, "QQ 登录网页已打开");
+            } else {
+              mQqLoginOpenAt = 0;
+              mUi.closeLogin();
+              mUi.notify("登录页打开失败，已取消", 2500);
+              __android_log_print(ANDROID_LOG_WARN, kTag, "QQ 登录网页打开失败");
+            }
+          }
+          if (qAttached && mJavaVm != nullptr) {
+            mJavaVm->DetachCurrentThread();
+          }
+        }
+        // ---- 登录页兜底：5 秒还没挂起来就取消 ----
+        // 防「空白面板卡住操作」的最后一层保险：不管前面哪一步静默失败，
+        // 这里都会把面板收掉，用户不至于被一个看不见的东西挡住。
+        if (mQqLoginOpenAt != 0 && !musicmod::loginweb::visible()) {
+          const long long qlNow = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          if (qlNow - mQqLoginOpenAt > 5000) {
+            mQqLoginOpenAt = 0;
+            mUi.closeLogin();
+            mUi.notify("登录页打开失败，已取消", 2500);
+            __android_log_print(ANDROID_LOG_WARN, kTag,
+                                "登录页 5 秒未挂起，已自动取消");
+          }
+        } else if (musicmod::loginweb::visible()) {
+          mQqLoginOpenAt = 0;
+        }
+        // ---- QQ 登录网页：每秒读一次 y.qq.com 的 cookie ----
+        if (mQq != nullptr && musicmod::loginweb::visible()) {
+          const long long qwNow = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          if (mQqWebPollAt == 0 || qwNow - mQqWebPollAt > 1000) {
+            mQqWebPollAt = qwNow;
+            bool qwAttached = false;
+            JNIEnv *qwEnv = attachEnv(mJavaVm, qwAttached);
+            if (qwEnv != nullptr) {
+              // 页内「关闭」按钮：点了会把 title 改掉，这里收信号。
+              const std::string wtitle = musicmod::loginweb::title(qwEnv);
+              if (wtitle == "MUSICMOD_CLOSE") {
+                musicmod::loginweb::close(qwEnv);
+                mUi.notify("已关闭登录页", 1600);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "登录页由页内按钮关闭");
+              } else {
+                // 幂等注入：页面自己按 id 判重，反复调不会叠按钮。
+                musicmod::loginweb::evalScript(qwEnv, kLoginCloseJs);
+                const std::string wck =
+                    musicmod::loginweb::cookies(qwEnv, "https://y.qq.com");
+                const std::string wkey =
+                    musicmod::loginweb::cookieValue(wck, "qm_keyst");
+                if (!wkey.empty()) {
+                  // 只灌 cookie。落盘、界面状态、提示统一交给下面那段逻辑，
+                  // 免得同一件事写两份。
+                  mQq->setCookie(wck);
+                  mQqSaved = false;
+                  musicmod::loginweb::close(qwEnv);
+                  __android_log_print(ANDROID_LOG_INFO, kTag,
+                                      "登录网页取到 qm_keyst %zu 字节，cookie 共 %zu",
+                                      wkey.size(), wck.size());
+                }
+              }
+            }
+            if (qwAttached && mJavaVm != nullptr) {
+              mJavaVm->DetachCurrentThread();
+            }
+          }
+        }
+        // ---- QQ 扫码登录：轮询 ----
+        // 换票据期间不再轮询：那个二维码已经作废。
+        if (mQq != nullptr && !mQq->qrSig().empty() && !mQq->loggedIn() &&
+            !mQq->exchanging()) {
+          const long long qNow = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          if (mQqPollAt == 0 || qNow - mQqPollAt > 1500) {
+            mQqPollAt = qNow;
+            std::string ck;
+            std::string qmsg;
+            const int qst = mQq->pollQrLogin(ck, qmsg);
+            mUi.setQrStatus(qmsg);
+            if (qst == 0) {
+              // 换票据已经在独立线程里跑，这里只更新进度，不落盘。
+              mUi.setQrStatus("扫码成功，正在换取凭证");
+            } else if (qst == 65) {
+              mUi.setQrStatus("二维码已失效，点刷新");
+            }
+          }
+        }
+        // 换票据线程还在跑：把它的进度同步到二维码下方。
+        if (mQq != nullptr && mQq->exchanging()) {
+          const std::string qm = mQq->exchangeMsg();
+          if (!qm.empty()) {
+            mUi.setQrStatus(qm);
+          }
+        }
+        // 换票据成功（mCookie 已由后台线程写入）：统一落盘并置登录态。
+        if (mQq != nullptr && mQq->loggedIn() && !mQqSaved) {
+          mQqSaved = true;
+          const std::string qck = mQq->cookie();
+          if (!qck.empty()) {
+            std::ofstream qout(mDataDir + "/qq_cookie.txt", std::ios::trunc);
+            if (qout.is_open()) {
+              qout << qck << "\n";
+            }
+            mQq->setCookie(qck);
+          }
+          mUi.setAccountStateFor("qq", true, "QQ 用户");
+          mUi.closeLogin();
+          mUi.notify("QQ 音乐登录成功", 2500);
+          __android_log_print(ANDROID_LOG_INFO, kTag,
+                              "QQ 登录成功 cookie=%zu 字节", qck.size());
+        }
+        // ---- QQ 登录态过期自检：过期就自动退出登录 ----
+        if (mQq != nullptr && mQq->loggedIn()) {
+          mQq->requestSessionCheck(false);
+          if (mQq->takeSessionExpired()) {
+            mQqSaved = false;
+            std::error_code qec;
+            std::filesystem::remove(mDataDir + "/qq_cookie.txt", qec);
+            mQq->clearCookie();
+            mUi.setAccountStateFor("qq", false, "");
+            mUi.notify("QQ 音乐登录已过期，请重新登录", 3000);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "QQ 登录已过期，已自动退出登录");
+          }
+        }
+        // ---- 网易云扫码登录 ----
+        if (mUi.takePendingNeteaseLogin() != 0 && mNetease != nullptr) {
+          std::string qrContent;
+          if (mNetease->requestQrLogin(qrContent)) {
+            mUi.uploadQrUrl(qrContent);
+            mUi.setQrStatus("用网易云 App 扫码登录");
+            mNeteasePollAt = 0;
+            // 玩家主动取码，重置自动刷新限频。
+            mNeteaseQrAt = 0;
+          } else {
+            mUi.setQrStatus("取二维码失败: " + mNetease->lastError());
+            __android_log_print(ANDROID_LOG_WARN, kTag, "网易云取码失败: %s",
+                                mNetease->lastError().c_str());
+          }
+        }
+        if (mNetease != nullptr && !mNetease->qrKey().empty() &&
+            !mNetease->loggedIn()) {
+          const long long neNow = static_cast<long long>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+          if (mNeteasePollAt == 0 || neNow - mNeteasePollAt > 1200) {
+            mNeteasePollAt = neNow;
+            std::string ck;
+            std::string msg;
+            const int code = mNetease->pollQrLogin(ck, msg);
+            if (code == 803) {
+              if (!ck.empty()) {
+                // 凭证落盘：下次启动直接可用。
+                mUi.setNeteaseCookie(ck);
+                mUi.persistState();
+                // 再写一份独立文件。ui.json 会参与镜像覆盖，
+                // 这份不参与，只作为「被旧镜像冲掉时」的兜底。
+                {
+                  std::error_code cec;
+                  std::ofstream co(mBackupDir + "/netease_cookie.txt",
+                                   std::ios::trunc);
+                  if (co.is_open()) {
+                    co << ck << "\n";
+                    co.close();
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "网易云 cookie 已写独立备份 %zu 字节",
+                                        ck.size());
+                  }
+                }
+                mUi.setNeteaseLogged(true);
+                mUi.setQrStatus("登录成功");
+                mUi.notify("网易云登录成功", 2500);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "网易云登录成功，cookie=%zu 字节",
+                                    ck.size());
+                // 登录成功后自动收起登录页：否则玩家停在二维码页，
+                // 看到「登录成功」却还要自己找返回，像是没登上。
+                mUi.closeLogin();
+                // 带 MUSIC_U 的每日推荐是个性化的，与匿名内容不同，
+                // 拉一次既能填满列表，也能确认凭证真的生效。
+                mNeteaseDailyPending.store(true);
+              } else {
+                // 服务端确认了，但凭证没带回来：不能假装登录成功。
+                // 否则下次启动仍是未登录，用户会以为「白授权了」。
+                mUi.setQrStatus("已确认但未取到凭证，请重新扫码");
+                mUi.notify("登录凭证未取到，请重新扫码", 3000);
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "803 但 ck 为空，不落盘");
+              }
+              mNeteasePollAt = 0;
+            } else if (code == 802) {
+              mUi.setQrStatus("已扫码，请在手机上确认");
+            } else if (code == 800) {
+              // 已经登录成功就不要再覆盖成过期。
+              if (!mNetease->loggedIn()) {
+                // 过期就自动换一张。原来只提示「请退出重开」，
+                // 玩家真得关游戏重进，等于把登录流程做断了。
+                // 30 秒限频：服务端连续回 800 时不会疯狂取码。
+                if (mNeteaseQrAt == 0 || neNow - mNeteaseQrAt > 30000) {
+                  mNeteaseQrAt = neNow;
+                  std::string fresh;
+                  if (mNetease->requestQrLogin(fresh)) {
+                    mUi.uploadQrUrl(fresh);
+                    mUi.setQrStatus("二维码已刷新，请用网易云 App 扫");
+                    mNeteasePollAt = 0;
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "网易云二维码过期，已自动刷新");
+                  } else {
+                    mUi.setQrStatus("二维码已过期，点刷新重试");
+                  }
+                } else {
+                  mUi.setQrStatus("二维码已过期，点刷新重试");
+                }
+              }
+            }
+          }
+        }
+        // ---- 歌源切换：界面登记了意愿就在这里执行（锁外） ----
+        {
+          const int wantSrc = mUi.takePendingSource();
+          if (wantSrc >= 0) {
+            // 顺序必须与 HudUi 里的 kSources 完全一致。
+            static const char *kSrcKeys[4] = {"kugoucon", "kugou", "netease",
+                                              "local"};
+            const std::string key = (wantSrc < 4)
+                                        ? kSrcKeys[wantSrc]
+                                        : std::string("kugoucon");
+            if (key == "kugoucon") {
+              // 概念版：dlopen 本地服务库，与「酷狗音乐」是两套东西。
+              if (mEngine != nullptr && mKugou != nullptr) {
+                mEngine->setProvider(mKugou.get());
+              }
+              mUi.markSourceSwitch();
+              mUi.setMusicSource(key);
+              mUi.resetToRecommendTab();
+              // 切源必须立刻落盘，否则重启又回到上一个源。
+              mUi.persistState();
+              {
+                std::ofstream srcOut(mDataDir + "/source.txt", std::ios::trunc);
+                if (srcOut.is_open()) {
+                  srcOut << key << "\n";
+                }
+              }
+              // 概念版的首屏子页签是「红心」（上面的 resetToRecommendTab
+              // 已把 mRecTab 置 0）。必须立刻把它拉起来：
+              //
+              // 原来这个分支什么都不加载，而其他四个源切进来都会立刻
+              // setListTracks，于是页签写着「红心」、列表却停在上一个源的
+              // 残留上 —— 上一源若是酷狗音乐的「歌单」，看着就像探索的歌单。
+              //
+              // 三个缓存一起清：mRecCache 被 kugoucon / kugou / netease
+              // 共用，不清就会跨源串数据。
+              for (auto &slot : mRecCache) {
+                slot.clear();
+              }
+              mRecommendList.clear();
+              mUi.setListTracks({});
+              mFavoritesPending.store(true);
+              // 切源后也按该源的记忆子页签加载一次，避免停在空列表。
+              mUi.requestRecReload();
+              mUi.notify("已切到酷狗概念版", 1500);
+              __android_log_print(ANDROID_LOG_INFO, kTag, "歌源切换 -> %s",
+                                  key.c_str());
+            } else if (key == "kugou") {
+              // 酷狗音乐：独立 web 源，全程 m 站公开接口，
+              // 与概念版不共用一个 Provider、不共用登录态与收藏。
+              if (mEngine != nullptr && mKugouWeb != nullptr) {
+                mEngine->setProvider(mKugouWeb.get());
+              }
+              mUi.markSourceSwitch();
+              mUi.setMusicSource(key);
+              mUi.resetToRecommendTab();
+              mUi.persistState();
+              {
+                std::ofstream srcOut(mDataDir + "/source.txt", std::ios::trunc);
+                if (srcOut.is_open()) {
+                  srcOut << key << "\n";
+                }
+              }
+              // 第一个子页签是「推荐」，切进来就该加载推荐，
+              // 否则页签写着推荐、列表却是热歌榜，点推荐还不会重载。
+              const bool kwOk =
+                  (mKugouWeb != nullptr) && mKugouWeb->loadRecommend(100);
+              if (kwOk) {
+                const std::vector<musicmod::Track> list = mKugouWeb->tracks();
+                mUi.setListTracks(list);
+                mUi.notify("已切到酷狗音乐", 1800);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "歌源切换 -> kugou(web) %zu 首",
+                                    list.size());
+              } else {
+                mUi.notify(mKugouWeb == nullptr
+                               ? std::string("酷狗音乐初始化失败")
+                               : ("酷狗音乐: " + mKugouWeb->lastError()),
+                           3000);
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "歌源切换 -> kugou(web) 失败");
+              }
+            } else if (key == "local" && mLocal != nullptr) {
+              if (mEngine != nullptr) {
+                mEngine->setProvider(mLocal.get());
+              }
+              mUi.markSourceSwitch();
+              mUi.setMusicSource("local");
+              mUi.resetToRecommendTab();
+              mUi.persistState();
+              {
+                std::ofstream srcOut(mDataDir + "/source.txt", std::ios::trunc);
+                if (srcOut.is_open()) {
+                  srcOut << "local\n";
+                }
+              }
+              // 搜索页在本地源下就是目录输入框，直接带玩家过去。
+              mUi.focusSearchTab();
+              if (mLocal->dir().empty()) {
+                mUi.notify("在下方输入框填本地音乐目录，再点确定", 3500);
+              } else if (mLocal->scan()) {
+                const std::vector<musicmod::Track> list = mLocal->tracks();
+                mUi.setListTracks(list);
+                mUi.notify("本地音乐已载入", 1800);
+              } else {
+                mUi.notify("本地: " + mLocal->lastError(), 3000);
+              }
+              __android_log_print(ANDROID_LOG_INFO, kTag,
+                                  "歌源切换 -> local dir=%s",
+                                  mLocal->dir().c_str());
+            } else if (key == "qq" && mQq != nullptr) {
+              if (mEngine != nullptr) {
+                mEngine->setProvider(mQq.get());
+              }
+              mUi.markSourceSwitch();
+              mUi.setMusicSource("qq");
+              mUi.resetToRecommendTab();
+              mUi.persistState();
+              {
+                std::ofstream srcOut(mDataDir + "/source.txt", std::ios::trunc);
+                if (srcOut.is_open()) {
+                  srcOut << "qq\n";
+                }
+              }
+              // 未登录也能拉榜单，先把列表填上；播放会在 AudioEngine 预检处
+              // 被拦下并给出「需要登录 QQ 音乐」。
+              if (mQq->loadRanking(4, 30)) {
+                const std::vector<musicmod::Track> list = mQq->tracks();
+                mUi.setListTracks(list);
+                mUi.notify("QQ 音乐 · 流行指数 " +
+                               std::to_string(list.size()) +
+                               " 首（播放需登录）",
+                           2200);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "歌源切换 -> qq 榜单 %zu 首", list.size());
+              } else {
+                mUi.notify("QQ 音乐: " + mQq->lastError(), 3000);
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "歌源切换 -> qq 失败: %s",
+                                    mQq->lastError().c_str());
+              }
+            } else if (key == "netease" && mNetease != nullptr) {
+              if (mEngine != nullptr) {
+                mEngine->setProvider(mNetease.get());
+              }
+              mUi.markSourceSwitch();
+              mUi.setMusicSource("netease");
+              mUi.resetToRecommendTab();
+              mUi.persistState();
+              {
+                std::ofstream srcOut(mDataDir + "/source.txt", std::ios::trunc);
+                if (srcOut.is_open()) {
+                  srcOut << "netease\n";
+                }
+              }
+              // 这里在工作线程，阻塞不影响绘制。
+              // 只换列表，不换播放队列：正在播的歌继续播，
+              // 玩家点了新列表里的歌才走网易云解析。
+              //
+              // 首屏用「每日推荐」而不是拿「热门」两个字去搜索：
+              // 原来那句「已切到网易云 30 首」其实是搜索分页条数，
+              // 既不是推荐也不是榜单，看着莫名其妙。
+              bool okInit = mNetease->loadDailyRecommend();
+              std::string initLabel = "每日推荐";
+              if (!okInit) {
+                okInit = mNetease->loadRanking();
+                initLabel = "热歌榜";
+              }
+              if (okInit) {
+                const std::vector<musicmod::Track> list = mNetease->tracks();
+                mUi.setListTracks(list);
+                mUi.notify("网易云 · " + initLabel, 1800);
+                __android_log_print(ANDROID_LOG_INFO, kTag,
+                                    "歌源切换 -> netease %s %zu 首",
+                                    initLabel.c_str(), list.size());
+              } else {
+                mUi.notify("网易云失败: " + mNetease->lastError(), 3000);
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                                    "歌源切换 -> netease 失败: %s",
+                                    mNetease->lastError().c_str());
+              }
+            } else {
+              // 其余源还没实现，明确告知，不做假切换。
+              __android_log_print(ANDROID_LOG_WARN, kTag,
+                                  "音源 %s 尚未接入，保持当前源",
+                                  key.c_str());
+              mUi.notify("该歌源还没接入", 1800);
+            }
+          }
+        }
+        // ---- 按当前子页签重载：进世界 / 切源后自动拉一次 ----
+        // 原来只有点页签才发请求，首次进世界列表是空的。
+        if (mUi.takeRecReload() != 0) {
+          const int sub = std::max(0, std::min(2, mUi.currentRecTab()));
+          if (sub == 0) {
+            mFavoritesPending.store(true);
+          } else {
+            std::lock_guard<std::mutex> lock(mSearchMutex);
+            mSearchKeyword.clear();
+            // sub 1 → target 2（探索）；sub 2 → target 3（小众）
+            mSearchTarget = 1 + sub;
+            mSearchPending = true;
+          }
+          __android_log_print(ANDROID_LOG_INFO, kTag, "重载子页签 sub=%d", sub);
+        }
+        // ---- 本地目录：界面交了新路径就在这里扫（锁外，可能很慢） ----
+        {
+          const std::string newDir = mUi.takeLocalDirRequest();
+          if (!newDir.empty() && mLocal != nullptr) {
+            mLocal->setDir(newDir);
+            if (mEngine != nullptr) {
+              mEngine->setProvider(mLocal.get());
+            }
+            if (mLocal->scan()) {
+              const std::vector<musicmod::Track> list = mLocal->tracks();
+              mUi.setListTracks(list);
+              mUi.notify("本地音乐已载入", 2000);
+            } else {
+              mUi.notify("本地: " + mLocal->lastError(), 3000);
+            }
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "本地目录扫描完成 dir=%s", newDir.c_str());
+          }
+        }
         // ---- 行内收藏：点歌曲行右端的心形 ----
         const int favRow = mUi.takePendingFavTrack();
         if (favRow >= 0) {
-          if (mKugou == nullptr || !mKugou->loggedIn()) {
+          const std::string favSrc = mUi.musicSource();
+          // 只有概念版支持收藏：酷狗音乐走网页接口（没有登录态），
+          // 网易云的「喜欢」需要 csrf 令牌，本地文件没有收藏概念。
+          // 这里必须按源说清楚，绝不能拿别的源的数据顶上去。
+          if (favSrc != "kugoucon") {
+            if (favSrc == "netease") {
+              mUi.notify("网易云暂不支持在模组内收藏，请到 App 里操作", 3000);
+            } else if (favSrc == "local") {
+              mUi.notify("本地音乐没有收藏", 2500);
+            } else {
+              mUi.notify("酷狗音乐网页版不支持收藏，请用酷狗概念版", 3000);
+            }
+          } else if (mKugou == nullptr || !mKugou->loggedIn()) {
             mUi.notify("请先登录", 2000);
           } else {
             const std::vector<musicmod::Track> &shown = mUi.activeTracks();
@@ -1319,7 +2452,16 @@ private:
               const bool ok = wasFav ? mKugou->removeFromFavorites(track)
                                      : mKugou->addToFavorites(track);
               if (ok) {
+                // 先做本地乐观更新：手指松开的瞬间爱心就要变，
+                // 不能等一次网络往返。
                 mUi.setTrackFavoritedById(track.id, !wasFav);
+                // 然后用服务端真值校正：
+                //   1) 重置限频，强制下一次循环发出 fetchFavoriteHashes
+                //   2) 让收藏列表失效，进收藏页时会重新 loadFavorites
+                // 少这一步，任何一次「用旧数据重建集合」都会把爱心翻回去。
+                mFavIdsLastSentMs = 0;
+                mFavIdsRequest.store(1);
+                mFavoritesPending.store(true);
                 mUi.notify(wasFav ? "已取消收藏" : "已收藏", 1600);
                 __android_log_print(ANDROID_LOG_INFO, kTag,
                                     "行内收藏: %s -> %s", track.title.c_str(),
@@ -1333,8 +2475,55 @@ private:
           }
         }
         // 点了某个歌单：拉它的曲目，然后进第二层。
-        const std::string openId = mUi.takeOpenPlaylistRequest();
-        if (!openId.empty() && mKugou != nullptr && mKugou->loggedIn()) {
+        std::string openId = mUi.takeOpenPlaylistRequest();
+        // local / kugou 没有可打开的在线歌单。这里必须接住并说明，
+        // 否则 openId 被取走后无人处理，玩家点了完全没反应。
+        if (!openId.empty() && mUi.musicSource() != "netease" &&
+            mUi.musicSource() != "kugoucon") {
+          mUi.notify(mUi.musicSource() == "local"
+                         ? "本地音乐没有在线歌单"
+                         : "酷狗音乐网页版不支持打开歌单，请用酷狗概念版",
+                     3000);
+          openId.clear();
+        }
+        // 网易云：按歌单 id 直接拉曲目，没有 gid 那一套。
+        if (!openId.empty() && mUi.musicSource() == "netease" &&
+            mNetease != nullptr) {
+          std::string openName = openId;
+          bool neDefault = false;
+          for (const auto &pl : mNetease->playlists()) {
+            if (pl.id == openId) {
+              openName = pl.name;
+              neDefault = pl.isDefault;
+              break;
+            }
+          }
+          if (mNetease->loadPlaylistTracks(openId)) {
+            const std::vector<musicmod::Track> songs = mNetease->tracks();
+            mFavoriteList = songs;
+            mUi.setListTracks(songs);
+            if (neDefault) {
+              std::set<std::string> favIds;
+              for (const auto &t : songs) {
+                if (!t.id.empty()) {
+                  favIds.insert(t.id);
+                }
+              }
+              mUi.setFavoriteIds(favIds);
+            }
+            mUi.enterFavoritePlaylist(openId, openName);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "网易云歌单已打开 %s 共 %zu 首", openName.c_str(),
+                                songs.size());
+          } else {
+            mUi.notify("打开歌单失败[" + openName + "]: " + mNetease->lastError(),
+                       4000);
+            __android_log_print(ANDROID_LOG_WARN, kTag, "网易云歌单失败: %s",
+                                mNetease->lastError().c_str());
+          }
+        }
+        if (!openId.empty() && mUi.musicSource() == "kugoucon" &&
+            mKugou != nullptr && mKugou->loggedIn()) {
           // 歌单名先查出来：打开失败的提示里也要用它，
           // 所以不能声明在成功分支里。
           std::string openName = openId;
@@ -1390,14 +2579,13 @@ private:
       int target = 0;
       // 搜索分类：0=单曲 1=专辑 2=歌手。
       const int searchKind = mUi.searchKind();
-      if (mFavoritesPending.exchange(false) && mKugou != nullptr) {
-        if (mKugou->loadFavorites()) {
-          // 只有拉取成功才覆盖缓存。失败时 tracks() 里仍是上一次搜索
-          // 的结果，直接赋值会让红心列表变成搜索列表。
-          mFavoriteList = mKugou->tracks();
-          mRecCache[0] = mFavoriteList;
-          // 行内心形靠这份集合判断实心/空心。
-          {
+      if (mFavoritesPending.exchange(false)) {
+        const std::string fsrcFav = mUi.musicSource();
+        if (fsrcFav == "netease" && mNetease != nullptr) {
+          // 网易云：拉「我喜欢的音乐」那张歌单。
+          if (mNetease->loadFavorites()) {
+            mFavoriteList = mNetease->tracks();
+            mRecCache[0] = mFavoriteList;
             std::set<std::string> favIds;
             for (const auto &t : mFavoriteList) {
               if (!t.id.empty()) {
@@ -1405,15 +2593,54 @@ private:
               }
             }
             mUi.setFavoriteIds(favIds);
+            if (mUi.currentTab() == 1 && mUi.currentRecTab() == 0) {
+              mUi.setListTracks(mRecCache[0]);
+            }
+            __android_log_print(ANDROID_LOG_INFO, kTag, "网易云我喜欢 %zu 首",
+                                mFavoriteList.size());
+          } else {
+            __android_log_print(ANDROID_LOG_WARN, kTag, "网易云我喜欢失败: %s",
+                                mNetease->lastError().c_str());
           }
-          if (mUi.currentTab() == 1 && mUi.currentRecTab() == 0) {
-            const std::string keepId =
-                mEngine->currentTrack() != nullptr ? mEngine->currentTrack()->id
-                                                   : std::string();
-            mUi.setListTracks(mRecCache[0]);
-            // 原来这里连着调了两次 setQueueKeepCurrent（第二次还把 keepId
-            // 重新算了一遍），等于把待切队列焊死在推荐列表上。
+        } else if ((fsrcFav == "kugoucon" || fsrcFav == "kugou") &&
+                   mKugou != nullptr) {
+          // 同一个酷狗账号：酷狗音乐的收藏直接读服务库。
+          // 原来 kugou 落到 else 被清空，等于这个源根本没有收藏。
+          if (mKugou->loadFavorites()) {
+            // 只有拉取成功才覆盖缓存。失败时 tracks() 里仍是上一次搜索
+            // 的结果，直接赋值会让红心列表变成搜索列表。
+            mFavoriteList = mKugou->tracks();
+            mRecCache[0] = mFavoriteList;
+            {
+              std::set<std::string> favIds;
+              for (const auto &t : mFavoriteList) {
+                if (!t.id.empty()) {
+                  favIds.insert(t.id);
+                }
+              }
+              mUi.setFavoriteIds(favIds);
+            }
+            if (mUi.currentTab() == 1 && mUi.currentRecTab() == 0) {
+              mUi.setListTracks(mRecCache[0]);
+            }
+          } else {
+            // 失败必须清缓存 + 清显示：
+            // 原来失败什么都不做，下次进红心会看到上一次的旧数据。
+            mRecCache[0].clear();
+            mFavoriteList.clear();
+            if (mUi.currentTab() == 1 && mUi.currentRecTab() == 0) {
+              mUi.setListTracks({});
+            }
+            __android_log_print(ANDROID_LOG_WARN, kTag, "红心加载失败: %s",
+                                mKugou->lastError().c_str());
           }
+        } else {
+          // 不支持收藏的源：清空，避免把上一个源的收藏留在屏幕上。
+          mUi.setFavoriteIds({});
+          mUi.notify(fsrcFav == "local"
+                         ? "本地音乐没有收藏，列表就是目录里的歌"
+                         : "酷狗音乐网页版不支持收藏，请用酷狗概念版",
+                     3000);
         }
         mUi.refresh(true);
       }
@@ -1425,6 +2652,29 @@ private:
           keyword = mSearchKeyword;
           target = mSearchTarget;
         }
+      }
+      // 酷狗音乐（web 源）：搜索走 m 站接口，不碰概念版服务库。
+      if (doSearch && mUi.musicSource() == "kugou" && mKugouWeb != nullptr) {
+        // 搜索一页 30：酷狗 mobilesearch 的 pagesize 在 30 稳定，
+        // 再大返回值会被服务端截断且偶发空列表，不是随手拍的数。
+        if (mKugouWeb->search(keyword, 30)) {
+          mUi.exitAlbumView();
+          mSearchList = mKugouWeb->tracks();
+          if (mUi.currentTab() == 0) {
+            mUi.setListTracks(mSearchList);
+          }
+          mUi.notify("搜索完成", 1500);
+          __android_log_print(ANDROID_LOG_INFO, kTag,
+                              "酷狗 web 搜索 %s -> %zu 首", keyword.c_str(),
+                              mSearchList.size());
+        } else {
+          mUi.notify("搜索失败: " + mKugouWeb->lastError(), 3000);
+          __android_log_print(ANDROID_LOG_WARN, kTag,
+                              "酷狗 web 搜索失败: %s",
+                              mKugouWeb->lastError().c_str());
+        }
+        mUi.refresh(true);
+        doSearch = false;
       }
       if (doSearch && mKugou != nullptr) {
         const bool daily = (target >= 2);
@@ -1467,7 +2717,13 @@ private:
         if (ok) {
           mUi.exitAlbumView();
           auto list = mKugou->tracks();
-          if (target == 0) {
+          if (target <= 1) {
+            // 0 和 1 都是搜索：0 是默认/单曲，1 是搜索页提交。
+            //
+            // 原来只有 0 走这里，1 落进 else，被算成 sub = 1 - 1 = 0，
+            // 也就是把搜索结果写进了「红心」缓存槽。之后点红心，
+            // setListTracks(mRecCache[0]) 显示的就是搜索/探索的歌 ——
+            // 这就是「红心页里是探索歌单」的根因。
             mSearchList = std::move(list);
             if (mUi.currentTab() == 0) {
               mUi.setListTracks(mSearchList);
@@ -1524,6 +2780,7 @@ private:
           if (ok) {
             mUi.setSmsHint("登录成功");
             mUi.notify("登录成功", 3000);
+            mKugouLoginSynced = true;
             mUi.setAccountState(true, mKugou->userId());
             mUi.closeLogin();
             // 同样不要在这里预取收藏：登录后页面往往停在推荐页红心，
@@ -1537,19 +2794,33 @@ private:
       }
       // 退出登录请求。
       if (mUi.takeLogoutRequest() != 0) {
-        if (mKugou != nullptr) {
+        const std::string logoutSrc = mUi.musicSource();
+        if (logoutSrc == "netease") {
+          // 网易云要清它自己的 cookie，同时删掉独立备份文件，
+          // 否则下次启动又会从备份里恢复回来，等于退不掉。
+          if (mNetease != nullptr) {
+            mNetease->setCookie(std::string());
+          }
+          mUi.setNeteaseCookie(std::string());
+          mUi.setNeteaseLogged(false);
+          mUi.persistState();
+          std::error_code lec;
+          std::filesystem::remove(mBackupDir + "/netease_cookie.txt", lec);
+          __android_log_print(ANDROID_LOG_INFO, kTag, "网易云已退出，凭证已清除");
+        } else if (mKugou != nullptr) {
           mKugou->logout();
         }
         mUi.setAccountState(false, std::string());
         mUi.clearAvatar();
         mUi.closeLogin();
-        mUi.notify("已退出登录", 3000);
+        mUi.notify(logoutSrc == "netease" ? "已退出网易云" : "已退出登录", 3000);
       }
       // 每次启动模组检查一次当日会员有没有领。
       // 只在已登录时做，且每个进程只尝试一次，避免反复打接口。
       // 接口本身幂等：当天已领过会返回「今日已签到」，不会重复发放。
       static bool vipAutoChecked = false;
-      if (!vipAutoChecked && mKugou != nullptr && mKugou->loggedIn()) {
+      if (!vipAutoChecked && mUi.musicSource() == "kugoucon" &&
+          mKugou != nullptr && mKugou->loggedIn()) {
         vipAutoChecked = true;
         std::string message;
         const bool ok = mKugou->claimVip(message);
@@ -1561,9 +2832,22 @@ private:
           mUi.notify("今日会员已自动领取", 3000);
         }
       }
-      // 领取一天会员。
+      // 看广告领会员：模组里没有广告 SDK，也没有对应的服务端接口，
+      // 这里只做入口提示，绝不伪造奖励。
+      if (mUi.takeAdVipRequest() != 0) {
+        mUi.notify("看广告领会员需要在酷狗概念版 App 内完成", 3500);
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "看广告领会员: 提示用户到概念版 App");
+      }
+      // 领取一天会员。这是酷狗概念版专属接口，其他源绝不能走到这里，
+      // 否则网易云/酷狗音乐的账号会被拿去领概念版的会员。
       if (mUi.takeVipRequest() != 0) {
-        if (mKugou != nullptr) {
+        if (mUi.musicSource() != "kugoucon") {
+          mUi.notify("每日会员只有酷狗概念版有", 3000);
+          __android_log_print(ANDROID_LOG_INFO, kTag,
+                              "领取会员: 当前源[%s]没有该权益，已拒绝",
+                              mUi.musicSource().c_str());
+        } else if (mKugou != nullptr) {
           std::string message;
           const bool ok = mKugou->claimVip(message);
           mUi.notify(ok ? "领取成功: " + message : "领取失败: " + message,
@@ -1572,7 +2856,131 @@ private:
                               ok ? 1 : 0, message.c_str());
         }
       }
+      // 可听区间：切歌后查一次当前曲目在当前账号下的权限，
+      // 交给 UI 画在进度条上（会员/试听只放一段）。
+      if (mEngine != nullptr) {
+        const musicmod::Track *curA = mEngine->currentTrack();
+        if (curA != nullptr && !curA->id.empty() &&
+            curA->id != mAccessSyncId) {
+          mAccessSyncId = curA->id;
+          long long aS = 0;
+          long long aE = 0;
+          int fee = 0;
+          musicmod::IMusicProvider *prov =
+              mEngine->providerFor(curA->source);
+          if (prov != nullptr) {
+            prov->accessInfo(*curA, aS, aE, fee);
+          }
+          mUi.setTrackAccess(fee, aS, aE);
+        }
+      }
+      // 启动后自检一次网易云登录态：cookie 可能过期，
+      // 但界面不该凭「文件里有字符串」就显示已登录。
+      if (mNetease != nullptr && !mNeteaseChecked) {
+        mNeteaseChecked = true;
+        if (mNetease->loggedIn()) {
+          const bool ok = mNetease->checkLogin();
+          mUi.setNeteaseLogged(ok);
+          __android_log_print(ANDROID_LOG_INFO, kTag, "网易云登录自检结果=%d",
+                              ok ? 1 : 0);
+        }
+      }
+      // 酷狗 token 是异步从 session.json 载入的（KugouProvider::init 在工作线程）。
+      // 启动早期 setAccountState 读到的是 false，之后没有第二次同步，
+      // 界面就一直显示未登录 —— 看起来就是「登录状态没保存」。
+      if (!mKugouLoginSynced && mKugou != nullptr && mKugou->loggedIn()) {
+        mKugouLoginSynced = true;
+        mUi.setAccountStateFor("kugoucon", true, mKugou->userId());
+        // 酷狗音乐与酷狗概念版共用同一账号：登录一次，两边都算已登录。
+        mUi.setAccountStateFor("kugou", true, mKugou->userId());
+        mFavIdsRequest.store(1);
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "酷狗登录态补齐(异步): 用户=%s",
+                            mKugou->userId().c_str());
+      }
+      // 启动恢复歌源：等 HudUi 的 loadState 跑完再做一次。
+      // 放在这里而不是 load()，是因为 loadState 在工作线程、更晚执行；
+      // 提前读会拿到默认值并把文件覆盖掉（这正是歌源每次重启都回退的原因）。
+      if (!mBootSourceApplied) {
+        mBootSourceApplied = true;
+        // 优先读独立文件：ui.json 的 musicSource 行在实机上读不到
+        // （同文件的 mode 行却正常），独立文件逻辑最短，最可靠。
+        std::string bootSrc;
+        {
+          std::ifstream srcIn(mDataDir + "/source.txt");
+          std::string line;
+          if (srcIn.is_open() && std::getline(srcIn, line)) {
+            while (!line.empty() &&
+                   (line.back() == '\r' || line.back() == '\n' ||
+                    line.back() == ' ')) {
+              line.pop_back();
+            }
+            bootSrc = line;
+          }
+        }
+        // QQ 音乐暂时下架：源面板里已经没有这一项，历史记录要踢回去，
+        // 否则启动后会停在一个切不回来、也播不了的源上。
+        if (bootSrc == "qq") {
+          bootSrc = "kugoucon";
+        }
+        if (bootSrc != "kugoucon" && bootSrc != "kugou" &&
+            bootSrc != "netease" && bootSrc != "local") {
+          bootSrc = mUi.musicSource();
+        }
+        if (bootSrc == "qq") {
+          bootSrc = "kugoucon";
+        }
+        mUi.setMusicSource(bootSrc);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "歌源独立文件: [%s]",
+                            bootSrc.c_str());
+        if (mEngine != nullptr) {
+          if (bootSrc == "netease" && mNetease != nullptr) {
+            mEngine->setProvider(mNetease.get());
+          } else if (bootSrc == "kugou" && mKugouWeb != nullptr) {
+            mEngine->setProvider(mKugouWeb.get());
+          } else if (bootSrc == "local" && mLocal != nullptr) {
+            mEngine->setProvider(mLocal.get());
+          } else if (mKugou != nullptr) {
+            mEngine->setProvider(mKugou.get());
+          }
+        }
+        if (bootSrc == "netease") {
+          mUi.setAccountState(mNetease != nullptr && mNetease->loggedIn(),
+                              std::string());
+        } else if (bootSrc == "kugoucon") {
+          mUi.setAccountState(
+              mKugou != nullptr && mKugou->loggedIn(),
+              mKugou != nullptr ? mKugou->userId() : std::string());
+        } else {
+          mUi.setAccountState(false, std::string());
+        }
+        __android_log_print(ANDROID_LOG_INFO, kTag, "启动恢复歌源(延后): %s",
+                            bootSrc.c_str());
+      }
       mUi.processPending(*mEngine);
+      // ---- 世界状态：决定整层 UI 是否显示、是否吃触摸 ----
+      // worldLoaded() 靠世界存档句柄判断，退出时句柄可能延迟释放，
+      // 所以连续两次采样一致才切换，避免进出世界时界面闪烁。
+      // 10 拍 ≈ 160ms 采样一次，确认需要 2 次，最坏 320ms 生效。
+      {
+        static int wsTick = 0;
+        static int wsHits = 0;
+        static bool wsState = true;
+        if (++wsTick >= 10) {
+          wsTick = 0;
+          const bool nowIn = worldLoaded();
+          if (nowIn == wsState) {
+            wsHits = 0;
+          } else if (++wsHits >= 2) {
+            wsHits = 0;
+            wsState = nowIn;
+            mUi.setWorldActive(nowIn);
+            musicmod::webui::setVisible(nowIn);
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                                "世界状态切换: %s", nowIn ? "进入" : "退出");
+          }
+        }
+      }
       // 扫码登录：界面点「登录」或「刷新二维码」时开始，之后每两秒查一次状态。
       const int qrReq = mUi.takeQrRequest();
       if (qrReq != 0) {
@@ -1584,6 +2992,109 @@ private:
                       .count());
       const auto refreshStart = std::chrono::steady_clock::now();
       mUi.refresh(syncEngine);
+
+      // ---- WebView 数据通道 ----
+      // install 时已把 WebView 内部的线程绑定解除，因此这里（工作线程）可以直接调。
+      // 两个频率：状态 500ms 推一次（人眼对进度条更新的容忍度约半秒），
+      // 动作 250ms 拉一次（按钮反馈要快）。
+      {
+        static auto lastPush = std::chrono::steady_clock::now();
+        static auto lastPoll = std::chrono::steady_clock::now();
+        const auto nowT = std::chrono::steady_clock::now();
+
+        if (musicmod::webui::installed() && mEngine) {
+          // 面板几何 100ms 推一次。拖动和形态动画期间必须跟得上，
+          // 慢了会让「HTML 画的位置」和「C++ 判定触摸的位置」脱节。
+          {
+            static auto lastPanel = std::chrono::steady_clock::now();
+            if (nowT - lastPanel >= std::chrono::milliseconds(100)) {
+              lastPanel = nowT;
+              float px = 0.0f, py = 0.0f, pw = 0.0f, ph = 0.0f;
+              float sx = 1.0f, sy = 1.0f;
+              mUi.panelRect(px, py, pw, ph);
+              mUi.coordScale(sx, sy);
+              musicmod::webui::pushPanel(px * sx, py * sy, pw * sx, ph * sy,
+                                         mUi.modeCode());
+              // 大面板（列表、搜索框、登录页）仍由 C++ 自己绘制，
+              // 只有 Bar 和 Mini 交给 HTML。所以每拍按当前形态切一次。
+              // setSkipDraw 内部会在值未变时直接返回，不会反复置脏。
+              //
+              // 兜底：WebView 装上了、但主线程投递一条都没打通的话，
+              // HTML 层永远是空白，这时候必须让 C++ 恢复绘制。
+              // 给 3 秒宽限，等第一个 tick 到位再判定。
+              {
+                static const auto htmlStartAt = std::chrono::steady_clock::now();
+                const bool alive = musicmod::webui::mainThreadAlive();
+                const bool gaveUp =
+                    !alive && (nowT - htmlStartAt) > std::chrono::milliseconds(3000);
+                mUi.setSkipDraw(!gaveUp && (mUi.modeCode() != 1));
+              }
+            }
+          }
+          if (nowT - lastPush >= std::chrono::milliseconds(500)) {
+            lastPush = nowT;
+            const auto *wt = mEngine->currentTrack();
+            if (wt != nullptr) {
+              long long dur = mEngine->durationMs();
+              if (dur <= 0) {
+                dur = wt->durationMs;
+              }
+              musicmod::webui::pushPlayer(
+                  true, wt->title, wt->artist, "SQ",
+                  static_cast<int>(mEngine->currentIndex()) + 1,
+                  static_cast<int>(mEngine->trackCount()), mEngine->positionMs(), dur,
+                  mEngine->playing());
+            } else {
+              musicmod::webui::pushPlayer(false, "", "", "", 0, 0, 0, 0, false);
+            }
+          }
+
+          if (nowT - lastPoll >= std::chrono::milliseconds(250)) {
+            lastPoll = nowT;
+            const std::string pageUrl = musicmod::webui::currentUrl();
+            const auto hashAt = pageUrl.find('#');
+            if (hashAt != std::string::npos) {
+              const std::string hash = pageUrl.substr(hashAt + 1);
+              if (hash.rfind("act=", 0) == 0) {
+                // 指令形如 act=next 或 act=seek&p=0.4231，先拆出动作名和参数
+                std::string act = hash.substr(4);
+                std::string param;
+                const auto amp = act.find('&');
+                if (amp != std::string::npos) {
+                  param = act.substr(amp + 1);
+                  act = act.substr(0, amp);
+                }
+
+                if (act == "next") {
+                  mEngine->next();
+                } else if (act == "prev") {
+                  mEngine->previous();
+                } else if (act == "toggle") {
+                  mEngine->togglePause();
+                } else if (act == "seek" && param.rfind("p=", 0) == 0) {
+                  const double frac = std::atof(param.c_str() + 2);
+                  long long seekDur = mEngine->durationMs();
+                  if (seekDur <= 0) {
+                    const auto *seekTrack = mEngine->currentTrack();
+                    if (seekTrack != nullptr) {
+                      seekDur = seekTrack->durationMs;
+                    }
+                  }
+                  if (seekDur > 0 && frac >= 0.0 && frac <= 1.0) {
+                    const long long targetMs =
+                        static_cast<long long>(frac * static_cast<double>(seekDur));
+                    mEngine->seek(targetMs);
+                    __android_log_print(ANDROID_LOG_INFO, kTag,
+                                        "WebView seek %.3f -> %lldms", frac, targetMs);
+                  }
+                }
+                // 清掉指令，避免重复触发
+                musicmod::webui::evalJs("location.hash=''");
+              }
+            }
+          }
+        }
+      }
       const auto refreshCost =
           std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now() - refreshStart).count();
@@ -1695,6 +3206,17 @@ private:
   // manual=true 表示用户主动点了「刷新二维码」，此时不受防抖限制，
   // 否则会出现「点了刷新但界面没反应」的假死。
   void startQrLogin(bool manual = false) {
+    // 酷狗音乐与酷狗概念版是同一个酷狗账号，共用同一条扫码通道。
+    // 之前只放行 kugoucon：在「酷狗音乐」源下点登录，码画得出来，
+    // 但 pollQrLogin 把轮询挡掉，扫完永远没有任何反馈。
+    // 其它源（网易云 / QQ / 本地）仍然不许把酷狗码画上去。
+    const std::string qrSrc = mUi.musicSource();
+    if (qrSrc != "kugoucon" && qrSrc != "kugou") {
+      __android_log_print(ANDROID_LOG_INFO, kTag,
+                          "忽略酷狗二维码请求（当前源=%s）",
+                          mUi.musicSource().c_str());
+      return;
+    }
     if (!mKugou) {
       mUi.setQrStatus("音源未就绪");
       return;
@@ -1759,6 +3281,13 @@ private:
   }
 
   void pollQrLogin(long long now) {
+    // 酷狗音乐与概念版同一账号：两个源都要轮询。否则「酷狗音乐」源
+    // 下扫完码也拿不到 token，界面永远停在等待扫码。
+    // 其它源不应打酷狗接口。
+    const std::string pollSrc = mUi.musicSource();
+    if (pollSrc != "kugoucon" && pollSrc != "kugou") {
+      return;
+    }
     if (mQrKey.empty() || !mKugou || now < mQrNextMs) {
       return;
     }
@@ -1813,7 +3342,9 @@ private:
   // 主线程侧：只做两件事——按需唤起后台线程、取出后台准备好的结果。
   // 这里绝不能有网络调用，一次 12 秒阻塞就能让歌词、世界检测全部失真。
   void refreshAvatar() {
-    if (mKugou == nullptr || !mKugou->loggedIn()) {
+    // 头像只有概念版拿得到；其它源直接返回，避免把酷狗头像贴到网易云上。
+    if (mUi.musicSource() != "kugoucon" || mKugou == nullptr ||
+        !mKugou->loggedIn()) {
       return;
     }
     // 还没有结果时唤起后台；已有结果就直接消费。
@@ -1885,7 +3416,8 @@ private:
         mAvatarWanted.store(true);
         continue;
       }
-      if (mKugou == nullptr || !mKugou->loggedIn()) {
+      if (mUi.musicSource() != "kugoucon" || mKugou == nullptr ||
+          !mKugou->loggedIn()) {
         nextTryMs = now + 5000;
         mAvatarWanted.store(true);
         continue;
@@ -1969,15 +3501,21 @@ private:
       if (nextTryMs != 0 && now < nextTryMs) {
         continue;
       }
-      if (mKugou == nullptr) {
-        continue;
-      }
+      // 这里原来有一道 `if (mKugou == nullptr) continue;`：
+      // 酷狗未初始化时整条歌词线程停摆，网易云永远取不到歌词。
+      // Provider 由 providerFor(target.source) 决定，与 mKugou 无关。
       const int attemptNo = ++attempts;
       std::string text;
       {
-        // 与封面线程共用一把网络锁：KugouProvider 的成员不是线程安全的。
+        // 与封面线程共用一把网络锁：Provider 的成员不是线程安全的。
         std::lock_guard<std::mutex> netLock(mNetMutex);
-        text = mKugou->lyric(target);
+        // 按条目自己的音源取歌词：跨源混排的队列里，
+        // 用当前源去取会拿到同 id 的另一首歌的歌词。
+        musicmod::IMusicProvider *lyricProv =
+            mEngine ? mEngine->providerFor(target.source) : nullptr;
+        if (lyricProv != nullptr) {
+          text = lyricProv->lyric(target);
+        }
       }
       if (!text.empty()) {
         {
@@ -2052,7 +3590,10 @@ private:
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         continue;
       }
-      if (mKugou == nullptr || !mKugou->loggedIn()) {
+      // 只有概念版的收藏集合走这里。其它源若也跑，会把界面上的
+      // 心形状态覆盖成酷狗的结果（网易云源下表现为「乱收藏」）。
+      if (mUi.musicSource() != "kugoucon" || mKugou == nullptr ||
+          !mKugou->loggedIn()) {
         continue;
       }
       std::set<std::string> ids;
@@ -2132,14 +3673,17 @@ private:
       if (nextTryMs != 0 && now < nextTryMs) {
         continue;
       }
-      if (mKugou == nullptr) {
-        continue;
-      }
+      // 同上：封面线程不该依赖酷狗是否初始化。
+      // 原来这道判断会让网易云的封面永远下不下来。
       const int attemptNo = ++attempts;
       bool ok = false;
       {
         std::lock_guard<std::mutex> netLock(mNetMutex);
-        ok = mKugou->fetchCover(target, path);
+        musicmod::IMusicProvider *coverProv =
+            mEngine ? mEngine->providerFor(target.source) : nullptr;
+        if (coverProv != nullptr) {
+          ok = coverProv->fetchCover(target, path);
+        }
       }
       if (ok) {
         {
@@ -2236,7 +3780,15 @@ private:
                  track->coverPath.empty() ? 0 : 1);
     __android_log_print(ANDROID_LOG_INFO, kTag, "封面切换 id=%.40s 有本地图=%d",
                         track->id.c_str(), track->coverPath.empty() ? 0 : 1);
-    if (!track->coverPath.empty()) {
+    // coverPath 有两种含义：
+    //   1) 本地图片路径（酷狗概念版返回的是落盘后的缓存路径）
+    //   2) 远程图片地址（网易云返回的是 http://p*.music.126.net/....jpg）
+    // 原来一律当本地文件解码：网易云那边 open 一个 http 地址必然失败，
+    // 失败后又 clearCover() 并 return，永远走不到下面的下载分支 ——
+    // 这就是「网易云怎么弄都没封面」的真正原因。
+    const bool remotePic = (track->coverPath.rfind("http://", 0) == 0 ||
+                            track->coverPath.rfind("https://", 0) == 0);
+    if (!track->coverPath.empty() && !remotePic) {
       // 曲目自带本地图：直接解码上传，不联网。
       std::vector<unsigned char> rgba;
       int width = 0;
@@ -2246,16 +3798,30 @@ private:
         mUi.uploadCoverFrames(frames, 256, 256);
       } else {
         __android_log_print(ANDROID_LOG_WARN, kTag,
-                            "封面解码失败, 保留旧图: %s",
+                            "封面解码失败, 清掉旧图避免串图: %s",
                             track->coverPath.c_str());
+        // 原来这里是「保留旧图」，结果上一首的封面继续显示，
+        // 看起来就是「这首歌唱的是别人的封面」。
+        // 解码失败就该清掉：宁可显示占位图，也不能串到别的歌。
+        mUi.coverLog("解码失败清图: %.16s", track->id.c_str());
+        mUi.clearCover();
       }
       return;
     }
     // 交给封面线程下载。主循环绝不能再碰这个网络请求。
     {
       std::lock_guard<std::mutex> lock(mCoverMutex);
-      mCoverReqPath = mDataDir + "/cover_" +
-                      (track->id.empty() ? "unknown" : track->id) + ".jpg";
+      // 缓存名带源前缀：不同平台的 id 都是短数字，撞车就会串图
+      // （表现为「这首歌在放，封面还是上一首的」）。
+      // source 为空时保持旧命名，不动玩家已有的缓存。
+      const std::string coverName =
+          track->id.empty() ? std::string("unknown") : track->id;
+      if (track->source.empty()) {
+        mCoverReqPath = mDataDir + "/cover_" + coverName + ".jpg";
+      } else {
+        mCoverReqPath =
+            mDataDir + "/cover_" + track->source + "_" + coverName + ".jpg";
+      }
       mCoverReqTrack = *track;
       mCoverReqId = track->id;
     }
@@ -2346,6 +3912,39 @@ private:
   long long mQrLastStartMs{0};
   std::unique_ptr<musicmod::PlaylistProvider> mProvider;
   std::unique_ptr<musicmod::KugouProvider> mKugou;
+  // 酷狗音乐（web 源）：与上面的概念版完全独立，不加载任何 so。
+  std::unique_ptr<musicmod::KugouWebProvider> mKugouWeb;
+  // 本地音乐源：扫玩家指定的目录。
+  std::unique_ptr<musicmod::LocalProvider> mLocal;
+  // QQ 音乐源。未登录可拉榜单/歌词/封面；播放需要 QQ 登录。
+  std::unique_ptr<musicmod::QqProvider> mQq;
+  std::unique_ptr<musicmod::NeteaseProvider> mNetease;
+  // 网易云扫码轮询节流（毫秒时间戳，0 表示立即轮询一次）
+  long long mNeteasePollAt{0};
+  // QQ 登录网页的 cookie 轮询节流（毫秒时间戳）
+  long long mQqWebPollAt{0};
+  // 点了登录、等网页挂起来的时刻（毫秒，steady_clock）。0 = 没在等。
+  long long mQqLoginOpenAt{0};
+  // 启动恢复歌源只做一次（等 loadState 完成后）。
+  bool mBootSourceApplied{false};
+  // 酷狗登录态异步补齐只做一次。
+  bool mKugouLoginSynced{false};
+  // QQ 登录轮询时间戳
+  long long mQqPollAt{0};
+  // 换票据成功后只落盘一次
+  bool mQqSaved{false};
+  // 上一次自动刷新网易云二维码的时间，用于 30 秒限频。
+  long long mNeteaseQrAt{0};
+  // 酷狗音乐待加载的榜单 id（0 表示没有请求）。
+  // -1 = 没有请求；0 = 推荐；>0 = 榜单 id。
+  std::atomic<int> mKugouRankPending{-1};
+  std::atomic<bool> mNeteaseRankPending{false};
+  std::atomic<bool> mNeteaseDailyPending{false};
+  std::atomic<bool> mNeteaseRadioPending{false};
+  // 上次查过权限的曲目 id：只在切歌时查一次，不每拍加锁。
+  std::string mAccessSyncId;
+  // 网易云登录自检只跑一次：避免每拍发请求。
+  bool mNeteaseChecked{false};
   std::unique_ptr<musicmod::AudioEngine> mEngine;
   musicmod::HudUi mUi;
   musicmod::RenderHook mRenderHook;

@@ -352,12 +352,23 @@ int extractStoredZip(const unsigned char *z, std::size_t n,
                           method);
       return -1;
     }
-    const std::string rawName(reinterpret_cast<const char *>(z + p + 30), nlen);
-    std::string name = stripRuntimePrefix(rawName);
-    const std::size_t dataOff = p + 30 + nlen + elen;
-    if (dataOff + csize > n) {
+    // 边界必须先算再取名：nlen/elen 是 uint16（最大 65535），
+    // 原代码先构造 std::string(z + p + 30, nlen) 再检查 dataOff，
+    // zip 头一旦损坏就是先越界读、后判边界。
+    const std::size_t nameOff = p + 30;
+    const std::size_t dataOff =
+        nameOff + static_cast<std::size_t>(nlen) + static_cast<std::size_t>(elen);
+    if (nameOff + static_cast<std::size_t>(nlen) > n || dataOff > n ||
+        csize > n - dataOff) {
+      __android_log_print(ANDROID_LOG_WARN, kTag,
+                          "runtime.zip 条目越界 p=%zu nlen=%u elen=%u csize=%u n=%zu",
+                          p, static_cast<unsigned>(nlen),
+                          static_cast<unsigned>(elen),
+                          static_cast<unsigned>(csize), n);
       return -1;
     }
+    const std::string rawName(reinterpret_cast<const char *>(z + nameOff), nlen);
+    std::string name = stripRuntimePrefix(rawName);
     if (!name.empty() && name.back() != '/') {
       const std::string path = dest + "/" + name;
       std::error_code ec;
@@ -736,6 +747,7 @@ bool KugouProvider::search(const std::string &keywords) {
   parsed.reserve(list->size());
   for (const auto &item : *list) {
     Track track;
+      track.source = "kugoucon";
     track.id = jsonString(item, "FileHash");
     track.title = cleanText(jsonString(item, "SongName"));
     if (track.title.empty()) {
@@ -833,8 +845,27 @@ bool KugouProvider::loadPlaylists() {
           break;
         }
       }
-      if (item.contains("m_count") && item["m_count"].is_number()) {
-        info.count = item["m_count"].get<int>();
+      // 曲目数：自建歌单在 /user/playlist 里是 m_count；
+      // 收藏别人的歌单通常没有 m_count，用的是 count / song_count /
+      // music_count / songcount 之类的字段。
+      // 原来只读 m_count，收藏来的歌单就恒显示「0 首」（HudUi 两处直接
+      // 用 pl.count 拼字符串，没有兜底）。
+      // 这里按候选顺序取第一个「存在且 > 0」的；全为 0 或全缺失时保持 0，
+      // 由点进歌单后的曲目列表长度回填（见 reloadFavoritePlaylists 之后）。
+      for (const char *field :
+           {"m_count", "count", "song_count", "music_count", "songcount",
+            "song_num", "music_num", "file_count", "songscount"}) {
+        if (!item.contains(field)) {
+          continue;
+        }
+        if (!item[field].is_number()) {
+          continue;
+        }
+        const int v = item[field].get<int>();
+        if (v > 0) {
+          info.count = v;
+          break;
+        }
       }
       if (item.contains("type") && item["type"].is_number()) {
         info.type = item["type"].get<int>();
@@ -1005,6 +1036,7 @@ bool KugouProvider::loadPlaylistTracks(const std::string &listId,
     parsed.reserve(trackArr->size());
     for (const auto &item : *trackArr) {
       Track track;
+      track.source = "kugoucon";
       track.id = jsonString(item, "hash");
       track.fileId = jsonString(item, "fileid");
       track.albumId = jsonString(item, "album_id");
@@ -1124,6 +1156,7 @@ bool KugouProvider::loadPlaylistTracksMore() {
     parsed.reserve(arr->size());
     for (const auto &item : *arr) {
       Track track;
+      track.source = "kugoucon";
       track.id = jsonString(item, "hash");
       track.fileId = jsonString(item, "fileid");
       track.albumId = jsonString(item, "album_id");
@@ -1235,6 +1268,7 @@ bool KugouProvider::loadFavorites() {
     parsed.reserve(data["info"].size());
     for (const auto &item : data["info"]) {
       Track track;
+      track.source = "kugoucon";
       track.id = jsonString(item, "hash");
       track.fileId = jsonString(item, "fileid");
       track.albumId = jsonString(item, "album_id");
@@ -1500,6 +1534,7 @@ bool KugouProvider::loadDailyRecommend(int variant) {
     parsed.reserve(list->size());
     for (const auto &item : *list) {
       Track track;
+      track.source = "kugoucon";
       track.id = jsonString(item, "hash");
       track.title = cleanText(jsonString(item, "songname"));
       track.artist = cleanText(jsonString(item, "author_name"));
@@ -1556,6 +1591,7 @@ bool KugouProvider::loadSimilar(const Track &seed) {
     std::vector<Track> parsed;
     for (const auto &item : *list) {
       Track track;
+      track.source = "kugoucon";
       track.id = jsonString(item, "hash");
       track.title = cleanText(jsonString(item, "songname"));
       track.artist = cleanText(jsonString(item, "author_name"));
@@ -2093,6 +2129,11 @@ bool KugouProvider::fetchAvatar(const std::string &url,
 
 std::string KugouProvider::favoritesListId() {
   if (!mFavListId.empty()) {
+    // 玩家在面板里选过目标歌单（可能是别人的歌单）。
+    // 写一条日志，「收藏到底进了哪个歌单」有据可查。
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+                        "收藏目标(手动) id=%s name=%s",
+                        mFavListId.c_str(), mFavListName.c_str());
     return mFavListId;
   }
   if (mPort <= 0 || mToken.empty()) {
@@ -2615,6 +2656,7 @@ bool KugouProvider::loadArtistSongs(const std::string &artistId,
     parsed.reserve(list->size());
     for (const auto &item : *list) {
       Track track;
+      track.source = "kugoucon";
       // 歌手接口字段名与搜索不同：hash / audio_name / album_id / mixsongid
       for (const char *k : {"hash", "FileHash", "audio_hash"}) {
         track.id = jsonString(item, k);
@@ -2761,6 +2803,7 @@ bool KugouProvider::loadAlbumSongs(const std::string &albumId) {
     parsed.reserve(list->size());
     for (const auto &item : *list) {
       Track track;
+      track.source = "kugoucon";
       for (const char *k : {"hash", "FileHash", "audio_hash"}) {
         track.id = jsonString(item, k);
         if (!track.id.empty()) {

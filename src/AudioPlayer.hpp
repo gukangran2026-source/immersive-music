@@ -6,6 +6,11 @@
 
 namespace musicmod {
 
+// 播放链路持久日志：同时写 logcat 与 data/audio.log。
+// logcat 会被别的进程刷掉，「播不了」必须落盘才能事后定位。
+void setAudioLogPath(const std::string &path);
+void audioLog(const char *fmt, ...);
+
 // 通过 JNI 调用系统 android.media.MediaPlayer。
 // 既支持本地文件路径，也支持 http/https 直链，MediaPlayer 本身不区分两者。
 class AudioPlayer {

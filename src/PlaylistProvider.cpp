@@ -48,6 +48,9 @@ bool PlaylistProvider::available() {
       track.uri = item.value("uri", "");
       track.lyricPath = item.value("lyric", "");
       track.coverPath = item.value("cover", "");
+      // 跨源队列要按曲目自己的源解析地址。本地歌单里的歌 uri 都是本地路径，
+      // 缺省按 local 处理；老歌单文件没有 source 字段也不会出错。
+      track.source = item.value("source", "local");
       if (track.uri.empty()) {
         continue;
       }

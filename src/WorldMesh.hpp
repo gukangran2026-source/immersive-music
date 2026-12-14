@@ -29,9 +29,19 @@ void setWorldPlayPos(long long posMs);
 //   spreadH  水平随机范围（格）
 //   spreadV  垂直随机范围（格）
 //   pxSize   字号（每像素多少格）
+// 屏幕圆环范围：半径单位 = 屏幕短边的一半（1.0 = 内切上下边）。
+// 整块歌词被约束在 [inner, outer] 之间，且不出屏。
+void setWorldRing(float inner, float outer);
+
 void setWorldLayout(float dist, float lift, float spreadH, float spreadV,
                     float pxSize);
 
+// 跟随模式：世界内歌词是否随玩家移动（每帧重建锚点）。
+void setWorldFollow(bool on);
+// 上下跟随：只控制纵向。关掉时字的高度完全不动，只做左右范围跟随。
+void setWorldFollowV(bool on);
+// 超出视野自动拉回。关掉时字固定在世界方位，转头会出屏。
+void setWorldKeepInView(bool on);
 // 打开/关闭。
 void setWorldAdaptive(bool on);
 void setMeshEnabled(bool enabled);
@@ -39,4 +49,9 @@ void setMeshEnabled(bool enabled);
 // 状态查询（用于日志与界面判断）。
 bool worldMeshActive();
 
+// 游戏主线程 tick 回调（进入世界后由 NormalTick 触发）。
+// 用途：有些操作必须在主线程做（例如往 Activity 加 View），
+// 而纯 JNI 造不出 Runnable，没法自行 post 到主线程。
+// 注意：只在世界内触发，主菜单没有 NormalTick。
+void setGameTickCallback(void (*cb)());
 } // namespace musicmod
