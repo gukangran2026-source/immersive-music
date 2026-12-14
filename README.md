@@ -124,7 +124,7 @@ Minecraft 基岩版（Bedrock）原生模组。在游戏世界内绘制一个可
 
 玩家侧不需要手动放任何文件。模组第一次运行时会自己生成数据目录。
 
-> **重要**：`levipack` 内的目录名会成为模组 ID，包内目录固定为 `MusicMod`。若导入后目录被改名，模组在菜单中仍会显示，但内部注册名会跟随目录名自动适配（见下文「模组 ID 必须等于目录名」）。
+> **重要**：`levipack` 内的目录名会成为模组 ID，包内目录固定为 `沉浸播放`。若导入后目录被改名，模组在菜单中仍会显示，但内部注册名会跟随目录名自动适配（见下文「模组 ID 必须等于目录名」）。
 
 ## 构建
 
@@ -193,7 +193,7 @@ main.cpp            模组生命周期（load / enable / disable）
 Android 14 起，不允许从可写位置 `dlopen` 库。日志原文是这样的：
 
 ```
-E/linker: library ".../mods/MusicMod/data/libkugou_server.so"
+E/linker: library ".../mods/<模组目录>/data/libkugou_server.so"
           ... is not accessible for the namespace "classloader-namespace"
 ```
 

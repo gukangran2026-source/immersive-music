@@ -95,7 +95,7 @@ strings "$P" | grep -c ne180000   # >0 -> set B
 
 Rather not run commands? Try **LLVM19** first and restart the game; if the panel does not appear, remove it and install **LLVM18**, then restart again. Never keep both installed — they overwrite each other. If neither works, the launcher is too old (logcat shows `界面: module=0 draw=0`) and switching ABI will not help.
 
-> The directory name inside the `levipack` becomes the mod ID. The package ships with a directory named `MusicMod`. If it gets renamed, the mod adapts automatically — see *Mod ID must equal the directory name* below.
+> The directory name inside the `levipack` becomes the mod ID. The package ships with a directory named `沉浸播放`. If it gets renamed, the mod adapts automatically — see *Mod ID must equal the directory name* below.
 
 ## Building
 
@@ -155,7 +155,7 @@ The mod lives inside the game process and hooks the render thread. Every rectang
 Since Android 14, libraries cannot be `dlopen`ed from writable locations:
 
 ```
-E/linker: library ".../mods/MusicMod/data/libkugou_server.so"
+E/linker: library ".../mods/<mod dir>/data/libkugou_server.so"
           ... is not accessible for the namespace "classloader-namespace"
 ```
 
