@@ -3,7 +3,7 @@
   "name": "沉浸播放",
   "author": "gukangran2026-source, Jeno081209",
   "description": "游戏内音乐播放 + 世界内 3D 歌词。音源：酷狗概念版、酷狗音乐（网页）、网易云、本地；QQ 音乐未完成。歌单可跨源混播。",
-  "version": "5.0.1",
+  "version": "5.0.2",
   "entry": "libmusicmod.so",
   "icon": "icon.png",
   "minecraft_versions": [
