@@ -350,10 +350,10 @@ Credits: **MD3 Music** (Kugou API service layer and its local-HTTP design), **Ma
 For personal study and research only. No music content is distributed here.
 
 ---
-## 最新版本：v5.0.2（正式版）
+## 最新版本：v5.0.3（正式版）
 
 - 支持版本：`1.26.60.4 / 1.26.62.1 / 1.26.66.1 / 1.26.70.3`
-- 下载：<https://github.com/gukangran2026-source/immersive-music/releases/tag/v5.0.2>
-- 发行说明：[docs/release-notes-5.0.2.md](docs/release-notes-5.0.2.md)
+- 下载：<https://github.com/gukangran2026-source/immersive-music/releases/tag/v5.0.3>
+- 发行说明：[docs/release-notes-5.0.3.md](docs/release-notes-5.0.3.md)
 
-本版修复字体发光间歇熄灭，补回“逐字抖动”开关，并把“照亮地面”改回开关并标注“（正在开发中）”。
+本版继续加固 3D 歌词字体兼容性：改用宿主模组根目录、动态扫描 /system/fonts。
