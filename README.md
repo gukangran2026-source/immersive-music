@@ -348,3 +348,12 @@ Requirements: LeviLauncher, arm64-v8a, Android 8.0+.
 Credits: **MD3 Music** (Kugou API service layer and its local-HTTP design), **MagicPort 2.6.3** (levipack packaging and runtime extraction), and the **LeviLauncher preloader SDK**.
 
 For personal study and research only. No music content is distributed here.
+
+---
+## 最新版本：v5.0.0（正式版）
+
+- 支持版本：`1.26.60.4 / 1.26.62.1 / 1.26.66.1 / 1.26.70.3`
+- 下载：<https://github.com/gukangran2026-source/immersive-music/releases/tag/v5.0.0>
+- 发行说明：[docs/release-notes-5.0.0.md](docs/release-notes-5.0.0.md)
+
+本版重点：3D 歌词柔光扩散重做、照亮地面改为开发中占位按钮、换源超过 5 秒撤掉覆盖层静默加载、无网络自动切回本地音乐、歌单映射对齐 MD3 Music、本地音乐迁入模组目录、网易云扫码登录恢复公开接口、音量回弹修复。
