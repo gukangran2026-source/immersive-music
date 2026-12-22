@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -22,10 +23,9 @@ constexpr int kMinScore = 10;
 // 单个字体文件上限 64MB。玩家可能放任意文件进来，先按体积挡一次。
 constexpr long kMaxBytes = 64L * 1024 * 1024;
 
-// 内置字体候选（按优先级）。Noto Sans SC Regular 与系统 Noto CJK 同族，
-// 实测字宽差 +0.0%、点数差 -1.6%~+0.6%，换上去不改变换行与顶点数。
-// MiSans 只作为第二兜底：它比系统字体宽 9%、密 20~37%，不能当第一选择。
-const char *kBuiltinNames[] = {"NotoSansSC-Regular.otf", "MiSans-Regular.ttf"};
+// 内置字体候选（按优先级）。6.2.0 霞鹜文楷版（附件2）内置 LXGW WenKai，
+// 文件名与 B 包 so 里的内置字体名一致；MiSans 只作为第二兜底。
+const char *kBuiltinNames[] = {"LXGWWenKai-Regular.ttf", "MiSans-Regular.ttf"};
 
 const char *kSystemCandidates[] = {
     "/system/fonts/NotoSansCJK-Regular.ttc",
@@ -44,7 +44,7 @@ const char *kSystemCandidates[] = {
 
 std::mutex gPrefMutex;
 std::vector<std::string> gUserDirs;
-FontMode gMode = FontMode::Auto;
+FontMode gMode = FontMode::Builtin;
 std::string gUserFile;
 
 bool readFile(const std::string &path, std::vector<unsigned char> &out) {
@@ -170,6 +170,12 @@ void setUserFontDirs(const std::vector<std::string> &dirs) {
   gUserDirs = dirs;
 }
 
+void setFontSelection(FontMode mode, const std::string &userFile) {
+  std::lock_guard<std::mutex> lk(gPrefMutex);
+  gMode = mode;
+  gUserFile = userFile;
+}
+
 void reloadFontMode() {
   std::string line;
   {
@@ -247,6 +253,15 @@ bool pickCjkFontPath(const std::string &dataDir, FontMode mode,
     for (const char *n : kBuiltinNames) {
       cands.push_back(fontsDir + "/" + n);
     }
+    // 兼容旧版把 data 目录传进来的调用：真实字体可能在上一级的 fonts/。
+    // 正常（传入模组根目录）时这里只会多一组父目录候选，排在内置字体之后。
+    const std::filesystem::path parent =
+        std::filesystem::path(dataDir).parent_path() / "fonts";
+    if (parent.string() != fontsDir) {
+      for (const char *n : kBuiltinNames) {
+        cands.push_back(parent.string() + "/" + n);
+      }
+    }
   };
   auto pushSystem = [&]() {
     for (const char *p : kSystemCandidates) {
@@ -304,6 +319,35 @@ bool pickCjkFontPath(const std::string &dataDir, FontMode mode,
     // 不会被后面满分的自带字体顶掉。
     if (sc >= kMinScore) {
       break;
+    }
+  }
+  // 上游 v5.0.3：固定候选全部不达标时，动态扫描 /system/fonts。
+  // 只在这一步做，正常设备已在固定候选里命中，不会引入目录扫描成本。
+  if (bestScore < kMinScore) {
+    DIR *dir = opendir("/system/fonts");
+    if (dir != nullptr) {
+      struct dirent *ent = nullptr;
+      while ((ent = readdir(dir)) != nullptr) {
+        const std::string name(ent->d_name);
+        if (!isFontExt(name)) {
+          continue;
+        }
+        const std::string p = "/system/fonts/" + name;
+        if (!readFile(p, data)) {
+          continue;
+        }
+        int face = -1;
+        const int sc = scoreData(data, face);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestFace = face;
+          bestPath = p;
+        }
+        if (sc >= kMinScore) {
+          break;
+        }
+      }
+      closedir(dir);
     }
   }
   if (bestScore < kMinScore) {

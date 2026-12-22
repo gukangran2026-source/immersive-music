@@ -1,0 +1,12 @@
+{
+  "type": "preload-native",
+  "name": "沉浸播放",
+  "author": "gukangran2026-source, Jeno081209",
+  "description": "沉浸播放 6.4.2「夜航电台」：原生 Android View 新 UI（无 HTML/WebView），Java 后端 + 3D 歌词（内置霞鹜文楷/系统/导入字体、随视角转动/惯性/逐字抖动、5 层距离场柔光）；命名队列、队列下一首、列表循环、顺序播完续播；屏幕悬浮歌词（可调字号/字体）；各源每日推荐/猜你喜欢与 VIP/付费/无版权状态；小胶囊圆形态（无操作自动收成圆、环形进度、播放时旋转、可拖可点展开、透明度可调）；无运行时下载。",
+  "version": "6.4.2",
+  "entry": "libmusicmod.so",
+  "icon": "icon.png",
+  "minecraft_versions": ["1.26.21.*", "1.26.21*", "1.26.60.*", "1.26.60*", "1.26.62.*", "1.26.62*", "1.26.66.*", "1.26.66*", "26.66*", "26.62*", "26.60*", "1.26.70.*", "1.26.70*", "26.70*"],
+  "overwrite_files": ["libmusicmod.so", "classes.dex", "ui.dex", "manifest.json", "icon.png", "config/config.json", "config/config.schema.json", "fonts/LXGWWenKai-Regular.ttf", "fonts/OFL.txt"],
+  "overwrite_folders": ["fonts", "config"]
+}

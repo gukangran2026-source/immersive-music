@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "沉浸播放 configuration",
+  "type": "object",
+  "properties": {
+    "language": {
+      "description": "Interface language. zh = \u4e2d\u6587, en = English. Takes effect the next time the game starts.",
+      "type": "string",
+      "enum": ["zh", "en"],
+      "default": "zh"
+    }
+  }
+}

@@ -1,359 +1,171 @@
-# 沉浸式音乐 · Immersive Music
+# 沉浸播放 6.4.2 源码（「夜航电台」原生 Android View UI）
 
-Minecraft 基岩版（Bedrock）原生模组。在游戏世界内绘制一个可交互的音乐播放面板，支持多个音源：酷狗概念版、酷狗音乐（网页）、网易云、本地文件，歌单可以跨源混播。支持歌词同步、封面显示与扫码登录。
+> 当前版本：**6.4.2**（2026-12-22）。
+> 仓库根目录是 6.x（原生 Android View UI）的源码与构建脚本；`legacy/v5/` 是 5.0.3 及更早的旧结构，仅作历史保留，不参与当前构建。
+> 安装包（`.levipack`）不进仓库，放在 Releases。
+> 下文正文的细节描述写于 6.2.0，后续 6.2.2→6.4.2 的变更见文末「更新记录」。
+>
+> ⚠️ **已知问题（6.4.2）：收藏（喜欢）功能尚未做好，三个音源均写入失败**，详见下方「已知限制」。
 
-> 中文为主。英文完整版见 [README.en.md](README.en.md)，本文末尾附英文摘要。
+## 概览
 
----
+- 安装资源零运行时下载；代码/资源全部在安装包里。
+- UI 不再是预编译的原 MD3 DEX：`ui_shell/java` 现在随工程提供，是**原生 Android View + Canvas** 的「夜航电台」实现（Pill / Deck / Station），**不使用 HTML / WebView / CSS**。
+- `assets/ui.dex` 与 `deps/ui-classes.jar` 由 `ui_shell/java` 直接编出；`build.sh` 会先重编 UI。
+- 新 C++ 宿主 + 新 Java 后端 + 原 3D 歌词 C++ 组件；Playback、源、登录、歌词、封面、列表等业务层沿用 6.1。
+- 图标来自输入图标集 `输入/music-player-icons`；当前 `IconPaths.java` 共 37 个图标 = 输入集 35 个（含本轮加入的 `plus`/`trash`）+ 用户要求重绘的 2 个自绘图标（`library`、`queue-bars`）。运行时由 Canvas 绘制，不带位图图标。旧的 `lyrics`/`cube`/`qr` 自绘图标已移出图标表（备份在 `dist/历史/`）。
+- 2026-12-22 第四轮：新增 `plus`/`trash`（来自输入集）、`library`（网格，自绘，替换顶部音乐库图标）和 `queue-bars`（自绘三横杠）后图标表共 37 个；歌词工具改用输入集 `music-note`，列表加号/爱心改用输入集 `plus`/`heart`/`heart-filled`，未播放封面占位为灰色 `music-note`；音源标志改为从用户四个 SVG 直接栅格化 192px 后内嵌（不是 96px 预览图）。
+- 2026-12-22 第六轮：播放顺序新增「列表循环」；修复下一首后上一首失效；命名队列每行加播放按钮；加歌至队列后下一首从该队列起播；顺序模式列表播完续播最后一次停留的搜索/推荐列表；3D 同步逐字抖动/发光修复、补内置字体与动态系统字体扫描，新增随视角转动和跟随惯性；新增可拖动屏幕悬浮歌词；设置页重新分类排序。
+- 2026-12-22 第七轮：3D 大字号改动态点阵分辨率（34→96px）减轻锯齿，点阵预算随分辨率缩放；3D 字体新增系统/导入字体选择，**默认只加载内置字体**，导入走系统文件选择器并复制到 dataDir；悬浮歌词增加 16–40sp 字号与默认/衬线/等宽/导入字体设置；修复队列面板打开时二次重建导致无滑入动画；修复网易云封面（http→https + 封面 URL 缺失时回查 song detail），QQ 搜索信封与限流回退修正；曲目行增加 VIP/付费/无版权状态；QQ/网易云/酷狗/概念版加入每日推荐、猜你喜欢、热歌榜子页签（酷狗/概念版每日推荐、猜你喜欢已做签名请求；本地无此功能）。
+- 4.1MB 酷狗概念版服务库不放入：酷狗/概念改用网页 API 与官方扫码登录；3D 歌词内置 NotoSansSC 中文字体（8.3MB，随包），并保留系统字体候选和 `/system/fonts` 动态扫描兜底。
 
 ## 目录
 
-- [这是什么](#这是什么)
-- [功能](#功能)
-- [音源现状](#音源现状)
-- [运行环境](#运行环境)
-- [三种形态](#三种形态)
-- [安装](#安装)
-- [构建](#构建)
-- [架构](#架构)
-- [几个关键技术点](#几个关键技术点)
-- [目录结构](#目录结构)
-- [已知限制](#已知限制)
-- [免责声明](#免责声明)
-- [技术支持与致谢](#技术支持与致谢)
-- [English Summary](#english-summary)
+```
+src/host.cpp                  C++ 宿主：加载 ui.dex + classes.dex、注册 JNI 回调、启动 3D
+src/JavaBridge.cpp/.hpp       Activity 探测辅助
+src/WorldMesh.cpp/.hpp        世界内 3D 歌词（RenderLevel hook，支持 1.26.60/62/66/70.3/70.26）
+src/FontPick.cpp/.hpp         3D 字体选择（内置/玩家/系统字体，失败时动态扫描 /system/fonts）
+src/java/com/immersive/rewrite/Backend.java  后端：源/播放/登录/歌词/封面/列表/UI 驱动
+src/java/com/immersive/rewrite/World.java    3D native 桥
+src/java/org/json/*.java      org.json 编译桩（运行期由 Android 提供）
+ui_shell/java/com/immersive/music/ui/         原生 UI 源码（LegacyLayout 新布局 / IconPaths / IconView 等）
+ui_shell/stubs/               Material 组件编译桩（不进 dex）
+assets/ui.dex                 由 ui_shell/java 编出的 UI DEX（当前 6.4.2）
+deps/ui-classes.jar           后端编译用的 UI class（与 assets/ui.dex 同源，由 build.sh 刷新）
+deps/preloader/include        preloader SDK 头文件
+deps/fmt/include              fmt 头文件（preloader Logger 依赖）
+tools/build_ui_dex.sh         编译 UI 源码 → assets/ui.dex + deps/ui-classes.jar
+tools/gen_icon_paths.py       从 docs/ui-design/icons 生成 IconPaths.java（已生成并入库）
+docs/UI-DESIGN-20261221.md    「夜航电台」设计文档（含实现记录）
+docs/ui-design/               PNG 示意图 + icons/ 图标源（SVG）+ 图标清单
+mod/                          manifest、icon、config、fonts（NotoSansSC + OFL）
+build.sh                      先重编 UI，再编译后端 + C++ 宿主（依赖外部 JDK/D8/android.jar/NDK sysroot）
+package.sh                    生成 6.4.2 .levipack
+backup/ui-before-nightdeck-20261221/  6.1.0 UI 改动前备份
+```
 
----
+## UI 结构
 
-## 这是什么
-
-这是一个 **preload-native 类型**的 Minecraft 基岩版模组，运行在 LeviLauncher 的 preloader 框架里。
-
-它不做资源替换，也不改游戏数据。它做的是：在游戏的渲染线程上挂一个绘制钩子，把一块自己画的面板叠在世界画面之上，同时接管落在这块面板范围内的触摸事件。
-
-面板本身是一个完整的音乐播放器界面——封面、歌名、歌手、进度条、播放控制、歌词、搜索、歌单。
+- **Pill（Bar）**：左上角迷你胶囊，封面 + 歌名 + 上一首/播放/下一首/展开 + 2dp 进度；拖动位置持久化。
+- **Deck（Medium）**：680×214dp 播放机台：封面、标题/歌手/来源、调谐尺进度、模式 + 传输键、音量/静音、队列/歌词/设置。
+- **Station（Large）**：宽 `min(0.90·W, 860dp)` × 高 `min(0.95·H, 380dp)` 两栏工作台：左栏音乐库（搜索/发现/收藏/我的四个页签常驻顶部），右栏紧凑播放区 + 歌词；固定居中、不可拖。顶部左按钮按当前形态显示「大面板」/「中面板」，图标为自绘的专辑网格 `library`（与输入图标同一 24 网格、2px 圆头线性风格）。
+- **常驻页签**：搜索/发现/收藏/我的在左栏顶部固定不动。切页签、进「我的」、开关队列只让页签下方的内容视口做左右滑动（260ms）；页签文字不随页面移动，选中下划线单独 220ms 滑动。
+- **Station 可见预算（目标 2400×1080 @2.75x）**：Station 高 1026px / 373dp；搜索页完整显示 **4 行曲目**（46dp 行高）；右栏音量条压到 32dp 并去掉单独歌词标题行后，歌词视口 120.7dp，可显示约 **4.3 行**（28dp/行，≥3 行）。命名队列/添加至面板改为侧滑层，中面板也能打开，不再切到大面板。
+- **面板内滑层**：设置、3D 歌词设置、歌源、歌词、命名队列、添加至都在当前面板内滑入/滑出（不改变窗口大小、不遮挡整个游戏）；中面板点队列也直接打开队列滑层，不再切大面板。
+- **动画**：Pill↔Deck↔Station 容器几何变形（380ms，ease-in-out）+ **顺序淡出/淡入的内容快照层**：根背景保持 live，旧/新内容各自按原始像素尺寸绘制、不拉伸；旧内容先淡出（~110ms），新内容再淡入（~120–300ms），不再出现旧/新元素和文字叠加；四个方向统一，新内容按 ≤1600px 降采样以控制内存。滑层进入 220ms/退出 150ms；按压 110/160ms；开关 160ms；源切换 ripple 使用放大后的原 SVG 音源标志（192px 源、主色背景不压暗，图标用很淡的径向 halo 做区分），图标/文字分行不再重叠；系统动画缩放为 0 时直接切换、不依赖动画回调。
+- **鼠标/触摸**：拖动只在空白与可拖形态生效；进度条/音量条拖动优先；热区外扩到 ≥48dp。
+- **实时生效**：音量、进度 seek、3D 数值滑条、面板背景/控件/滑层三个不透明度都是拖动中即时生效（音量/seek/3D 约 25–80ms 节流直推播放器或 native，松手再落盘）；手动取色的色块实时预览，整套配色松手应用。
+- **滑层动画**：展开动画只在滑层真正打开（或切换滑层类型）时播放；设置项、语言、取色导致的同滑层重建不再重播进入动画。
+- **列表音源示意**：歌曲行首绘制该曲所属音源图标的主色圆点；命名队列的歌曲行直接用对应 192px 音源标志 + 标题/艺术家/专辑。切源后保留的旧播放队列与混合源命名队列逐行按各自来源显示。
+- **列表面板动画**：页签切换仍是常驻页签下方的滑动；搜索/歌单/命名队列/排序等导致列表内容变化时，库内容视口用旧列表快照做 190ms 淡出（不拉伸）；队列滑层的「队列列表 ↔ 歌曲列表」内容做短距离滑入+淡入。
+- **切源不断播**：点歌源只切换音乐库浏览源，当前播放器、播放队列、进度、歌词、封面与来源 tag 全部保留继续播放；搜索也不停止当前播放；队列按自己的来源逐曲取流。
+- **命名队列**：队列工具是像歌词一样的侧滑层（中/大面板都能打开，不切大面板）。面板支持新建、改名、删除队列；点队列进入歌曲层，带音源标志、支持删除与点击从头播放；删除歌曲不影响正在播放的队列拷贝。队列存 Backend `ui_named_queues`，重启恢复。歌曲行右侧加号 → 有队列时弹「添加至」面板选择；没有任何队列时自动创建 `Default` 并直接加入，不弹面板。播放命名队列时逐曲生成 `x<src>:<id>`（本地 `x3:<path>`）token，混合源也能顺序播放。
+- **歌词**：简略歌词的**最左端时间戳列**（低对比、较小字号）与歌词正文分离，正文在剩余区域居中；歌词页竖向拖动选择行（选中行 accent 胶囊 + 主色加粗），右侧出现圆形播放图标，点击按该行毫秒跳转并开始播放；松开拖动有惯性滑行（Scroller），命中边界自然停下后回到当前行（简洁歌词）或保留选中行（歌词页）。歌词页和设置页标题在滑层头部下调了 6+dp。
+- **分层透明度**：设置里拆成「面板背景」（根背景 drawable，Backend `sAlpha`）、「控件区域」（内容子 View）、「滑层区域」（**仅滑层卡片**，不动遮罩/外部区域）三个独立滑块；控件/滑层存 UI `nightdeck_layers`。调整任一区域不会重播滑层展开动画；过渡快照只拍内容，背景保持 live。
+- **主题色过渡**：颜色模式/预设/手动落盘，以及莫奈封面取色更新导致配色重建时，旧主题整面板快照在 260ms 内淡出，新配色在下面显示；不改变形态/位置。
+- **设置/图标清理**：移除「从封面取色」手动按钮（莫奈模式下封面更新本来就会自动重取种子）；未播放封面用灰色 `music-note` 占位；行加号/爱心、歌词工具、队列删除等改用输入图标集；仅保留用户明确要求的 `queue-bars` 与重绘的 `library` 两个自绘图标；旧的 `lyrics`/`cube`/`qr` 已从图标表移除（备份在 `dist/历史/`）。
 
 ## 功能
 
-| 功能 | 说明 |
-|---|---|
-| 播放控制 | 播放 / 暂停 / 上一首 / 下一首 / 拖拽进度 |
-| 歌词 | 逐行高亮滚动，支持 KRC 逐字格式，自动跟随播放进度 |
-| 封面 | 拉取专辑封面，可在模组菜单里开关 |
-| 搜索 | 关键词搜索（酷狗概念版、酷狗音乐网页版） |
-| 推荐 | 红心、探索 / 小众、每日推荐、热歌榜、漫游 |
-| 我的 | 登录后的收藏与自建歌单（酷狗概念版；网易云只读） |
-| 多音源 | 酷狗概念版 / 酷狗音乐（网页）/ 网易云 / 本地，可随时切前台源 |
-| 扫码登录 | 酷狗与网易云均支持扫码授权，令牌只存本地 |
-| 音量 | 独立音量滑杆，接入游戏音频引擎 |
-| 外观 | 主题（深色 / 浅色 / 跟随时间）、字号、面板透明度 |
-| 位置记忆 | 单行条与中面板各自记住被拖到的位置 |
-| 实时保存 | 所有设置与播放状态实时写入本地，不丢 |
-
-## 音源现状
-
-按代码实现如实标注，没做完的直接写未完成：
-
-| 音源 | 状态 | 能做到 | 限制 |
-|---|---|---|---|
-| 酷狗概念版 | 完整（主推） | 扫码 / 短信登录、搜索（歌曲 / 专辑 / 歌手）、红心、收藏歌单、探索 / 小众、歌手页与专辑、相似续播、收藏增删、每日会员领取 | 必须登录 |
-| 酷狗音乐（网页） | 可用 | 免登录，推荐 / 搜索 / 播放；付费曲回落到服务库取直链 | 无登录态、不能收藏、不能在模组内打开在线歌单 |
-| 网易云 | 可用（部分） | 扫码登录、每日推荐、热歌榜、漫游、歌单列表、播放 | 不支持模组内收藏；关键词搜索目前仍由酷狗提供结果 |
-| 本地 | 可用 | 选择目录后扫描并播放本地音频文件 | 没有歌单与收藏；歌词与封面取决于文件与网络匹配 |
-| QQ 音乐 | **未完成** | 代码里只接了榜单接口；搜索接口报 500，播放需要登录 | 入口已从音源面板隐藏，当前无法选择 |
-
-队列可以混装多个音源的曲目：每首按自己的来源音源解析播放地址，与前台显示哪个源无关。
-
-## 运行环境
-
-| 项 | 要求 |
-|---|---|
-| 游戏 | Minecraft 基岩版（见 `manifest.json` 的 `minecraft_versions`） |
-| 启动器 | LeviLauncher（preloader 框架） |
-| 架构 | arm64-v8a |
-| 系统 | Android 8.0 以上（已在 Android 14 验证） |
-| 模组类型 | `preload-native`，入口 `libmusicmod.so` |
-| C++ 运行库 | 分两套：LLVM 19（`ne190000`）与 LLVM 18（`ne180000`）。必须与宿主 preloader 的版本一致，否则 dlopen 之后生命周期调用会崩。详见「安装」 |
-
-## 三种形态
-
-面板有三种尺寸，由缩放按钮循环切换，切换带过渡动画：
-
-| 形态 | 尺寸 | 说明 |
-|---|---|---|
-| 单行条 | 520 × 56 | 最省地方，只有歌名和三个按钮，可拖动 |
-| 中面板 | 560 × 192 | 带封面的紧凑面板，可拖动 |
-| 大面板 | 屏幕 82% 宽 / 70% 高 | 完整界面：搜索、歌单、歌词，**固定居中不可拖动** |
-
-## 安装
-
-1. 下载 `.levipack` 包。**先确认该下哪一套** —— 本模组提供两套构建，
-   功能完全相同，只有 C++ 运行库 ABI 不同：
-
-   | 套 | 文件名标记 | ABI 标记 | 适用宿主 |
-   |---|---|---|---|
-   | A | `LLVM19` | `ne190000` | preloader 用 LLVM 19 编（多数情况） |
-   | B | `LLVM18` | `ne180000` | preloader 用 LLVM 18 编 |
-
-   **不要按启动器版本号猜该装哪套。** 实测出现过「同样是 LeviLauncher 1.7.1，
-   一个用户能用、一个不能用」的情况 —— 版本号相同不代表 preloader 的
-   libc++ 版本相同。可靠办法是直接读宿主 preloader 里的 ABI 标记：
-
-   ```bash
-   PID=$(pidof com.mojang.minecraftpe)
-   P=$(grep libpreloader.so /proc/$PID/maps | head -1 | sed 's/.* //')
-   strings "$P" | grep -c ne190000   # >0 -> 装 A 套
-   strings "$P" | grep -c ne180000   # >0 -> 装 B 套
-   ```
-
-   仓库根目录的 `沉浸播放-自查.sh`（Release 资产名 `SelfCheck.sh`）会把这一项、
-   宿主接口解析结果、已装模组的 ABI 一起打印出来，出问题直接跑它。
-
-   **不想敲命令，就两套都试一遍**（安全，但必须注意顺序与覆盖）：
-   1. 先装 **LLVM19** 那套，重启游戏看面板是否出现；
-   2. 没出现就回启动器删掉它，改装 **LLVM18**，同样重启再看一次；
-   3. 两套都不出现，按下面的「面板根本不出现」排查，别再反复换包。
-   同一个模组装两套会互相覆盖，**始终只保留一套**；换包前先删旧的。
-
-   **另一种「面板根本不出现」的情况**：如果 logcat 里出现
-   `界面: module=0 draw=0 ...`，说明宿主 preloader 缺少
-   `pl::modmenu::registerModule` 等函数，属于启动器版本过旧，
-   换 ABI 包解决不了，需要升级启动器。
-2. 打开 LeviLauncher，进入「模组」页面，导入该包。
-3. 启动游戏并进入任意世界，面板会出现。
-
-玩家侧不需要手动放任何文件。模组第一次运行时会自己生成数据目录。
-
-> **重要**：`levipack` 内的目录名会成为模组 ID，包内目录固定为 `沉浸播放`。若导入后目录被改名，模组在菜单中仍会显示，但内部注册名会跟随目录名自动适配（见下文「模组 ID 必须等于目录名」）。
+- 音源：QQ、网易云、酷狗、酷狗概念、本地
+- QQ/网易云登录：WebView 取 Cookie（沿用现有后端）；酷狗/概念：官方二维码扫码登录（appid 1005/3116）
+- 搜索、热歌榜、取流、歌单、我喜欢（各源按可用接口）
+- 酷狗：token 的 `/v5/url`，旧 `getSongInfo` 回退；个人歌单 cloudlist
+- 网易云：长整型歌曲 ID、直链多接口回退
+- 歌词：酷狗 KRC、网易云 YRC、QQ/本地 LRC；行级回退；2D 歌词按毫秒推进
+- 封面：QQ albummid、网易云 picUrl、酷狗 union_cover/cover、本地同名图；缓存到 dataDir/covers。封面 URL 统一升级 HTTPS；网易云历史/命名队列缺 URL 时回查 song detail。
+- 3D：字符时间、逐字显示、逐字抖动、弹出、发光、地面发光、合并、穿墙、锁面、跟随/上下跟随/随视角转动/跟随惯性、超出拉回、自适应强度、延迟（设置页 15 个开关 + 6 个滑块全部保留；内置中文字体修复“完全不显示”；大字号动态栅格 34→96px 减轻锯齿）
+- 3D 字体：默认仅内置 Noto Sans SC（不自动读旧 user_active.txt）；可选系统字体、手动放入 fonts/user 的字体或系统文件选择器导入字体；导入复制到 dataDir/fonts/user 并手动选择启用；3D 设置页内完成选择/导入
+- 曲目状态与推荐：QQ/网易云/酷狗/概念版四源都有**每日推荐 / 猜你喜欢 / 热歌榜**子页签（本地无此功能）；列表显示 VIP / 付费 / 无版权（网易云按明确版权字段；QQ 只在 pay_play 非 0 时标 VIP/付费，酷狗只在基础 pay_type=3 时标 VIP；仅高品质/下载付费不标）。QQ 每日推荐需登录；QQ 搜索修正为模块同名信封，并在 2001 风控时回退 `client_search_cp`；网易云/酷狗每日推荐、猜你喜欢标题/封面也写入状态与封面缓存
+- 播放与队列：顺序/随机/单曲循环/列表循环四模式互斥；上一首按 3 秒阈值（刚切歌可直接回上一首）；命名队列每行有播放按钮；加歌至队列后下一首优先从该队列播放；顺序模式列表播完按最后停留的搜索/推荐主列表续播（列表循环模式不续播而是回卷）
+- 屏幕悬浮歌词：独立于面板的 Android View 覆盖层，白字深色描边、默认顶部居中、可拖动位置，换句有逐字炸散动画；状态/位置/字号（16–40sp）/字体（默认/衬线/等宽/导入字体）存 UI `nightdeck_float`，不随面板隐藏而消失
+- 设置分组：取色 → 透明度 → 播放 → 界面与面板 → 歌词 → 数据；歌词组新增「悬浮歌词外观」页；3D 子页拆为世界内显示 / 字体 / 位置与跟随 / 数值；「随视角转动」会自动启用跟随玩家
+- 列表：推荐/搜索/收藏/命名队列（滑层）/歌曲行；收藏页为去重歌单列表；曲目行两行显示「标题 / 艺术家 · 专辑」并省略长文本（无逐曲时长数据）；Station 左栏每页至少留 4 行曲目高度
+- 面板设置（取色 / 透明度 / 播放 / 界面与面板 / 歌词 / 数据六组）：**面板背景 / 控件区域 / 滑层区域三个不透明度滑条（35–100%）**、空间混响、上传听歌数据、关闭中面板、自动播放、离开世界继续播放、打开容器/暂停页隐藏、界面语言、3D 歌词入口、屏幕悬浮歌词；开关状态实时动画；全部配置持久化（背景进 Backend `ui_alpha`，控件/滑层进 UI `nightdeck_layers`，悬浮歌词进 UI `nightdeck_float`）
+- 取色：莫奈（封面主色提取，后台小图解码）/ 手动（色相+饱和度滑条+实时预览）/ 预设（琥珀/海盐/苔绿/暮紫/珊瑚/樱粉）；由种子派生 panel/card/raise/field/ink/accent 全套色调并持久化
+- 音源图标：顶部音源 chip、歌源滑层、切源 ripple 使用 `music-icons-svg` 的酷狗概念/酷狗/网易云/QQ 图标（本地用同套 music-note + 中性灰底）；顶部 chip 边线与切换动画主色改为各图标主色
+- 旧「跨源播放列表」系统（收藏歌单→加入跨源→合并列表）已整体删除；逐曲按各自源取流/封面/歌词的能力由**命名队列**承担（本地用 `x3:` token，在线用 `x<src>:` token）。旧 `ui_cross_refs` 配置键启动时清理。
+- 记忆：上次选择的音源、音量、播放模式、面板背景/控件/滑层不透明度、混响/上传/精简/自动播放/继续播放/容器隐藏/语言、3D 全部开关与 6 个数值、3D 字体模式/文件、每个源上次停留的推荐子页签、命名队列、取色方案与种子、面板位置、屏幕悬浮歌词开关/位置/字号/字体、本地喜欢
+- 播放器收藏：心形按钮走 `favtrack`，6.3.7 起改为请求各源服务器写入（**当前不可用**，见「已知限制」）
+- 播放队列工具图标为自绘「三横杠」`queue-bars`（不带加号）；图标表由 `tools/gen_icon_paths.py` 重新生成（37 个图标）。
 
 ## 构建
 
-### 依赖
+需要外部工具：
 
-- Android NDK r27c（含 arm64-v8a sysroot）
-- CMake 3.22 以上
-- Ninja
-- Python 3（打包脚本用）
-
-### 步骤
+- JDK 17+（javac/java/jar）
+- D8（`r8.jar`）
+- `android.jar`
+- Android NDK sysroot（`aarch64-linux-android26`）
+- `clang++`、`llvm-strip`
 
 ```sh
-export ANDROID_NDK_HOME=/path/to/android-ndk-r27c
-
-# 1. 准备服务库（本仓库不含，需自行获取）
-sh tools/make_embed.sh /path/to/libkugou_server.so
-
-# 2. 构建
-sh build.sh
+export JAVA_HOME=/path/to/jdk
+export D8_JAR=/path/to/r8.jar
+export ANDROID_JAR=/path/to/android.jar
+export SYSROOT=/path/to/ndk/sysroot
+sh build.sh      # 先运行 tools/build_ui_dex.sh，再编译后端与 C++ 宿主
+sh package.sh    # 生成 dist/沉浸播放-6.4.2.levipack
 ```
 
-产物：`build/final/libmusicmod.so`
+- `tools/build_ui_dex.sh` 只用 `JAVA_HOME`（可选）、`D8_JAR`、`ANDROID_JAR`；不需要 UI 以外的依赖。
+- `build.sh` 默认使用 `deps/ui-classes.jar`、`deps/preloader/include`、`deps/fmt/include`；不需要原工程路径。
+- 修改 `docs/ui-design/icons/*.svg` 后如需重生成图标表：
+  ```sh
+  ICON_PACK_BUILD=/path/to/music-player-icons/build python3 tools/gen_icon_paths.py
+  ```
+  （`IconPaths.java` 已入库，正常构建不需要重新生成。）
 
-本仓库的 `build.sh` 假定在 aarch64 Linux（proot / Termux 类）环境构建，
-使用 `cmake/android-arm64.cmake` 里「系统 clang + NDK sysroot」的做法。
-在 x86_64 电脑上请改用官方 NDK 工具链，该文件顶部有说明。
+## UI 源码与补丁
 
-### 一个必须说明的前提
-
-构建需要 `embed/libkugou_server.so`——一个独立的酷狗 API 本地服务库（arm64-v8a，约 4 MB）。**本仓库不包含该文件**，原因见[免责声明](#免责声明)与[技术支持](#技术支持与致谢)。
-
-没有这个文件，`objcopy` 内嵌那一步会失败，编译出的 so 也不会包含服务库，运行时无法播放音乐。其余界面、触摸、设置部分仍可正常编译与运行。
-
-## 架构
-
-```
-main.cpp            模组生命周期（load / enable / disable）
-   │
-   ├─ HudUi          面板绘制 + 触摸处理（软件渲染，自绘矩形与文字）
-   │    ├─ 布局与动画（三种形态、过渡插值）
-   │    ├─ 命中测试（按钮、列表、滑杆、拖动区域）
-   │    └─ 状态持久化（data/ui.json，实时写入）
-   │
-   ├─ RenderHook     挂钩游戏渲染线程，提交绘制指令
-   │
-   ├─ KugouProvider  业务层：搜索 / 歌单 / 歌词 / 封面 / 登录
-   │    └─ HTTP → 127.0.0.1:<随机端口> → 本地服务库
-   │
-   ├─ PlaylistProvider  歌单与队列
-   └─ AudioEngine / AudioPlayer  解码与输出
-```
-
-音乐的获取路径是：模组向本机 `127.0.0.1` 上的一个随机端口发 HTTP 请求，那个端口由服务库在模组进程内监听。业务逻辑与接口实现完全解耦——模组不需要关心签名、设备指纹这些东西。
-
-## 几个关键技术点
-
-这几条是踩过坑之后写下来的，都在工程文档里有记录。
-
-### 1. 面板必须自绘，不能用 Android 控件
-
-模组运行在游戏进程里，挂的是渲染线程的钩子。所有绘制的矩形、圆角、文字、图标都要自己算，自己提交。这也是为什么 `HudUi.cpp` 有五千多行——布局、动画、命中测试、状态机全在里面。
-
-### 2. 服务库不能放在 sdcard 上
-
-Android 14 起，不允许从可写位置 `dlopen` 库。日志原文是这样的：
-
-```
-E/linker: library ".../mods/<模组目录>/data/libkugou_server.so"
-          ... is not accessible for the namespace "classloader-namespace"
-```
-
-所以运行时会解压到应用私有目录（`/data/data/<launcher>/cache/...`），再 `chmod 0500` 后加载。
-
-### 3. 包里只放一个 so，服务库以二进制段内嵌
-
-编译期用 `objcopy` 把服务库转成目标文件，链进主 so 的 `.rodata` 段，符号是 `_binary_libkugou_server_so_start` / `_end`。运行时按 64 KB 分块写出到一个私有路径，再 `dlopen`。
-
-好处是分发物只有一个 `.so`，玩家不需要手动放第二个文件。
-
-> 曾尝试过「往 so 尾部追加数据 + 尾部索引」的方案，实测在宿主加载时不可用，已废弃。
-
-### 4. 模组 ID 必须等于模组目录名
-
-这是个很容易踩的坑。`pl::modmenu::ModuleInfo::modId` 必须与宿主认定的 owning lifecycle mod 完全一致，而这个名字是 **`mods/` 下的目录名**，不是 `manifest.json` 里的 `name`。
-
-写错的话，日志会报：
-
-```
-E Preloader: Rejected Mod Menu module musicmod.hud:
-             declared mod_id X does not match owning lifecycle mod Y
-```
-
-后果是**游戏内模组菜单里根本看不到这个模组**，但音乐、歌词、封面全部在后台照常运行——非常容易误判成「模组没加载」。
-
-本项目的做法是从 `ctx.modRootPath()` 取最后一段路径作为 ID，动态适配任意目录名。
-
-### 5. 渲染节流
-
-大面板元素多，每帧全量重建会掉帧。做法是用一个 `mLyricAnimating` 标志位配合统一的节流间隔，而不是在动画里直接置脏标记去绕过节流。
-
-## 目录结构
-
-```
-.
-├── README.md              本文件（中文）
-├── README.en.md           英文版
-├── CMakeLists.txt         构建配置
-├── build.sh               一键构建脚本
-├── manifest.json          模组清单
-├── src/                   全部源码
-│   ├── main.cpp               生命周期与模块注册
-│   ├── HudUi.cpp / .hpp       面板绘制、触摸、状态机（核心）
-│   ├── RenderHook.cpp         渲染钩子
-│   ├── KugouProvider.cpp      业务层与本地 HTTP 客户端
-│   ├── PlaylistProvider.cpp   歌单与队列
-│   ├── AudioEngine.cpp        音频引擎
-│   ├── AudioPlayer.cpp        播放器
-│   ├── HttpClient.cpp         HTTP 客户端
-│   ├── MusicTypes.hpp         数据结构
-│   └── qrcodegen.cpp          二维码生成（扫码登录用）
-├── docs/
-│   ├── 架构与实现.md
-│   └── 打包与交付规范.md
-└── tools/
-    └── pack_levipack.py   打包脚本
-```
+- 6.2 起不再从外部原工程重建 `ui.dex`；UI 源就在 `ui_shell/java`。原 4.5.0 MD3 UI 的毫秒歌词进度逻辑（`UiState.positionMs`、`UiShell.updateProgressMs`、`LyricView` 毫秒位置）已并入，无需再打 `ui-ms.diff`。
+- `ui_shell/java/com/immersive/music/ui/IconPaths.java` 是生成文件；其余 UI 类手写。
+- 旧 UI 的 `ui-patch/` 仅保留历史说明。
 
 ## 已知限制
 
-1. **不包含服务库二进制**，clone 后不能直接构建出可用产物。
-2. 只支持 arm64-v8a。
-3. 只支持 LeviLauncher，其它启动器的加载路径不同。
-4. 大面板固定居中，不可拖动（设计决定，不是缺陷）。
-5. 音乐来源依赖第三方服务，接口随时可能变化导致失效。
+- **真机验收**：2026-12-22 用户在其设备上验收通过；开发环境本身只做编译/DEX/接口与启动烟雾验证，不替代完整真机回归。
+- **收藏（喜欢）在 6.4.2 尚未做好**：6.3.7～6.3.9 把「喜欢」改成直接写各音乐源服务器（网易云 `radio/like`、酷狗 `cloudlist.service`、QQ 网页加密通道），但 6.4.0 的 `data/fav.log` 显示三个源全部失败：网易云 未登录（`neCookie=0` → code 301），登录后又遇风控（code -460）；酷狗 新收藏的曲目不在「我喜欢」列表里、拿不到 `fileId`；QQ 写入返回 `code=1000`（登录态无效）。行内 ♡ 标记只反映本次会话的内存缓存，不保证与服务器一致。诊断日志在 `<实例>/mods/沉浸播放/data/fav.log`。
+- 歌曲行加号已改为「加至队列」；行爱心仍是本地占位（后端 `favtrack` 占位 Toast）。命名队列是本机数据，不云同步；删除队列/歌曲没有二次确认。
+- 播放器标题/歌手来自后端当前曲目；列表把后端现有的「标题 — 艺术家 · 专辑」字符串拆成两行显示（标题 / 艺术家 · 专辑），但没有逐曲时长字段，右侧不显示时长。
+- 命名队列的歌曲删除/新建/重命名在滑层内通过原生 EditText 完成（无系统输入框/AlertDialog）；键盘与滑层的联动需真机复测。
+- 4 行列表 / 4 行以上歌词预算按目标 2400×1080、density 2.75 核算（Station 高 1026px=373dp）；更矮或更高密度的屏幕会按 `min(0.95·H, 380dp)` 缩放，极端矮屏可能少于 4 行列表或 3 行歌词。
+- 搜索类型（单曲/专辑/歌手）仍未显示；推荐页已增加每日推荐/猜你喜欢/热歌榜子页签，本地源只显示本地音乐，未做成假按钮。
+- 曲目状态以各源接口字段为准：网易云可明确识别无版权/VIP/付费（fee=8 低音质免费不标）；QQ 以 pay_play 是否付费播放为准；酷狗只认基础 pay_type=3；不对版权不可播做猜测。
+- 莫奈取色是封面饱和像素的色相圆均值 + HSL 色调派生（非 Material 官方 HCT 库）；灰/黑或极低饱和封面会回退到上次种子/默认琥珀，极端封面可能需要真机再调阈值。手动选色只提供色相/饱和度滑条（明度由引擎保持），拖动只实时预览色块，松手才应用整套配色（避免整棵视图树每帧重建）。
+- 切源不断播后，正在播放的队列可以与当前浏览的音乐库不同源；播放/下一首/队列按曲目自己所属源取流，这是有意的。搜索、歌单或推荐结果加载期间切源/切页会丢弃迟到结果。
+- 命名队列可混合本地/在线源，逐首取流/封面/歌词依赖对应源当前登录态和接口可用性；旧跨源播放列表及其 UI 已删除，不再保留收藏页「加入跨源播放列表」入口。
+- 配置写入 SharedPreferences（Backend `musicmod6`、UI `nightdeck_theme` / `nightdeck_ui_pos` / `nightdeck_favs` / `nightdeck_layers`）；清除应用数据会重置。
+- 扫码登录沿用旧「我的」页的二维码视图（面板左栏内可点放大），未单独做成独立滑层。
+- 手动取色拖动仍只实时预览色块，整套配色松手应用；若要边拖边换整棵视图树颜色需要额外做原位 retint，本轮未做。
+- QQ 逐字 QRC 未接，仍为 LRC 行级；网易云无 YRC、酷狗无 KRC 时回退 LRC。
+- 网易云/QQ 登录是 WebView，不是二维码；酷狗/概念是官方二维码（这是现有后端业务链路，不是 UI 渲染层）。
+- 3D 只在世界内绘制；版本表覆盖 1.26.60/62/66/70.3/70.26（70.3/70.26 有实测签名；60/62/66 需按设备复验）；1.26.20/21 旧构建的 RenderLevel 布局不同，3D 可能不显示。若内置字体已随包但 3D 仍不显示，先看 dataDir/world_mesh.log 的「字体不可用」或「没有匹配的版本偏移表」。
+- 诊断日志：`MusicModMd3`、`ImmerseKg`、`ImmerseLogin`、`ImmersiveMusic`。
 
-## 已知限制补充（4.3.8）
+## 来源
 
-- 3D 歌词开启「方向锁定」后，绕到歌词背面看到的字是**左右镜像**的。
-  4.3.7 起背面可见（此前是整块空白），但补的是同一组顶点反序提交，
-  几何上就是镜像。不开启方向锁定（默认关）时字永远正对相机，不存在此问题。
-- 3D 歌词的「准星挤开」只在「跟随玩家」和「超出视野自动拉回」
-  两个开关都打开时生效。这是早期定下的设计：只开跟随时，
-  字应该老实跟着相机走，玩家主动把准星移到字上它不该弹开。
-- 4.3.8 修「歌单跨歌源播放偶发报没有版权」：多源解析器登记块原先写在
-  `load()` 里，而引擎到 `enable()` 才创建，整块判断恒假、从未执行；
-  同时又漏登记了 `kugoucon` 键。现在每首歌按自身来源解析，跨源不再误报。
-- 网易云源的**关键词搜索**仍由酷狗提供结果（网易云搜索接口未接入），
-  这是未完成项，不是故障。
+原项目 `沉浸播放-源码-v4.3.8-16a7985` 的 UI 壳层、3D 歌词与 preloader/fmt 组件；新宿主/后端与「夜航电台」UI 为本次重写。3D 内置字体 NotoSansSC 来自上游/旧版随包资源，许可为 SIL Open Font License（见 `mod/fonts/OFL.txt`，已随安装包）。图标来自输入图标集 `输入/music-player-icons`，映射与许可记录在 `docs/ui-design/icons/ICON-MAP.md`；音源标志来自用户提供的 `projects/music-icons-svg/` 四个 SVG（`kugou-concept.svg` / `kugou-music.svg` / `netease-cloud-music.svg` / `qq-music.svg`，rsvg 192px 内嵌，见 `SourceLogos.java`），本地标志用同套 `music-note` 补齐。
 
-## 免责声明
+## 更新记录（6.2.2 → 6.4.2）
 
-> 完整条款见 **[DISCLAIMER.md](DISCLAIMER.md)**，请在构建或使用前完整阅读。以下是要点摘要。
-
-本项目是**个人独立开发的第三方模组**，与 Mojang Studios、Microsoft、《Minecraft》/《我的世界》、酷狗音乐、LeviLauncher 及其开发者**均无任何隶属、合作、授权、赞助或背书关系**，也未获得上述任何主体的认可或授权。文中所有产品名称与商标归其各自所有者。
-
-- **不包含任何受版权保护的内容。** 仓库不存储、不分发音乐、音频、歌词或封面。所有可播放内容均由你已登录的第三方平台直接提供，本项目仅为客户端调用方。构建所需的本地服务库须由使用者自行合法获取，本仓库不提供，也不指引获取途径。
-- **不绕过任何付费或权限机制。** 不提供破解，不规避会员限制、DRM 或地区限制。账号权限不足时，播放失败或只返回试听片段属于平台正常行为，**不是缺陷**。
-- **账号凭据只留在本机。** 登录令牌仅存放于设备本地的应用私有目录，不上传、不收集、不回传、不分享。本项目没有自建服务器，网络请求只发生在你的设备与第三方平台之间。
-- **仅供个人学习与技术研究。** 禁止商业使用、付费分发、二次售卖，以及任何侵犯他人著作权或违法的用途。
-- **风险自担。** 使用可能导致游戏崩溃、存档损坏、数据丢失、设备异常，或第三方平台账号被限制、功能降级乃至封禁。**上述风险全部由使用者承担，作者不对任何直接或间接损失负责。** 建议不要使用重要账号。
-- **按「现状」提供，不作任何担保**，不承诺可用、稳定、安全或无缺陷，也不承诺修复问题或持续维护。
-- **依赖未公开的第三方接口。** 这些接口可能随时变更、限流或关闭，导致相关功能失效。这是本项目的结构性风险，作者无法控制，也不作可用性保证。
-- 请遵守所在国家或地区的法律法规及第三方平台的用户协议，并支持正版音乐。
-
-**如果你不同意上述任何一条，请立即停止使用并删除本项目。**
-
-另外说明一句：如果你是从搜索引擎找过来的，**这个项目不是给普通玩家的成品**。它需要特定启动器（LeviLauncher）、特定架构（arm64-v8a），而且服务库依赖需要你自己合法解决。
-
-## 技术支持与致谢
-
-### 贡献者
-- **Jeno081209** —— 参与本模组的开发与测试。
-
-这个项目的完成离不开下面这些参考：
-
-### MD3 Music
-
-- 包名：`com.md3music.md3music`
-- 参考内容：**酷狗 API 本地服务库**（`libkugou_server.so`，Rust 实现）与「独立服务 + 本地 HTTP」的接口分层设计思路。
-
-这个设计是整套方案的基石：把平台接口逻辑关在一个独立库里，界面只跟 `127.0.0.1` 发 HTTP 请求。`KugouProvider.cpp` 里的请求组织方式与返回解析结构，都以它的行为为参照。
-
-需要说明的是：该服务库是第三方产物，本项目**没有**其源码，也**不会**在本仓库分发它的二进制。使用者需自行获取。
-
-### MagicPort 2.6.3
-
-- 参考内容：`levipack` 打包结构、`ZIP_STORED` + 自实现解压的运行时方案、应用私有目录落盘与 `chmod 0500` 的做法。
-
-它明确写着「运行时不再追加到 .so 尾部（尾部内嵌形态已废弃）」，这一条直接否定了本项目早期的一个错误方案，节省了很多时间。
-
-### LeviLauncher / preloader SDK
-
-- 参考内容：模组生命周期（`load` / `enable` / `disable`）、Mod Menu 模块注册、渲染钩子与触摸/文字输入接口、`pl::mod::Context` 提供的路径与日志能力。
-
-没有这个框架，native 模组在基岩版上无从下手。
-
-### 其它
-
-- `qrcodegen`（Project Nayuki，MIT）—— 扫码登录的二维码生成。
-- 感谢所有把踩坑经验写进日志和文档的人。
-
-## English Summary
-
-**Immersive Music** is a native Minecraft Bedrock Edition mod for the LeviLauncher preloader framework.
-
-It draws an interactive music player overlay directly on top of the game world: album art, track info, progress bar, playback controls, synced lyrics, search, and playlists. Audio is streamed from Kugou Music by talking to a local HTTP service that runs inside the same process.
-
-Highlights:
-
-- Three panel sizes (bar / medium / full), animated transitions.
-- Lyrics with per-character highlighting (KRC format).
-- QR-code login; tokens stay on device only.
-- Custom software renderer — every rectangle, glyph and icon is drawn manually onto the game's render thread.
-- The service library is embedded into the mod `.so` at build time via `objcopy`, so users only import a single file.
-
-Requirements: LeviLauncher, arm64-v8a, Android 8.0+.
-
-**This repository does not include the third-party service library binary**, so a clean clone will not produce a fully functional build. See the Chinese sections above for details.
-
-Credits: **MD3 Music** (Kugou API service layer and its local-HTTP design), **MagicPort 2.6.3** (levipack packaging and runtime extraction), and the **LeviLauncher preloader SDK**.
-
-For personal study and research only. No music content is distributed here.
-
----
-## 最新版本：v5.0.3（正式版）
-
-- 支持版本：`1.26.60.4 / 1.26.62.1 / 1.26.66.1 / 1.26.70.3`
-- 下载：<https://github.com/gukangran2026-source/immersive-music/releases/tag/v5.0.3>
-- 发行说明：[docs/release-notes-5.0.3.md](docs/release-notes-5.0.3.md)
-
-本版继续加固 3D 歌词字体兼容性：改用宿主模组根目录、动态扫描 /system/fonts。
+| 版本 | 要点 |
+|---|---|
+| 6.2.2 | 新增小胶囊（圆形）形态：无操作自动收起、环形播放进度、播放时旋转、点击展开、可拖动、透明度可调（默认 50%）；小面板新增「大小」「长度」两个设置 |
+| 6.2.3 | 自动收起改挂在单行条 Bar（之前误挂在 Deck）；修「自适应」开关关不掉 |
+| 6.2.4 | 条子与小胶囊共用同一份位置 |
+| 6.2.5 | 展开/收起改为逐帧自算的尺子动画，不再用容器矩形变形 + 快照交叉淡出 |
+| 6.2.6 | 动画放慢（收起 300ms / 展开 380ms）；拖动整块留在屏内 |
+| 6.2.7 | 修「离开世界继续播放」+「打开容器时隐藏面板」同开时，进世界瞬间面板消失 |
+| 6.2.8 | 修展开动画只有 2～3 帧（setForm 切形态时没写 w/h）；3D 歌词发光降档；3D 歌词配色预设 |
+| 6.2.9 | 3D 歌词顶点预算提升（细网格 700→2600）；滑块改为按拇指小圆圈才触发；歌源显示顺序固定；推荐列表每日缓存 rec_cache.json；歌名跑马灯；小胶囊切歌提示条 |
+| 6.3.0 | 「播放队列」改名「播放列表」；去掉命名队列 |
+| 6.3.1 | 进度条/音量条只在拇指小圆圈 ±22dp 内触发；歌名纯白；切歌提示条不带按钮；上一首不再「>3 秒先回本曲开头」 |
+| 6.3.3 / 6.3.4 | 收起时 x 位移改 setTranslationX，先平滑移动再缩小（修「先瞬移再缩小」）；播放列表行加跑马灯 |
+| 6.3.5 | 删掉「列表循环」，保留 顺序 / 随机 / 单曲循环 三档；顺序播完自动续接「猜你喜欢」 |
+| 6.3.6 | 播放模式图标修正（顺序=repeat，单曲=repeat-one）；歌单收藏状态主动向服务器查询 |
+| 6.3.7 – 6.3.9 | 收藏改为走服务器：网易云（我喜欢的音乐 / radio/like）、酷狗（cloudlist.service 增删）、QQ（网页端 music.musicasset 加密通道）——**此功能未做好，6.4.2 仍不可用** |
+| 6.4.0 | 加收藏诊断日志 `data/fav.log` |
+| 6.4.1 | 播放列表行跑马灯；酷狗详细日志 |
+| 6.4.2 | 列表跑马灯降频（postInvalidateDelayed 33ms、不可见时不滚），修 6.4.1 的 ANR |

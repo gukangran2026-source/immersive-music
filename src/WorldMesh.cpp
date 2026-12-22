@@ -68,68 +68,33 @@ constexpr const char *kSigMaterial =
     "A0 1B 05 F0 00 80 38 91 A1 83 00 D1 A2 43 01 D1 E4 83 01 91 E3 03 14 AA "
     "25 00 80 52";
 
-// 26.60.4 的同一个调用点：adrp/add 的目标改成了 #0x7e0（62 上是 #0xe20），
-// 说明那个类里 MaterialGroup 成员的位置变了，所以签名也必须单独一套。
 constexpr const char *kSigMaterial60 =
     "A0 1B 05 F0 00 80 1F 91 A1 83 00 D1 A2 43 01 D1 E4 83 01 91 E3 03 14 AA "
     "25 00 80 52";
-// 1.26.66.1 的同一个调用点：adrp 的目标页变了（F0 → 90），
-// 随后的 add 立即数也从 #0xE20 变成 #0x340。
-// 这段在 66.1 的 libminecraftpe.so 里唯一命中，VA=0x9D21B1C。
 constexpr const char *kSigMaterial66 =
     "C0 1B 05 90 00 80 0D 91 A1 83 00 D1 A2 43 01 D1 E4 83 01 91 E3 03 14 AA "
     "25 00 80 52";
-// 1.26.70.3 的同一个调用点：adrp 目标页 B0、add 立即数 #0x0b08。
-// 实测于 1.26.70.3 的 libminecraftpe.so（343574896 字节，md5 1269b534…），
-// 调用点 VA=0x900662C，24 字节全库出现 1 次。
 constexpr const char *kSigMaterial70 =
     "80 8C 05 B0 00 20 2C 91 A1 83 00 D1 A2 43 01 D1 E4 83 01 91 E3 03 14 AA "
     "25 00 80 52";
-// 1.26.70.3 的 RenderLevel 序言：帧布局与 66.1 完全不同
-// （66.1 的 kSigRender 在 70.3 里 0 命中，这正是日志里「一致 5/6」缺的那一项）。
-// 起点 VA=0xAD43EC4，24 字节全库唯一。
-// 佐证：0xAD43F34 ldr x8,[x19,#0x440] -> 0xAD43F44 ldr s9,[x8,#0x61c]，
-//       与 Renderer::player=0x440、Player 相机=0x61c 完全对应；
-//       前驱函数尾部 0xC7E… 同构序列 ldrb w0,[x0,#0x950]; ret 在 70.26 也成立。
 constexpr const char *kSigRender70 =
     "FF 83 07 D1 EE AB 00 FD ED B3 15 6D EB AB 16 6D E9 A3 17 6D "
     "FD FB 18 A9 FC CF 00 F9 FA 67 1A A9";
-// ── 1.26.70.26：同一代但编码又换了一整套，四个函数都要各自签名 ──
-// 实测于 1.26.70.26 的 libminecraftpe.so，以下四条在全库都只出现 1 次。
 constexpr const char *kSigMaterial7026 =
     "00 CE 05 F0 00 E0 29 91 A1 83 00 D1 A2 43 01 D1 E4 83 01 91 E3 03 14 AA "
     "25 00 80 52";
-// RenderLevel 起点 VA=0xC7E2118（sub sp,sp,#0x180 的帧布局）
 constexpr const char *kSigRender7026 =
     "EE 0F 16 FC ED 33 01 6D EB 2B 02 6D E9 23 03 6D FD 7B 04 A9 FC 6F 05 A9 "
     "FA 67 06 A9 F8 5F 07 A9 F6 57 08 A9 F4 4F 09 A9 FD 03 01 91 FF 03 06 D1 "
     "57 D0 3B D5";
-// TessBegin 起点 VA=0xBBDB324，由两个独立调用点的上下文指纹反查得到；
-// 被 bl 引用 62 次（70.3 的同名函数 61 次），参数搬运序列与 70.3 一致。
 constexpr const char *kSigBegin7026 =
     "FF 43 02 D1 FD 7B 04 A9 F9 2B 00 F9 F8 5F 06 A9 F6 57 07 A9 F4 4F 08 A9 "
     "FD 03 01 91 58 D0 3B D5 F6 03 04 2A";
-// TessVertex 起点 VA=0xBBDC098，由函数体内特征段反推
 constexpr const char *kSigVertex7026 =
     "FF C3 02 D1 EA 1B 00 FD E9 23 04 6D FD 7B 05 A9 FC 6F 06 A9 FA 67 07 A9 "
     "F8 5F 08 A9 F6 57 09 A9 F4 4F 0A A9 FD 43 01 91 5B D0 3B D5 68 17 40 F9 "
     "E8 17 00 F9";
 
-// ───────── 版本相关对象偏移 ─────────
-// libminecraftpe.so 的对象布局随版本变化，写死的常量会在新版本上失效。
-// 下面的 gOff* 是运行时选定值，由 initWorldOffsets() 按 so 文件大小赋值。
-//
-// 已实测（反汇编，非推测）：
-//   1.26.62.x / 1.26.66.1
-//     Renderer::player  0x430     Player 相机坐标  0x614
-//     Player rotation   0x238     Player world     0x1F0
-//   1.26.70.x（so 343574896 / 378259824）
-//     Renderer::player  0x440     Player 相机坐标  0x61C
-//     Player 字段整体 +8 -> rotation 0x240, world 0x1F8
-//   依据：70.3 的 RenderLevel VA=0xAD43EC4 里
-//     ldr x8,[x19,#0x440] 与 ldr s9,[x8,#0x61c]；
-//     tick 里 0x218→0x220、0x270→0x278 两处同步后移 8。
-// 渲染上下文偏移在 70.x 未变：BeginFrame 逐条一致。
 constexpr std::size_t kOffCtxTess = 0xB0;
 constexpr std::size_t kOffCtxColors = 0x30;
 
@@ -137,19 +102,12 @@ std::size_t gOffRotation = 0x238;
 std::size_t gOffWorld = 0x1F0;
 std::size_t gOffRendererPlayer = 0x430;
 std::size_t gOffCamera = 0x614;
-// 版本表命中后置位：代表对象偏移可以按版本直接确定。
-// 不用 so 文件大小探测 —— 本机上 maps 里拿不到 libminecraftpe.so 路径，
-// 探测返回 0 会误判成 62-66.x，在 70.x 上读错字段，renderer->player 拿不到，
-// 结果是 drawPanels 一次都不执行（日志里表现为「歌词=0.00ms 四边形=0」）。
 std::atomic<bool> gVersionKnown{false};
 std::atomic<bool> gVersionIs70{false};
 void initWorldOffsets();
 
-// ───────── 排版与动画参数 ─────────
 constexpr float kDist = 3.0f;        // 文字离相机的水平距离（格）
 constexpr float kLift = 0.42f;       // 相对视线抬高（格）：屏幕中部偏上
-// 字号固定：每像素对应多少格。任一字数下字形大小都一样，
-// 不再用「整行宽度 / 像素数」反算，否则字数越多字越小。
 constexpr float kPxSize = 0.0075f;
 constexpr float kMaxW = 5.2f;        // 单行最大宽度，超出的部分不画（避免铺满屏幕）
 constexpr float kThick = 0.012f;     // 每个像素盒子的厚度（格）
@@ -166,8 +124,6 @@ struct Vec3 {
 inline Vec3 add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3 sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline Vec3 scale(Vec3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
-// alpha 档位索引。全局化，生成时按档预分组、绘制时按档直取，
-// 避免「每个档位都扫一遍整张像素表」的 2N 次判断。
 inline int bandIndex(unsigned char a) {
   return (a < 160) ? 0 : 1;
 }
@@ -190,7 +146,6 @@ template <class T> inline T peek(void *base, std::size_t off) {
   return v;
 }
 
-// ───────── 游戏函数指针 ─────────
 using RenderFn = void (*)(void *, void *, void *);
 using TessBeginFn = void (*)(void *, void *, int, int, int);
 using TessColorFn = void (*)(void *, float, float, float, float);
@@ -201,16 +156,90 @@ using TickFn = void (*)(void *);
 TessBeginFn gTessBegin = nullptr;
 TessColorFn gTessColor = nullptr;
 TessVertexFn gTessVertex = nullptr;
+
+constexpr int kProbeBudgetPerFrame = 40000;
+std::atomic<int> gProbeTotal{0};
+std::atomic<int> gProbeNear{0};     // 距离 < 8 格
+std::atomic<int> gProbeVeryNear{0}; // 距离 < 3 格
+std::atomic<int> gProbeFar{0};      // 距离 > 24 格
+std::atomic<int> gProbeDirMin[6];
+std::atomic<bool> gProbeOn{false};
+std::atomic<float> gProbeCamX{0.0f};
+std::atomic<float> gProbeCamY{0.0f};
+std::atomic<float> gProbeCamZ{0.0f};
+thread_local bool tInOwnDraw = false;
+thread_local int tProbeBudget = 0;
+TessVertexFn gTessVertexOrig = nullptr;
+
+struct ProbeAcc {
+  int total = 0;
+  int near = 0;
+  int veryNear = 0;
+  int far = 0;
+  int dirMin[6] = {0, 0, 0, 0, 0, 0};
+};
+thread_local ProbeAcc tProbe;
+
+void tessVertexDetour(void *tess, float x, float y, float z) {
+  if (gProbeOn.load(std::memory_order_relaxed) && !tInOwnDraw) {
+    if (tProbeBudget > 0) {
+      --tProbeBudget;
+      const float cx = gProbeCamX.load(std::memory_order_relaxed);
+      const float cy = gProbeCamY.load(std::memory_order_relaxed);
+      const float cz = gProbeCamZ.load(std::memory_order_relaxed);
+      const float dx = x - cx;
+      const float dy = y - cy;
+      const float dz = z - cz;
+      const float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > 0.36f) {
+        const float dist = std::sqrt(d2);
+        ++tProbe.total;
+        if (dist < 8.0f) {
+          ++tProbe.near;
+        }
+        if (dist < 3.0f) {
+          ++tProbe.veryNear;
+        }
+        if (dist > 24.0f) {
+          ++tProbe.far;
+        }
+        const float ax = std::fabs(dx);
+        const float ay = std::fabs(dy);
+        const float az = std::fabs(dz);
+        int axis = 0;
+        float along = ax;
+        if (ay > along) {
+          axis = 1;
+          along = ay;
+        }
+        if (az > along) {
+          axis = 2;
+          along = az;
+        }
+        if (along > dist * 0.78f) {
+          const float s = (axis == 0) ? dx : ((axis == 1) ? dy : dz);
+          const int idx = axis * 2 + (s >= 0.0f ? 0 : 1);
+          const int cm = static_cast<int>(dist * 100.0f);
+          int &slot = tProbe.dirMin[idx];
+          if (slot == 0 || cm < slot) {
+            slot = cm;
+          }
+        }
+      }
+    }
+  }
+  if (gTessVertexOrig != nullptr) {
+    gTessVertexOrig(tess, x, y, z);
+  }
+}
+
 RenderMeshFn gRenderMesh = nullptr;
 RenderFn gOrigRender = nullptr;
 TickFn gOrigTick = nullptr;
-// InGamePlayScreen::render 的原始函数。
-// 它有 4 个参数（x0~x3），具体类型没确认，所以只做原样转发。
 using UiRenderFn = void (*)(void *, void *, void *, void *);
 UiRenderFn gOrigUiRender = nullptr;
 std::atomic<std::uint64_t> gUiRenderCalls{0};
 
-// ───────── 运行时状态 ─────────
 struct Pose {
   Vec3 position{};
   float pitch = 0.0f;
@@ -223,32 +252,14 @@ Pose gPose;
 std::atomic<std::uintptr_t> gPoseWorld{0};
 std::atomic<long long> gPoseTime{0};
 
-// 跟随模式总开关。默认开：世界内歌词离开视野就没意义了。
-// 上一帧提交的四边形数，探针用。只写不读锁，避免统计时碰面板队列。
 std::atomic<int> gLastQuads{0};
-// 上一轮实测的歌词耗时（毫秒），用于自适应降档。
-// 百帧机器每帧预算只有 8ms 左右，我们超过 1.2ms 就该让位。
 std::atomic<float> gLyricCostEma{0.0f};
-// 点阵重建次数。重建一次要重新光栅化整句并重排横条（约 200KB 分配），
-// 用于判断内存增长是不是我们造成的。
 std::atomic<int> gRebuildCount{0};
-// 跟随模式总开关。默认关闭：默认行为是「歌词挂在世界里不动」，
-// 跟随属于可选玩法，由模组设置里的开关显式打开。
 std::atomic<bool> gFollow{false};
-// 方向锁定（默认关）。仅在 gFollow 为真时有意义：
-// 跟随负责位置，本开关负责朝向不再随玩家头部转动。
+std::atomic<bool> gViewFollow{false};
+std::atomic<bool> gInertia{false};
 std::atomic<bool> gFaceLock{false};
-// 上下跟随：默认关。关掉时纵向完全不动，只做左右范围跟随。
-// 跳跃、上下楼梯、抬头低头都不会把字带上去或拉回来。
-// 超出视野自动拉回：默认关。
-//
-// 这个开关同时管水平与垂直（原来的「上下跟随」已合并进来）：
-//   开：水平与垂直都随玩家平移，超出视锥时用弹簧柔和拉回
-//   关：anchor 只在生成时算一次，之后只随玩家水平平移，
-//       纵向完全锁死，转头会把它转出屏幕
-//       —— 这就是「字固定在世界里」，不绕着你转。
 std::atomic<bool> gKeepInView{false};
-// 玩家对象地址：tick 钩子写入，渲染侧用来直接读 60fps 的姿态。
 std::atomic<void *> gPlayerAddr{nullptr};
 std::atomic<bool> gEnabled{false};
 std::atomic<bool> gReady{false};
@@ -257,7 +268,6 @@ std::atomic<int> gDiag{0};
 std::atomic<int> gFrame{0};
 void *gMaterialGroup = nullptr;
 
-// 材质
 struct HashedString {
   std::uint64_t hash = 0;
   std::string value;
@@ -276,70 +286,45 @@ using GetMaterialFn = MaterialPtr (*)(void *, const HashedString *);
 std::mutex gMatMutex;
 MaterialPtr gMaterial;
 std::atomic<long long> gMatRetryAt{0};
-// 歌词要不要被方块遮挡。true 时换成不测深度的 name_tag，穿墙可见。
 std::atomic<bool> gThroughWall{false};
-// 最后一次游戏 tick 的时刻（毫秒）。单机暂停时 NormalTick 会停，
-// UI 侧据此判断「玩家是不是正停在暂停界面」。
 std::atomic<long long> gLastTickMs{0};
-// 最后一次「确认在世界内渲染」的时刻。
-// 更新点在 renderHook 里通过 validPtr(renderer->player) 检查之后、
-// drawPanels 之前 —— 主菜单不调用 RenderLevel，即使调用也拿不到有效 player，
-// 所以这个时间戳只在真的渲染世界时推进。
-// 用途：worldLoaded() 的服务器兜底判据（替代原来会在主菜单误判的 tick 兜底）。
 std::atomic<long long> gLastWorldRenderMs{0};
 
-// 日志
 std::mutex gLogMutex;
 FILE *gLog = nullptr;
 
-// 待显示的文字（HudUi 每帧送进来）
 std::mutex gWantMutex;
 std::string gWantText;
 long long gWantStartMs = 0;
 long long gWantEndMs = 0;
 std::atomic<bool> gWantDirty{false};
 
-// 当前播放位置（已扣除歌词延迟），用于卡拉 OK 逐字高亮
 std::atomic<long long> gPlayPosMs{-1};
-// 自适应：跑动时把歌词推远
-// 自适应强度：0 = 关，1 = 最大（最多后移 4 格）。
-// 原来只有开关、固定后移 1.6 格，玩家反馈「几乎看不出来」。
 std::atomic<float> gAdaptive{0.0f};
-// 逐字显示：唱到第几个字就只画到第几个字。
-// 像素位置在生成时已按整句排好，所以后半句是「在原地冒出来」，
-// 不会因为字数变化而重排。
 std::atomic<bool> gRevealWords{false};
-// 逐字弹出（Q 弹）：字出现瞬间放大再收回。
 std::atomic<bool> gWordPop{false};
-// 逐字抖动：每个字小幅随机位移。
+std::atomic<bool> gGlow{false}; // 3D 字幕发光（外圈光晕）
+std::atomic<float> gGlowStrength{0.5f}; // 0..1 发光强度
+std::atomic<unsigned int> gTextColor{0xFFFFFFFFu}; // 3D 歌词颜色（ARGB），默认白
 std::atomic<bool> gWiggle{false};
-// 相邻字时间太近就合并成一批放出。
 std::atomic<bool> gMergeChars{false};
-// 每个字的开始时间（毫秒，音频时间轴）。来自增强型 LRC 的 
-// <offset,duration> 标签，和大面板逐字高亮用的是同一套数据。
-// 空表示这首歌词没有逐字时间，回退到按字数均分。
 std::mutex gCharTimeMutex;
 std::vector<long long> gCharStarts;
 std::atomic<float> gSpeed{0.0f};  // 玩家速度（格/秒）
 std::atomic<int> gDiagLyric{0};   // 卡拉 OK 诊断日志计数
 float gBuiltPx = 0.0f;            // 上次重建点阵时用的字号
 
-// 可运行时调整的排版参数（设置面板会改这些）
 struct Layout {
   float dist = kDist;      // 距离
   float lift = kLift;      // 高度
   float spreadH = 1.25f;   // 水平随机范围（格）—— 已被圆环范围取代，仅存档兼容
   float spreadV = 0.45f;   // 垂直随机范围（格）—— 同上
   float pxSize = kPxSize;  // 字号（每像素多少格）
-  // 屏幕圆环范围：半径单位 = 屏幕短边的一半。
-  // 整块歌词必须落在 [ringInner, ringOuter] 之间，且不出屏。
   float ringInner = 0.15f;
   float ringOuter = 1.30f;
 };
 std::mutex gLayoutMutex;
 Layout gLayout;
-// 圆环半径的无锁副本：渲染线程每帧都要读，抢 gLayoutMutex 会失败，
-// 失败时读到 0 会让整段环带修正被跳过（实测就是这样漏掉的）。
 std::atomic<float> gRingInner{0.15f};
 std::atomic<float> gRingOuter{1.30f};
 
@@ -349,11 +334,8 @@ long long nowMs() {
       .count();
 }
 
-// 正式版开关：true = 只保留启动链、错误与关键状态，
-// 屏蔽逐帧/逐句的诊断刷屏。排查问题时改成 false 可全部打开。
 constexpr bool kReleaseBuild = true;
 
-// 正式版下仍要落盘的日志前缀
 bool keepInRelease(const std::string &t) {
   static const char *kKeep[] = {
       "E ",                  // 错误
@@ -376,8 +358,6 @@ bool keepInRelease(const std::string &t) {
       "圆环自校验",          // 生成后按真实 anchor 反算的结果
       "每帧环带",            // 每 500ms 一行：渲染时的真实坐标
       "圆环定位",            // 每句一行：R / R内 / Xw / Yh / 方向
-                                 // 这是「算得对但画出来不对」的唯一线索，
-                                 // 不属于逐帧刷屏，正式版保留。
   };
   for (const char *k : kKeep) {
     if (t.rfind(k, 0) == 0) {
@@ -387,20 +367,29 @@ bool keepInRelease(const std::string &t) {
   return false;
 }
 
+// 正式版只落盘“低频启动/错误”诊断行；高频逐帧行仍然完全关闭，避免 FUSE 写入拖慢渲染。
+bool keepReleaseFile(const std::string &t) {
+  static const char *kKeep[] = {
+      "E ", "=== ", "符号:", "字体", "版本表", "自动推导",
+      "没有匹配的版本偏移表", "hook ", "材质", "材质组",
+      "世界内 3D 歌词", "渲染入口无效",
+  };
+  for (const char *k : kKeep) {
+    if (t.rfind(k, 0) == 0) return true;
+  }
+  return false;
+}
+
 void logLine(const std::string &text) {
-  // 正式版完全不写世界日志文件。
-  //
-  // 原因：这个函数会被渲染线程每帧调用（圆环定位/每帧环带/圆环自校验），
-  // 而原实现每次都是 fwrite + fflush 到 /sdcard —— FUSE 上一次刷盘
-  // 几十毫秒，还全程持有 gLogMutex。渲染线程一卡，主线程抢锁也跟着卡，
-  // 表现就是「面板间歇性死机」。
-  //
-  // 正式版只把 E 级错误送到 logcat，不刷盘、不写文件。
-  // 需要完整诊断时把 kReleaseBuild 改成 false 重编。
   if (kReleaseBuild) {
     if (text.size() > 1 && text[0] == 'E') {
       __android_log_print(ANDROID_LOG_ERROR, kTag, "%s", text.c_str());
     }
+    if (!keepReleaseFile(text)) return;
+    std::lock_guard<std::mutex> lock(gLogMutex);
+    if (gLog == nullptr) return;
+    std::fwrite(text.data(), 1, text.size(), gLog);
+    std::fflush(gLog);
     return;
   }
   if (!keepInRelease(text)) {
@@ -415,9 +404,6 @@ void logLine(const std::string &text) {
   std::fflush(gLog);
 }
 
-// 取 libminecraftpe.so 的文件大小。用途：区分对象布局。
-// 不走 stat：直接从 /proc/self/maps 拿路径，再 fopen 跳到末尾取长度，
-// 不需要额外头文件，也不会因为只读映射失败。
 std::size_t minecraftSoSize() {
   std::FILE *fm = std::fopen("/proc/self/maps", "r");
   if (fm == nullptr) {
@@ -450,15 +436,6 @@ std::size_t minecraftSoSize() {
   return sz > 0 ? static_cast<std::size_t>(sz) : 0;
 }
 
-// 选定当前版本的偏移表。只做一次，结果写日志。
-// 判定阈值取在两代 so 大小之间：66.1 是 342,231,392，
-// 70.3 是 343,574,896，70.26 是 378,259,824。
-// 三态推进：
-//   0 未定  -> 按 so 文件大小探测（老路径，兼容没有版本表的情况）
-//   1 已按探测定 -> 仍允许被版本表命中结果覆盖
-//   2 已按版本表定 -> 终态
-// 版本表能命中就说明机器码逐个对上了，比任何文件大小判据都硬，
-// 所以它有权推翻探测结果。
 void initWorldOffsets() {
   static std::atomic<int> sStage{0};
   const int stage = sStage.load(std::memory_order_relaxed);
@@ -502,14 +479,6 @@ void initWorldOffsets() {
   logLine(buf);
 }
 
-// 页是否已映射并在内存里。
-// mincore 对野指针绝大多数返回 ENOMEM，足够挡住误读，
-// 比直接解引用安全（后者是 SIGSEGV）。
-// 进程是否持有世界存档文件句柄。
-// 判据与 main.cpp 的 worldLoaded() 一致：
-//   路径里含 minecraftWorlds/，且含 /db/ 或 .ldb 或 MANIFEST 或 /CURRENT。
-// 用它替代 Player::world 偏移 —— 后者在 70.x 上无法静态确认，
-// 读错就永久不画（读到 0）或崩溃（野指针）。
 bool worldHandlesOpen() {
   DIR *dir = ::opendir("/proc/self/fd");
   if (dir == nullptr) {
@@ -543,10 +512,6 @@ bool worldHandlesOpen() {
   return found;
 }
 
-// 带缓存的世界门控。
-// 每帧遍历 /proc/self/fd 太贵：游戏进程常有上百个 fd，每个都要 readlink，
-// 实测吃掉 0.3~0.8ms，而「世界开着没开」在 200ms 内不可能变。
-// 只读门控也用它，不参与任何状态机，缓存不会引入时序问题。
 bool worldHandlesOpenCached() {
   static std::atomic<long long> sNextMs{0};
   static std::atomic<bool> sValue{false};
@@ -582,10 +547,6 @@ bool pageMapped(const void *p) {
 
 std::atomic<bool> gRotResolved{false};
 
-// 日志路径提示与延迟重开。
-// enable() 可能在 load() 之前被调用，那时数据目录还是空字符串，
-// 首次 fopen 必然失败；而 startWorldMesh 末尾会置 gReady，之后不再重入。
-// 所以在绘制/tick 回调里补一次「若还没打开就再开一次」。
 std::string gLogPathHint;
 
 void ensureLogOpen() {
@@ -610,12 +571,6 @@ void ensureLogOpen() {
   logLine(std::string("=== 日志已重开 ===\n路径=") + gLogPathHint + "\n");
 }
 
-// 运行时确定 Player::rotation 指针字段的偏移。
-//
-// 70.x 上这个值没有静态证据：0x240 那条指令实际是 PairIP 的
-// 0xDEADC0DE 陷阱，不是字段访问。所以只能实测。
-// 判定依据：解引用后前两个 float 是俯仰角与偏航角，
-//   俯仰被游戏夹在 ±90 以内，偏航一般不超过 ±720。
 std::size_t detectRotationOffset(void *player) {
   static const std::size_t kCands[] = {0x238, 0x240, 0x248, 0x230,
                                        0x250, 0x258, 0x228, 0x260};
@@ -658,7 +613,6 @@ std::string hexPtr(const void *p) {
   return std::string(buf);
 }
 
-// ───────── 材质解析 ─────────
 void resolveMaterial() {
   if (gMaterial) {
     return;
@@ -679,15 +633,11 @@ void resolveMaterial() {
     return;
   }
   auto fn = reinterpret_cast<GetMaterialFn>(table[2]);
-  // 顺序决定用哪个材质：带 _depth_tested 的会被方块正确遮挡，
-  // 不带的那份不测深度，永远画在景物前面。
   static const char *kDepthFirst[] = {"name_tag_depth_tested", "name_tag",
                                       "selection_box"};
   static const char *kThroughFirst[] = {"name_tag", "name_tag_depth_tested",
                                         "selection_box"};
   const char **names = gThroughWall.load() ? kThroughFirst : kDepthFirst;
-  // names 现在是「指向两个静态数组之一的指针」，不能再做范围 for，
-  // 改成按下标遍历，三个候选都试一遍。
   for (int ni = 0; ni < 3; ++ni) {
     HashedString key(names[ni]);
     MaterialPtr m = fn(gMaterialGroup, &key);
@@ -701,18 +651,15 @@ void resolveMaterial() {
   gMatRetryAt.store(nowMs() + 1000, std::memory_order_relaxed);
 }
 
-// ───────── 字体 → 点阵 ─────────
 std::vector<unsigned char> gFontData;
 stbtt_fontinfo gFont{};
 bool gFontReady = false;
+std::atomic<int> gFontRequestSeq{0};
 
 bool loadFont() {
   if (gFontReady) {
     return true;
   }
-  // 字体来源解耦：玩家字体 → 内置 → 系统，逐个打分。
-  // 只认「12 个探针字命中 >=10」，拿不到就不画字，
-  // 绝不拿 .notdef 画一屏空心方框（玩家截图里那排 □ 就是它）。
   std::string userFile;
   const musicmod::FontMode mode = musicmod::currentFontMode(userFile);
   musicmod::PickedFont pick;
@@ -736,14 +683,10 @@ bool loadFont() {
 }
 
 
-// 一个「横条」：同一字符内、同一像素行上连续的一段像素。
-// 合成一条以后只提交一个四边形，而不是每个像素一个立方体。
 struct PixelRun {
   float x0 = 0.0f;    // 左端点（世界单位，与 Pixel::x 同尺度）
   float x1 = 0.0f;    // 右端点
   float y = 0.0f;     // 该行的中心（竖直合并后 = 最后合并进来的那一行）
-  // 这条横条实际覆盖的 y 区间。竖直合并会把同字、同 x 范围、
-  // 上下相邻的多行合成一条，区间随之变高；不合并时就是 y 加减半个像素格。
   float yLow = 0.0f;
   float yHigh = 0.0f;
   int charIdx = 0;
@@ -753,13 +696,9 @@ struct Pixel {
   float x = 0;
   float y = 0;
   int charIdx = 0;  // 属于第几个字符，卡拉 OK 逐字高亮用
-  // 字形覆盖度 0..255。stb_truetype 光栅化出来本来就是这张 8 位灰度图，
-  // 原来只用阈值二值化，等于把抗锯齿信息整个扔掉，
-  // 每个像素画成实心方块，边缘必然是台阶。
   unsigned char a = 255;
 };
 
-// UTF-8 → 码点序列
 std::vector<unsigned int> utf8ToCps(const std::string &text) {
   std::vector<unsigned int> cps;
   for (std::size_t i = 0; i < text.size();) {
@@ -790,9 +729,6 @@ std::vector<unsigned int> utf8ToCps(const std::string &text) {
   return cps;
 }
 
-// 把码点切成「词」：中文每字一词，连续 ASCII 字母/数字算一个词。
-// out 里存每个码点所属的词序号，返回词总数。
-// 空格不单独成词，挂在前一个词上，避免「一个空格占掉一个显示单位」。
 int wordIndexOfCps(const std::vector<unsigned int> &cps,
                    std::vector<int> &out) {
   out.clear();
@@ -818,13 +754,18 @@ int wordIndexOfCps(const std::vector<unsigned int> &cps,
   return (word < 0) ? 0 : (word + 1);
 }
 
-// 一行文字 → 点阵（相对文字中心的偏移，单位格）
-// 某个 3D 距离下，屏幕水平方向还能容纳多宽的文字（世界单位）。
-// 水平视野按 70 度估算，0.92 留边距，避免字贴着屏幕边缘。
-// 用于「放不下就换行」的每行宽度上限。
 float maxWidthFromDist(float dist) {
   const float d = (dist > 0.1f) ? dist : 0.1f;
   return 2.0f * d * 0.7002f * 0.92f;
+}
+
+// 点阵分辨率跟随字号的“屏幕像素需求”走：默认字号用 34px 栅格，
+// 字号越高栅格越大（上限 96px），避免大字只是把 34px 点阵放大成方块。
+// 世界尺寸通过 stepPerPx 同步缩小，显示大小不变；只增加边缘像素密度。
+float rasterForPx(float pxSize) {
+  const float px = (pxSize > 0.0001f) ? pxSize : kPxSize;
+  const float r = 34.0f * (px / kPxSize);
+  return std::max(34.0f, std::min(96.0f, r));
 }
 
 bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
@@ -832,20 +773,11 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
   if (!loadFont() || text.empty()) {
     return false;
   }
-  // 原来固定 30：一个中文字只光栅化到 30 像素高，再二值化成方块，
-  // 笔画细节基本丢光，看着就是一团糊。
-  // 提到 44 后笔画能分得开；配合下面把 stepPerPx 同比折回，
-  // 字在世界的总大小保持不变，只是格子变细。
-  // 44 太密：一句中文歌词光栅化后 4000+ 个像素，乘 6 个顶点就是 2.8 万，
-  // 跟随模式下字又永远铺在屏幕中央，填充率和顶点数同时拉满，直接拖慢游戏。
-  // 降到 34：面积比 0.60，点数降约 40%。步长会自动同比折回，
-  // 字在世界里的实际大小不变，只是格子里少几个像素。
-  constexpr float kRasterSize = 34.0f;
   constexpr float kLegacyRaster = 30.0f;
-  const float size = kRasterSize;
+  const float raster = rasterForPx(pxSize);
+  const float size = raster;
   const float scale = stbtt_ScaleForPixelHeight(&gFont, size);
   const std::vector<unsigned int> cps = utf8ToCps(text);
-  // 逐词显示：先把码点归成词。词序号贯穿所有行，换行不重排。
   std::vector<int> wordOf;
   const int wordCount = wordIndexOfCps(cps, wordOf);
 
@@ -859,11 +791,8 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     stbtt_GetCodepointHMetrics(&gFont, static_cast<int>(cp), &a, &lsb);
     adv.push_back(a * scale);
   }
-  // 光栅化像素变多，每像素对应的世界尺寸要同比缩小，
-  // 否则整行字会被放大 kRasterSize/kLegacyRaster 倍。
   const float stepPerPx = ((pxSize > 0.0001f) ? pxSize : kPxSize) *
-                          (kLegacyRaster / kRasterSize);
-  // 每行允许的最大像素宽度。maxWidthUnits<=0 时退回旧上限。
+                          (kLegacyRaster / raster);
   int maxPx = 0;
   if (maxWidthUnits > 0.01f) {
     maxPx = static_cast<int>(maxWidthUnits / stepPerPx);
@@ -875,7 +804,6 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     maxPx = 8;
   }
 
-  // 分行：按词累加宽度，放不下就换到下一行。
   std::vector<int> lineBegin;
   lineBegin.push_back(0);
   {
@@ -890,8 +818,6 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
         wordW += adv[static_cast<std::size_t>(b2)];
         ++b2;
       }
-      // 行首不换行：单词本身比整行还宽时强制放在本行，
-      // 否则会无限换行、行行只有一个词。
       if (lineW > 0.0f && (lineW + wordW) > static_cast<float>(maxPx)) {
         lineBegin.push_back(a2);
         lineW = 0.0f;
@@ -901,11 +827,9 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     }
   }
   const int lineCount = static_cast<int>(lineBegin.size());
-  // 行距略大于字高，两行之间不至于粘连。
   const float lineStepPx = lineH * 1.10f;
 
   out.clear();
-  // 预留一个上界，避免长句逐行 push 时反复扩容（扩容会整块拷贝）。
   out.reserve(static_cast<std::size_t>(maxPx) *
               static_cast<std::size_t>(lineH) *
               static_cast<std::size_t>(lineCount) / 6 +
@@ -1039,6 +963,8 @@ std::atomic<int> gScreenH{1080};
 // 纵向 FOV 假设 70 度（游戏默认）；横向按宽高比推。
 constexpr float kVFovHalfDeg = 35.0f;
 
+constexpr int kGlowLayers = 5;
+
 float hHalfDegNow() {
   const int w = gScreenW.load(std::memory_order_relaxed);
   const int h = gScreenH.load(std::memory_order_relaxed);
@@ -1144,6 +1070,13 @@ struct Panel {
   // 按 12 度算长句会在弹簧边界处被裁出屏幕。
   float halfWWorld = 0.0f;
   float halfHWorld = 0.0f;
+  // 随视角转动：上一帧相机 yaw/pitch（度）；生成时视为有效。
+  float viewLastYawDeg = 0.0f;
+  float viewLastPitchDeg = 0.0f;
+  bool viewValid = false;
+  // 视觉惯性：绘制用的平滑锚点。物理 anchor 仍由跟随/拉回逻辑管理，
+  // drawAnchor 用一阶低通追它，镜头/玩家移动时产生轻微拖尾。
+  Vec3 drawAnchor{};
   // 生成那一刻的相机 yaw / pitch（度）。
   // 「3D歌词跟随玩家」关掉后，绘制侧用它们构造 billboard，
   // 字就固定成世界里的牌子，不再每帧转向玩家。
@@ -1156,7 +1089,150 @@ struct Panel {
   // 炸散是逐像素的，用合并后的横条会变成条状碎片，粗糙 5~6 倍。
   // 消失只持续 kExitMs（620ms），这期间顶点数临时回到约 1.6 万/句。
   std::vector<PixelRun> byBandFine[2];
+  // 柔光扩散：按字形距离场生成的 5 层轮廓，逐层叠加成连续衰减的光晕。
+  // 不再按像素块外扩，避免近看能数出方块粒子。
+  std::vector<PixelRun> glowRuns[kGlowLayers];
 };
+
+// 用字形距离场生成柔光轮廓。每个词单独计算（受逐字弹出/揭示控制），
+// 以像素格为单位做两遍倒角距离变换，再按阈值切成 5 层由外到内叠加。
+// 这样光晕边界沿字形平滑衰减，不再是逐像素方块向外扩。
+void buildGlowRuns(Panel &p) {
+  for (int l = 0; l < kGlowLayers; ++l) {
+    p.glowRuns[l].clear();
+  }
+  if (p.pixels.empty() || p.charCount <= 0 || !(p.step > 1e-5f)) {
+    return;
+  }
+  const float step = p.step;
+  constexpr int kPad = 8;
+  static const float kThresh[kGlowLayers] = {0.10f, 0.19f, 0.30f, 0.44f, 0.62f};
+  constexpr float kSigma = 3.4f;
+  float radius[kGlowLayers];
+  for (int l = 0; l < kGlowLayers; ++l) {
+    radius[l] = kSigma * std::sqrt(-2.0f * std::log(kThresh[l]));
+  }
+  std::vector<std::vector<const Pixel *>> groups(
+      static_cast<std::size_t>(p.charCount));
+  for (const Pixel &px : p.pixels) {
+    int ci = px.charIdx;
+    if (ci < 0) ci = 0;
+    if (ci >= p.charCount) ci = p.charCount - 1;
+    groups[static_cast<std::size_t>(ci)].push_back(&px);
+  }
+  constexpr float kInf = 1.0e9f;
+  constexpr float kDiag = 1.41421356f;
+  struct Active {
+    float x0 = 0.0f;
+    float x1 = 0.0f;
+    std::size_t idx = 0;
+  };
+  for (int ci = 0; ci < p.charCount; ++ci) {
+    const auto &g = groups[static_cast<std::size_t>(ci)];
+    if (g.empty()) continue;
+    float minX = g[0]->x, maxX = g[0]->x;
+    float minY = g[0]->y, maxY = g[0]->y;
+    for (const Pixel *px : g) {
+      minX = std::min(minX, px->x);
+      maxX = std::max(maxX, px->x);
+      minY = std::min(minY, px->y);
+      maxY = std::max(maxY, px->y);
+    }
+    const int gw = static_cast<int>(std::lround((maxX - minX) / step)) + 1;
+    const int gh = static_cast<int>(std::lround((maxY - minY) / step)) + 1;
+    if (gw <= 0 || gh <= 0 || gw > 128 || gh > 128) continue;
+    const int W = gw + 2 * kPad;
+    const int H = gh + 2 * kPad;
+    std::vector<float> dist(static_cast<std::size_t>(W) *
+                                static_cast<std::size_t>(H),
+                            kInf);
+    for (const Pixel *px : g) {
+      const int ix =
+          static_cast<int>(std::lround((px->x - minX) / step)) + kPad;
+      const int iy =
+          static_cast<int>(std::lround((px->y - minY) / step)) + kPad;
+      if (ix >= 0 && ix < W && iy >= 0 && iy < H) {
+        dist[static_cast<std::size_t>(iy) * W + ix] = 0.0f;
+      }
+    }
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < W; ++x) {
+        const std::size_t i = static_cast<std::size_t>(y) * W + x;
+        float d = dist[i];
+        if (x > 0) d = std::min(d, dist[i - 1] + 1.0f);
+        if (y > 0) {
+          d = std::min(d, dist[i - W] + 1.0f);
+          if (x > 0) d = std::min(d, dist[i - W - 1] + kDiag);
+          if (x + 1 < W) d = std::min(d, dist[i - W + 1] + kDiag);
+        }
+        dist[i] = d;
+      }
+    }
+    for (int y = H - 1; y >= 0; --y) {
+      for (int x = W - 1; x >= 0; --x) {
+        const std::size_t i = static_cast<std::size_t>(y) * W + x;
+        float d = dist[i];
+        if (x + 1 < W) d = std::min(d, dist[i + 1] + 1.0f);
+        if (y + 1 < H) {
+          d = std::min(d, dist[i + W] + 1.0f);
+          if (x > 0) d = std::min(d, dist[i + W - 1] + kDiag);
+          if (x + 1 < W) d = std::min(d, dist[i + W + 1] + kDiag);
+        }
+        dist[i] = d;
+      }
+    }
+    const float ox = minX - static_cast<float>(kPad) * step;
+    const float oy = minY - static_cast<float>(kPad) * step;
+    const float half = step * 0.675f;
+    for (int l = 0; l < kGlowLayers; ++l) {
+      const float rad = radius[l];
+      auto &out = p.glowRuns[l];
+      std::vector<Active> prev;
+      for (int y = 0; y < H; ++y) {
+        std::vector<Active> cur;
+        int x = 0;
+        while (x < W) {
+          while (x < W && dist[static_cast<std::size_t>(y) * W + x] > rad) {
+            ++x;
+          }
+          if (x >= W) break;
+          const int x0 = x;
+          while (x < W && dist[static_cast<std::size_t>(y) * W + x] <= rad) {
+            ++x;
+          }
+          const int x1 = x - 1;
+          const float wx0 = ox + static_cast<float>(x0) * step;
+          const float wx1 = ox + static_cast<float>(x1) * step;
+          const float wy = oy + static_cast<float>(y) * step;
+          bool merged = false;
+          for (const Active &a : prev) {
+            if (std::fabs(a.x0 - wx0) < step * 0.05f &&
+                std::fabs(a.x1 - wx1) < step * 0.05f) {
+              PixelRun &r = out[a.idx];
+              r.yHigh = wy + half;
+              r.y = wy;
+              cur.push_back({a.x0, a.x1, a.idx});
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            PixelRun r;
+            r.x0 = wx0;
+            r.x1 = wx1;
+            r.y = wy;
+            r.yLow = wy - half;
+            r.yHigh = wy + half;
+            r.charIdx = ci;
+            out.push_back(r);
+            cur.push_back({wx0, wx1, out.size() - 1});
+          }
+        }
+        prev.swap(cur);
+      }
+    }
+  }
+}
 
 // 把像素按 alpha 档分组，再把同字同行的连续像素合并成横条。
 // 生成与重建都要调一次（p.step 必须已经就位）。
@@ -1265,6 +1341,7 @@ void splitBands(Panel &p) {
       fine.push_back(r);
     }
   }
+  buildGlowRuns(p);
 }
 
 std::mutex gPanelMutex;
@@ -2221,6 +2298,11 @@ void spawnPanel(const std::string &text, const Vec3 &cam, const Vec3 &fwd,
       p.spreadAngle = 0.0f;
     }
   }
+  p.viewLastYawDeg = std::atan2(-fwd.x, fwd.z) * 57.2957795f;
+  p.viewLastPitchDeg =
+      std::asin(std::max(-1.0f, std::min(1.0f, -fwd.y))) * 57.2957795f;
+  p.viewValid = true;
+  p.drawAnchor = p.anchor;
   gPanels.push_back(std::move(p));
   while (static_cast<int>(gPanels.size()) > kMaxPanels) {
     gPanels.pop_front();
@@ -2325,6 +2407,19 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     return;
   }
 
+  // UI 改了 3D 字体选择：在渲染线程清字体缓存并强制重建点阵，
+  // 避免 UI 线程直接碰 stbtt 状态造成竞态。
+  {
+    static int sAppliedFontSeq = 0;
+    const int seq = gFontRequestSeq.load(std::memory_order_relaxed);
+    if (seq != sAppliedFontSeq) {
+      sAppliedFontSeq = seq;
+      gFontReady = false;
+      gFontData.clear();
+      gBuiltPx = -1.0f;
+    }
+  }
+
   // 世界门控：真的在世界里才画
   ensureLogOpen();
   const long long tickTime = gPoseTime.load(std::memory_order_relaxed);
@@ -2363,6 +2458,11 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
   // 注意：rp + 0x614 直接就是相机坐标（3 个 float），不是指针。
   // 之前多解了一层，把 float 位模式当地址用，直接 SIGSEGV。
   const Vec3 cam = peek<Vec3>(cam3, gOffCamera);
+  // 空间探针：每帧缓存相机位置，顶点回调里用它算距离。
+  // 这里与 3D 歌词共用同一份相机坐标，不额外读结构体。
+  gProbeCamX.store(cam.x, std::memory_order_relaxed);
+  gProbeCamY.store(cam.y, std::memory_order_relaxed);
+  gProbeCamZ.store(cam.z, std::memory_order_relaxed);
   if (!std::isfinite(cam.x) || !std::isfinite(cam.y) || !std::isfinite(cam.z)) {
     if (gDiag.load() < 5 && gDiag.fetch_add(1) < 5) {
       logLine("E 相机值非法\n");
@@ -2537,7 +2637,11 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     constexpr float kVHalfDeg = 35.0f;
     // 「3D歌词跟随玩家」开关。关掉时位置完全不动，
     // 字就留在世界坐标上，等于「放在那里」。
-    const bool followOn = gFollow.load(std::memory_order_relaxed);
+    const bool viewFollowOn = gViewFollow.load(std::memory_order_relaxed);
+    const bool inertiaOn = gInertia.load(std::memory_order_relaxed);
+    // 随视角转动是一种”锁定在视野里“的跟随；开启它隐式需要位置跟随，
+    // 否则玩家走动后字会被落在原地。
+    const bool followOn = gFollow.load(std::memory_order_relaxed) || viewFollowOn;
     // 垂直与水平统一由「超出拉回」控制（上下跟随开关已合并进来）。
     const bool keepInView = gKeepInView.load(std::memory_order_relaxed);
     for (auto &p : gPanels) {
@@ -2556,16 +2660,25 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
         p.eyeValid = false;
         p.vYaw = 0.0f;
         p.vPitch = 0.0f;
+        p.viewLastYawDeg = pose.yaw;
+        p.viewLastPitchDeg = pose.pitch;
+        p.viewValid = true;
+        p.drawAnchor = p.anchor;
         continue;
       }
+      bool snapVisual = clockReset;
       if (clockReset) {
         p.vYaw = 0.0f;
         p.vPitch = 0.0f;
+        p.viewLastYawDeg = pose.yaw;
+        p.viewLastPitchDeg = pose.pitch;
+        p.viewValid = true;
       }
       // 1) 平移跟随
       if (!p.eyeValid) {
         p.lastEye = cam;
         p.eyeValid = true;
+        snapVisual = true;
       }
       // 传送前先保存「相机相对方位」，否则下面会把方位丢掉：
       // 只跳过一帧的话 anchor 留在旧世界，rel 变成几十格，
@@ -2587,6 +2700,7 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
       } else {
         // 传送：保留原相机相对偏移重投影，并清掉弹簧动量。
         // 纵向同样三轴一起重投影，否则传送后高度会残留旧值。
+        snapVisual = true;
         if (mag2(oldRel) > 1e-6f) {
           p.anchor = Vec3{cam.x + oldRel.x,
                           cam.y + oldRel.y,
@@ -2596,6 +2710,38 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
         }
         p.vYaw = 0.0f;
         p.vPitch = 0.0f;
+      }
+      // 1.5) 随视角转动而移动：把相机本帧的 yaw/pitch 增量同步到锚点，
+      //      让歌词保持在相同的视线方位。关闭时只更新 last，避免下次开启跳变。
+      if (viewFollowOn && !clockReset) {
+        if (!p.viewValid) {
+          p.viewLastYawDeg = pose.yaw;
+          p.viewLastPitchDeg = pose.pitch;
+          p.viewValid = true;
+        } else {
+          float dYaw = pose.yaw - p.viewLastYawDeg;
+          while (dYaw > 180.0f) dYaw -= 360.0f;
+          while (dYaw < -180.0f) dYaw += 360.0f;
+          const float dPitch = pose.pitch - p.viewLastPitchDeg;
+          if (std::fabs(dYaw) > 1e-4f || std::fabs(dPitch) > 1e-4f) {
+            Vec3 rv = sub(p.anchor, cam);
+            const float rl = std::sqrt(rv.x * rv.x + rv.y * rv.y + rv.z * rv.z);
+            if (rl > 1e-3f) {
+              const float cy = std::atan2(-rv.x, rv.z) + dYaw * kPi2Eq;
+              const float cp0 = std::asin(std::max(-1.0f, std::min(1.0f, -rv.y / rl)));
+              const float cp = std::max(-1.5533f, std::min(1.5533f, cp0 + dPitch * kPi2Eq));
+              p.anchor = Vec3{cam.x - std::sin(cy) * std::cos(cp) * rl,
+                              cam.y - std::sin(cp) * rl,
+                              cam.z + std::cos(cy) * std::cos(cp) * rl};
+            }
+          }
+          p.viewLastYawDeg = pose.yaw;
+          p.viewLastPitchDeg = pose.pitch;
+        }
+      } else if (!viewFollowOn) {
+        p.viewLastYawDeg = pose.yaw;
+        p.viewLastPitchDeg = pose.pitch;
+        p.viewValid = true;
       }
       // 2) 距离滑移
       Vec3 rel = sub(p.anchor, cam);
@@ -2831,6 +2977,18 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
       p.anchor = Vec3{cam.x - std::sin(yr) * std::cos(pr) * len,
                       cam.y - std::sin(pr) * len,
                       cam.z + std::cos(yr) * std::cos(pr) * len};
+      // 视觉惯性：绘制位置用一阶低通追物理锚点。关闭时直接对齐。
+      if (inertiaOn && !snapVisual && dtFrame > 0.0f) {
+        const float k = 1.0f - std::exp(-dtFrame / 0.12f);
+        const Vec3 d = sub(p.anchor, p.drawAnchor);
+        if (mag2(d) > 256.0f) {
+          p.drawAnchor = p.anchor;
+        } else {
+          p.drawAnchor = add(p.drawAnchor, scale(d, k));
+        }
+      } else {
+        p.drawAnchor = p.anchor;
+      }
     }
   }
   if (std::fabs(livePx - gBuiltPx) > 1e-6f) {
@@ -3055,6 +3213,9 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
   // 代价只是字形边缘不再有多级灰阶，变硬一点。
   // 手机 GPU 对半透明最敏感，这里必须让位给帧率。
   static const float kCoverAlpha[2] = {0.60f, 1.0f};
+  // 5 层柔光逐层叠加，由外到内每层透明度渐增；总和约 0.36，
+  // 再乘发光强度系数。叠加后形成连续衰减的光晕。
+  static const float kGlowAlpha[kGlowLayers] = {0.040f, 0.050f, 0.065f, 0.080f, 0.105f};
   std::size_t submittedQuads = 0;
   alignas(8) char tex[0x58]{};
 
@@ -3068,7 +3229,7 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     // 看不见就不提交：省下的就是整块面板的全部顶点。
     // 阈值取 78 度半角、24 格，留足余量，斜着看也不会突然消失。
     {
-      const Vec3 toP = sub(p.anchor, cam);
+      const Vec3 toP = sub(p.drawAnchor, cam);
       const float dd = toP.x * toP.x + toP.y * toP.y + toP.z * toP.z;
       if (dd > 24.0f * 24.0f) {
         continue;
@@ -3101,7 +3262,8 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     // 原来这里多与了一个 gKeepInView：只开跟随不开拉回时字不转向，
     // 玩家绕到侧面看到的是薄片。跟随的语义就是「字跟着人走」，
     // 朝向属于跟随的一部分，不该由拉回决定。
-    const bool faceFollowOn = gFollow.load(std::memory_order_relaxed);
+    const bool faceFollowOn = gFollow.load(std::memory_order_relaxed) ||
+        gViewFollow.load(std::memory_order_relaxed);
     // 方向锁定：开启后朝向固定在生成那一刻，不再随玩家转头。
     //
     // 关键点：锁定时 pitch 必须强制 0。
@@ -3132,7 +3294,7 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     // 跟随模式：锚点每帧已按当前 liveDist 重建，这里不能再叠位移，
     // 否则距离滑块会被算两遍，字会飞出去。
     const float distDelta = p.follow ? 0.0f : (liveDist - p.builtDist);
-    Vec3 anchor = add(p.anchor, scale(p.normal, distDelta));
+    Vec3 anchor = add(p.drawAnchor, scale(p.normal, distDelta));
     anchor = add(anchor, scale(Vec3{0.0f, 1.0f, 0.0f}, it.lift));
     // 逐字模式：这个字还没唱到就不画。
     const int sungChars = it.sungChars;
@@ -3218,58 +3380,90 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     // 顶到高水位并反复扩容，连游戏自身渲染都被拖慢。
     const bool faceLockedNow = gFaceLock.load(std::memory_order_relaxed);
     const bool frontOnly = !faceLockedNow;
-    std::size_t bandQuads[2] = {};
-    for (int band = 0; band < 2; ++band) {
-      // 消失阶段换成逐像素，颗粒才细。
-      const std::vector<PixelRun> &cntRuns =
-          it.fine ? p.byBandFine[band] : p.byBand[band];
-      for (const PixelRun &r : cntRuns) {
+    const bool glowOn = gGlow.load(std::memory_order_relaxed);
+    // glowOn 时先画 5 层按字形距离场生成的柔光轮廓（逐层叠加），再画正常两档。
+    // 代价高时先减柔光层（装饰）而不是抽文字细节：
+    // 之前一超 0.6ms 就把文字 band 0（边缘覆盖率档）跳过 → 开光后字变糊、能看出像素。
+    int glowLayers = 0;
+    if (glowOn) {
+      const float costNow = gLyricCostEma.load(std::memory_order_relaxed);
+      glowLayers = kGlowLayers;
+      if (costNow > 0.6f) glowLayers = 4;
+      if (costNow > 1.2f) glowLayers = 3;
+      if (costNow > 2.0f) glowLayers = 2;
+      if (costNow > 3.0f) glowLayers = 1;
+    }
+    const int glowBase = kGlowLayers - glowLayers;
+    const int passCount = glowOn ? (glowLayers + 1) : 1;
+    for (int pass = 0; pass < passCount; ++pass) {
+    const bool glowPass = glowOn && pass < glowLayers;
+    const int glowIdx = glowBase + pass;
+    const int bandEnd = glowPass ? 1 : 2;
+    for (int band = 0; band < bandEnd; ++band) {
+      const std::vector<PixelRun> *runsPtr =
+          glowPass ? &p.glowRuns[glowIdx]
+                   : (it.fine ? &p.byBandFine[band] : &p.byBand[band]);
+      const std::vector<PixelRun> &runs = *runsPtr;
+      std::size_t eligible = 0;
+      for (const PixelRun &r : runs) {
         if (sungChars >= 0 && r.charIdx >= sungChars) {
           continue;
         }
-        bandQuads[band] += 1;
+        ++eligible;
       }
-    }
-    for (int band = 0; band < 2; ++band) {
-      if (bandQuads[band] == 0) {
+      if (eligible == 0) {
         continue;
       }
       // 自适应降档：耗时已经超过预算就丢掉低覆盖度档（band 0），
       // 只画主体。字边缘会硬一点，但帧率回得来。
       // 阈值 0.6ms：百帧机器每帧预算 8ms，我们超过 7.5% 就该让位。
-      // 只画主体档，少一次 TessBegin + RenderMesh。
-      if (band == 0 && gLyricCostEma.load(std::memory_order_relaxed) > 0.6f) {
+      // 只跳过普通文字的低覆盖度档；柔光层必须稳定存在，
+      // 否则性能计时一超阈值整层光晕就会消失，看起来是间歇性熄灭。
+      // 开了发光时不跳过文字 band 0（用户要求：开发光也要和不开一样清晰）。
+      if (!glowPass && band == 0 && !glowOn &&
+          gLyricCostEma.load(std::memory_order_relaxed) > 0.6f) {
         continue;
       }
       // 面板整体的淡入/炸散透明度要乘进每一档
-      const float bandAlpha = kCoverAlpha[band] * it.alpha;
+      const float gsNow = gGlowStrength.load(std::memory_order_relaxed);
+      const float bandAlpha =
+          glowPass ? (it.alpha * kGlowAlpha[glowIdx] *
+                      (0.55f + 0.85f * gsNow))
+                   : (kCoverAlpha[band] * it.alpha);
       if (bandAlpha <= 0.012f) {
         continue;
       }
       // 顶点预算：条数超过上限就按 stride 抽样，单帧顶点数有硬上限。
-      // 正常 24 字句约 1836 条，不会触发；只在异常大面板时保护帧率。
+      // 柔光轮廓比文字像素条多，给 1600；文字仍是 700。
+      // 高字号时点阵更细（6.2.0 rasterForPx），预算按分辨率同比放宽，
+      // 否则会用 stride 抽样把刚提升的字形细节又抽掉。
       // 注意：TessBegin 声明的顶点数必须与实际提交完全一致，否则越界。
-      constexpr std::size_t kQuadBudget = 700;
+      // 散去（炸散）用逐像素细档（byBandFine），条数比合并档多很多；
+      // 还按 700 预算就会被 stride 抽成「大像素」，所以细档单独给高预算。
+      const float budgetBase = glowPass ? 1600.0f : (it.fine ? 2600.0f : 700.0f);
+      const std::size_t kQuadBudget = static_cast<std::size_t>(
+          budgetBase * rasterForPx(livePx) / 34.0f);
       int stride = 1;
-      if (bandQuads[band] > kQuadBudget) {
-        stride = static_cast<int>((bandQuads[band] + kQuadBudget - 1) /
+      if (eligible > kQuadBudget) {
+        stride = static_cast<int>((eligible + kQuadBudget - 1) /
                                   kQuadBudget);
       }
       const std::size_t submitQuads =
-          (bandQuads[band] + static_cast<std::size_t>(stride) - 1) /
+          (eligible + static_cast<std::size_t>(stride) - 1) /
           static_cast<std::size_t>(stride);
       gTessBegin(tess, nullptr, 1,
                  static_cast<int>(submitQuads) * 4 * (frontOnly ? 1 : 2),
                  0);
-      gTessColor(tess, 1.0f, 1.0f, 1.0f, bandAlpha);
-      const std::vector<PixelRun> &runs =
-          it.fine ? p.byBandFine[band] : p.byBand[band];
+      const unsigned int tc = gTextColor.load(std::memory_order_relaxed);
+      gTessColor(tess, ((tc >> 16) & 0xFF) / 255.0f,
+                 ((tc >> 8) & 0xFF) / 255.0f,
+                 (tc & 0xFF) / 255.0f, bandAlpha);
       std::size_t emitIdx = 0;
       for (const PixelRun &r : runs) {
         if (sungChars >= 0 && r.charIdx >= sungChars) {
           continue;
         }
-        // 与上面数 bandQuads 的口径一致：过滤后再计数，保证抽取不越界。
+        // 与上面数 eligible 的口径一致：过滤后再计数，保证抽取不越界。
         if (stride > 1 &&
             (emitIdx % static_cast<std::size_t>(stride)) != 0) {
           ++emitIdx;
@@ -3315,8 +3509,10 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
           qs = 1.0f - 0.85f * dieE;
         }
         const Vec3 cc = sub(world, cam);
-        const Vec3 exN = scale(right, hw * qs);
-        const Vec3 eyN = scale(up, hh * qs);
+        // 柔光层已经按距离场轮廓展开，这里不再做逐条外扩。
+        const float gpad = 0.0f;
+        const Vec3 exN = scale(right, hw * qs + gpad);
+        const Vec3 eyN = scale(up, hh * qs + gpad);
         const Vec3 x0 = sub(cc, exN), x1 = add(cc, exN);
         const Vec3 y0 = scale(eyN, -1.0f), y1 = eyN;
         // 绕序必须与原 +Z 面一致：(左下)-(右下)-(右上)-(左上)，
@@ -3326,6 +3522,8 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
         const Vec3 v1 = add(x1, y0);
         const Vec3 v2 = add(x1, y1);
         const Vec3 v3 = add(x0, y1);
+        // 自己的歌词几何不能进空间统计，否则会把「周围有多封闭」评歪。
+        tInOwnDraw = true;
         gTessVertex(tess, v0.x, v0.y, v0.z);
         gTessVertex(tess, v1.x, v1.y, v1.z);
         gTessVertex(tess, v2.x, v2.y, v2.z);
@@ -3337,9 +3535,11 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
           gTessVertex(tess, v1.x, v1.y, v1.z);
           gTessVertex(tess, v0.x, v0.y, v0.z);
         }
+        tInOwnDraw = false;
       }
       gRenderMesh(ctx, tess, &gMaterial, tex);
       submittedQuads += submitQuads;
+    }
     }
   }
   // 日志口径修正：原来打的是 pixels*6（旧统计），与真正提交的几何无关。
@@ -3590,6 +3790,11 @@ void renderHook(void *renderer, void *ctx, void *arg) {
     }
   }
   gFrame.fetch_add(1, std::memory_order_relaxed);
+  // 空间探针：每帧重置统计预算。超出预算的顶点直接透传，
+  // 保证「画面里顶点再多」也不会把帧时间拖垮。
+  tProbeBudget = kProbeBudgetPerFrame;
+  // 本帧统计从零开始（渲染线程本地累加器）。
+  tProbe = ProbeAcc{};
   using Clk = std::chrono::steady_clock;
   const Clk::time_point t0 = Clk::now();
   // 先让游戏把整个世界画完，再插入我们的几何
@@ -3597,6 +3802,26 @@ void renderHook(void *renderer, void *ctx, void *arg) {
     gOrigRender(renderer, ctx, arg);
   }
   const Clk::time_point t1 = Clk::now();
+  // 把本帧的空间统计发布到主线程可见的快照（一次 6 个原子操作，忽略不计）。
+  if (gProbeOn.load(std::memory_order_relaxed)) {
+    if (tProbe.total > 0) {
+      gProbeTotal.fetch_add(tProbe.total, std::memory_order_relaxed);
+      gProbeNear.fetch_add(tProbe.near, std::memory_order_relaxed);
+      gProbeVeryNear.fetch_add(tProbe.veryNear, std::memory_order_relaxed);
+      gProbeFar.fetch_add(tProbe.far, std::memory_order_relaxed);
+      for (int i = 0; i < 6; ++i) {
+        const int cur = tProbe.dirMin[i];
+        if (cur <= 0) {
+          continue;
+        }
+        int prev = gProbeDirMin[i].load(std::memory_order_relaxed);
+        while ((prev == 0 || cur < prev) &&
+               !gProbeDirMin[i].compare_exchange_weak(prev, cur)) {
+        }
+      }
+    }
+    tProbe = ProbeAcc{};
+  }
   void *rp = validPtr(renderer)
                  ? peek<void *>(renderer, gOffRendererPlayer)
                  : nullptr;
@@ -3683,6 +3908,53 @@ bool matchesSig(std::uintptr_t addr, const char *sig, std::uintptr_t base) {
 }
 
 } // namespace
+
+// 读取最近一个统计周期，算出 0~1 的封闭度；样本不足返回 -1。
+// 由 main 工作线程每 5 拍调用一次（不是渲染线程）。
+float worldClosedness() {
+  if (!gProbeOn.load(std::memory_order_relaxed)) {
+    return -1.0f;
+  }
+  const int total = gProbeTotal.exchange(0, std::memory_order_relaxed);
+  const int nearN = gProbeNear.exchange(0, std::memory_order_relaxed);
+  const int veryNear = gProbeVeryNear.exchange(0, std::memory_order_relaxed);
+  const int farN = gProbeFar.exchange(0, std::memory_order_relaxed);
+  int seen = 0;
+  int nearDirs = 0;
+  for (int i = 0; i < 6; ++i) {
+    const int cm = gProbeDirMin[i].exchange(0, std::memory_order_relaxed);
+    if (cm > 0) {
+      ++seen;
+      if (cm < 1200) {
+        ++nearDirs; // 12 格内就撞到东西
+      }
+    }
+  }
+  if (total < 120) {
+    return -1.0f; // 样本太少：加载中或画面里几乎没有几何
+  }
+  const float inv = 1.0f / static_cast<float>(total);
+  const float nearRatio = static_cast<float>(nearN) * inv;
+  const float veryNearRatio = static_cast<float>(veryNear) * inv;
+  const float farRatio = static_cast<float>(farN) * inv;
+  // 近距占比是主信号；六轴里「撞墙」的方向数是辅助信号。
+  float closed = nearRatio * 0.50f + veryNearRatio * 0.15f;
+  if (seen > 0) {
+    closed += (static_cast<float>(nearDirs) / 6.0f) * 0.35f;
+  }
+  // 大量远景顶点：露天或巨大空间，混响要显著压低。
+  if (farRatio > 0.45f) {
+    closed *= 0.45f;
+  }
+  if (closed < 0.0f) {
+    closed = 0.0f;
+  }
+  if (closed > 1.0f) {
+    closed = 1.0f;
+  }
+  return closed;
+}
+
 
 void startWorldMesh(const std::string &logPath) {
   if (gReady.load()) {
@@ -3993,6 +4265,25 @@ void startWorldMesh(const std::string &logPath) {
   gTessBegin = reinterpret_cast<TessBeginFn>(addr[2]);
   gTessColor = reinterpret_cast<TessColorFn>(addr[3]);
   gTessVertex = reinterpret_cast<TessVertexFn>(addr[4]);
+  // ===== 空间感知：给 Tessellator::vertex 装一层 detour =====
+  // 目的：拿到游戏渲染世界的顶点流，统计玩家周围几何的远近分布。
+  // 风险控制：hook 失败就什么都不做，探针保持关闭，混响退回固定封闭度，
+  // 不影响任何现有功能。
+  if (hookFn != nullptr && gTessVertex != nullptr) {
+    void *orig = nullptr;
+    const int hr = hookFn(reinterpret_cast<void *>(gTessVertex),
+                          reinterpret_cast<void *>(&tessVertexDetour), &orig,
+                          200); // 200 = HookPriority::Normal
+    if (hr == 0 && orig != nullptr) {
+      gTessVertexOrig = reinterpret_cast<TessVertexFn>(orig);
+      gProbeOn.store(true, std::memory_order_relaxed);
+      logLine("空间探针: 顶点流 hook 已装\n");
+    } else {
+      logLine("空间探针: hook 失败 code=" + std::to_string(hr) + "\n");
+    }
+  } else {
+    logLine("空间探针: 缺少 hook 接口，跳过\n");
+  }
   gRenderMesh = reinterpret_cast<RenderMeshFn>(addr[5]);
 
   // 材质组静态对象地址：ADRP + ADD，跳过 32 字节
@@ -4168,9 +4459,28 @@ void setWorldText(const std::string &text) { setMeshLine(text); }
 void setWorldWordPop(bool on) {
   gWordPop.store(on, std::memory_order_relaxed);
 }
+void setWorldGlow(bool on) {
+  gGlow.store(on, std::memory_order_relaxed);
+}
+void setWorldGlowStrength(float s) {
+  if (s < 0.0f) s = 0.0f;
+  if (s > 1.0f) s = 1.0f;
+  gGlowStrength.store(s, std::memory_order_relaxed);
+}
 
+void setWorldColor(unsigned int argb) {
+  gTextColor.store(argb | 0xFF000000u, std::memory_order_relaxed);
+}
 void setWorldWiggle(bool on) {
   gWiggle.store(on, std::memory_order_relaxed);
+}
+
+void setWorldViewFollow(bool on) {
+  gViewFollow.store(on, std::memory_order_relaxed);
+}
+
+void setWorldInertia(bool on) {
+  gInertia.store(on, std::memory_order_relaxed);
 }
 
 void setWorldMergeChars(bool on) {
@@ -4249,4 +4559,13 @@ bool worldMeshActive() {
 }
 
 void setGameTickCallback(void (*cb)()) { gGameTickCb = cb; }
+
+void setWorldFontMode(int mode, const std::string &userFile) {
+  FontMode m = FontMode::Builtin;
+  if (mode == 2) m = FontMode::System;
+  else if (mode == 3) m = FontMode::User;
+  musicmod::setFontSelection(m, userFile);
+  gFontRequestSeq.fetch_add(1, std::memory_order_relaxed);
+}
+
 } // namespace musicmod

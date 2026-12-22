@@ -29,12 +29,13 @@ void setUserFontDirs(const std::vector<std::string> &dirs);
 void setFontDataDir(const std::string &dir);
 const std::string &fontDataDir();
 
-// 读 <dir>/../user_active.txt 决定模式。文件缺失或内容非法时回退 Auto。
-// 文件内容一行：builtin / system / 或字体文件名。
+// 读 <dir>/../user_active.txt 决定模式。保留给旧配置/诊断；宿主默认不再自动读它。
 void reloadFontMode();
+// 3D 字体由 UI 设置显式选择：默认 Builtin，不自动加载玩家字体文件。
+void setFontSelection(FontMode mode, const std::string &userFile);
 FontMode currentFontMode(std::string &userFileOut);
 
-// dataDir 传 <模组目录>/data，内置字体为 dataDir/fonts/NotoSansSC-Regular.otf
+// dataDir 传 <模组目录>/data，内置字体为 dataDir/fonts/LXGWWenKai-Regular.ttf
 bool pickCjkFont(const std::string &dataDir, FontMode mode,
                  const std::string &userFile, PickedFont &out);
 bool pickCjkFontPath(const std::string &dataDir, FontMode mode,

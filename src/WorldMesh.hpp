@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 
 namespace musicmod {
 
@@ -45,9 +46,31 @@ void setWorldKeepInView(bool on);
 // 打开/关闭。
 void setWorldAdaptive(bool on);
 void setMeshEnabled(bool enabled);
+void setWorldCharStarts(const std::vector<long long> &starts);
+void setWorldRevealWords(bool on);
+void setWorldWordPop(bool on);
+void setWorldGlow(bool on);
+void setWorldGlowStrength(float strength);
+void setWorldColor(unsigned int argb);
+void setWorldMergeChars(bool on);
+void setWorldThroughWall(bool on);
+void setWorldFaceLock(bool on);
+void setWorldWiggle(bool on);
+// 随视角转动而移动：歌词锚点跟着相机 yaw/pitch 旋转并保持相对视线方位。
+void setWorldViewFollow(bool on);
+// 跟随惯性：实际绘制位置用一阶平滑追随物理锚点，转头/移动时有轻微拖尾。
+void setWorldInertia(bool on);
+// UI 选择的 3D 歌词字体：0 内置 / 2 系统 / 3 玩家导入文件。
+// 切换后清掉字体缓存并强制重建当前歌词点阵。
+void setWorldFontMode(int mode, const std::string &userFile);
+void setWorldAdaptiveStrength(float strength);
 
 // 状态查询（用于日志与界面判断）。
 bool worldMeshActive();
+// 空间封闭度估计（0~1；-1 表示样本不足或探针未启用）。
+// 来自顶点流探针：近距顶点占比 + 六轴「撞墙」方向数。
+// 每调用一次会清空统计窗口，所以只应由一个线程按固定节奏调用。
+float worldClosedness();
 
 // 游戏主线程 tick 回调（进入世界后由 NormalTick 触发）。
 // 用途：有些操作必须在主线程做（例如往 Activity 加 View），
