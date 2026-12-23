@@ -23,9 +23,10 @@ constexpr int kMinScore = 10;
 // 单个字体文件上限 64MB。玩家可能放任意文件进来，先按体积挡一次。
 constexpr long kMaxBytes = 64L * 1024 * 1024;
 
-// 内置字体候选（按优先级）。6.2.0 霞鹜文楷版（附件2）内置 LXGW WenKai，
-// 文件名与 B 包 so 里的内置字体名一致；MiSans 只作为第二兜底。
-const char *kBuiltinNames[] = {"LXGWWenKai-Regular.ttf", "MiSans-Regular.ttf"};
+// 内置字体候选（按优先级）。主字体为霞鹜文楷 LXGW WenKai Regular（OFL）。
+// 旧 Noto/MiSans 仅在玩家目录残留或升级过渡时兜底，不再随包提供。
+const char *kBuiltinNames[] = {"LXGWWenKai-Regular.ttf", "NotoSansSC-Regular.otf",
+                               "MiSans-Regular.ttf"};
 
 const char *kSystemCandidates[] = {
     "/system/fonts/NotoSansCJK-Regular.ttc",

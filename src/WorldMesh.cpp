@@ -124,8 +124,24 @@ struct Vec3 {
 inline Vec3 add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3 sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline Vec3 scale(Vec3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+// 覆盖度分 16 档；每档用顶点颜色表示，所有档一次 TessBegin/RenderMesh 提交。
+// 之前只有 2 档（0.60 / 1.00）且一次 tess 只设一种颜色，字形边缘只能是硬边；
+// 现在 TessVertex 逐顶点取当前颜色（游戏里 TessColor 写当前色，TessVertex 读取），
+// 所以可在同一次绘制里给每档不同 alpha，得到真正的灰阶覆盖率抗锯齿。
+constexpr int kAlphaBands = 16;
+constexpr int kGlowMinBand = (160 * kAlphaBands) / 256;  // 等价旧 1 档阈值 160
+constexpr int kGlowLayers5 = 5;  // 上游方案的 5 层距离场柔光
+
 inline int bandIndex(unsigned char a) {
-  return (a < 160) ? 0 : 1;
+  int b = (static_cast<int>(a) * kAlphaBands) / 256;
+  return (b >= kAlphaBands) ? (kAlphaBands - 1) : b;
+}
+
+inline float coverageAlpha(int band) {
+  if (band >= kAlphaBands - 1) {
+    return 1.0f;
+  }
+  return (static_cast<float>(band) + 0.5f) / static_cast<float>(kAlphaBands);
 }
 
 inline float mag2(Vec3 a) { return a.x * a.x + a.y * a.y + a.z * a.z; }
@@ -303,9 +319,13 @@ std::atomic<long long> gPlayPosMs{-1};
 std::atomic<float> gAdaptive{0.0f};
 std::atomic<bool> gRevealWords{false};
 std::atomic<bool> gWordPop{false};
+std::atomic<int> gPopPreset{0};  // 0 弹跳 / 1 放大 / 2 上浮（单字出现是常驻的基础动画）
+std::atomic<int> gExitPreset{0}; // 0 炸散 / 1 上浮 / 2 下坠 / 3 收缩 / 4 淡出
 std::atomic<bool> gGlow{false}; // 3D 字幕发光（外圈光晕）
-std::atomic<float> gGlowStrength{0.5f}; // 0..1 发光强度
-std::atomic<unsigned int> gTextColor{0xFFFFFFFFu}; // 3D 歌词颜色（ARGB），默认白
+// 0 = 本项目 3D 方案；1 = 上游 6.4.2 方案（5 层距离场柔光 / 2 档字形）。
+std::atomic<int> gScheme{0};
+std::atomic<float> gGlowStrength{0.2f}; // 0..1 发光强度
+std::atomic<bool> gGroundGlow{false};   // 照亮地面
 std::atomic<bool> gWiggle{false};
 std::atomic<bool> gMergeChars{false};
 std::mutex gCharTimeMutex;
@@ -313,6 +333,7 @@ std::vector<long long> gCharStarts;
 std::atomic<float> gSpeed{0.0f};  // 玩家速度（格/秒）
 std::atomic<int> gDiagLyric{0};   // 卡拉 OK 诊断日志计数
 float gBuiltPx = 0.0f;            // 上次重建点阵时用的字号
+float gBuiltRaster = 0.0f;        // 上次重建点阵时用的栅格（屏幕像素需求）
 
 struct Layout {
   float dist = kDist;      // 距离
@@ -736,7 +757,7 @@ int wordIndexOfCps(const std::vector<unsigned int> &cps,
   int word = -1;
   bool prevAsciiWord = false;
   for (unsigned int cp : cps) {
-    const bool isSpace = (cp == ' ' || cp == 0x09 || cp == 0x3000);
+    const bool isSpace = (cp == ' ' || cp == 0x09 || cp == 0x3000 || cp == '\n');
     if (isSpace) {
       out.push_back(word < 0 ? 0 : word);
       prevAsciiWord = false;
@@ -754,32 +775,63 @@ int wordIndexOfCps(const std::vector<unsigned int> &cps,
   return (word < 0) ? 0 : (word + 1);
 }
 
+std::atomic<int> gScreenW{2400};
+std::atomic<int> gScreenH{1080};
+
 float maxWidthFromDist(float dist) {
   const float d = (dist > 0.1f) ? dist : 0.1f;
   return 2.0f * d * 0.7002f * 0.92f;
 }
 
-// 点阵分辨率跟随字号的“屏幕像素需求”走：默认字号用 34px 栅格，
-// 字号越高栅格越大（上限 96px），避免大字只是把 34px 点阵放大成方块。
-// 世界尺寸通过 stepPerPx 同步缩小，显示大小不变；只增加边缘像素密度。
-float rasterForPx(float pxSize) {
+// 点阵分辨率按“屏幕像素需求”走：同样字号在距离镜头 1 格时比 10 格时
+// 需要大得多的栅格；之前只按字号算，默认距离 3 格下 34px 点阵实际占了
+// 约 1.7 屏幕像素，16 档覆盖率也补不回放大后的阶梯。
+// 这里用屏幕高度 / 纵向 FOV / 当前距离算出屏幕上 1 个世界单位多少像素，
+// 令每个点阵像素不超过约 1 屏幕像素。栅格上限取当前屏幕高度：最极端
+// （最大字号 0.03、距离 1.0、竖直 FOV 70°）需要约 0.64×屏高，因此该上限
+// 能覆盖 UI 允许的所有字号/距离组合。返回按 4px 量化，距离拖动不会每帧重建。
+float rasterForPx(float pxSize, float dist) {
   const float px = (pxSize > 0.0001f) ? pxSize : kPxSize;
-  const float r = 34.0f * (px / kPxSize);
-  return std::max(34.0f, std::min(96.0f, r));
+  const float d = (dist > 0.1f) ? dist : 3.0f;
+  const int screenH = gScreenH.load(std::memory_order_relaxed);
+  const float h = screenH > 0 ? static_cast<float>(screenH) : 1080.0f;
+  const float ppu = h / (2.0f * d * 0.7002f);  // 纵向 FOV 70°
+  float r = px * 30.0f * ppu;
+  // 旧 16 档逐像素几何的顶点数随 raster 近似平方增长；屏幕高度封顶在
+  // 极端近距/大字号时会直接变成几万条四边形。这里统一封顶 160px。
+  const float maxR = std::max(34.0f, std::min(h, 160.0f));
+  r = std::max(34.0f, std::min(maxR, r));
+  // 距离/窗口尺寸连续变化时，4px 一档足以避免每帧重建，又不改变视觉。
+  r = 34.0f + std::ceil((r - 34.0f) / 4.0f) * 4.0f;
+  return std::min(maxR, r);
 }
 
 bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
-               int &charCountOut, float pxSize, float maxWidthUnits) {
+               int &charCountOut, float pxSize, float maxWidthUnits,
+               float rasterPx) {
   if (!loadFont() || text.empty()) {
     return false;
   }
   constexpr float kLegacyRaster = 30.0f;
-  const float raster = rasterForPx(pxSize);
-  const float size = raster;
+  const float raster = rasterForPx(pxSize, 3.0f);
+  const float rasterUsed = (rasterPx > 0.0f) ? rasterPx : raster;
+  const float size = rasterUsed;
   const float scale = stbtt_ScaleForPixelHeight(&gFont, size);
   const std::vector<unsigned int> cps = utf8ToCps(text);
   std::vector<int> wordOf;
   const int wordCount = wordIndexOfCps(cps, wordOf);
+  int firstNl = -1;
+  for (int qi = 0; qi < static_cast<int>(cps.size()); ++qi) {
+    if (cps[static_cast<std::size_t>(qi)] == '\n') { firstNl = qi; break; }
+  }
+  int mainWordCount = wordCount;
+  if (firstNl >= 0) {
+    mainWordCount = 0;
+    for (int qi = 0; qi < firstNl; ++qi) {
+      mainWordCount = std::max(mainWordCount,
+          wordOf[static_cast<std::size_t>(qi)] + 1);
+    }
+  }
 
   int ascent = 0, descent = 0, lineGap = 0;
   stbtt_GetFontVMetrics(&gFont, &ascent, &descent, &lineGap);
@@ -792,7 +844,7 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     adv.push_back(a * scale);
   }
   const float stepPerPx = ((pxSize > 0.0001f) ? pxSize : kPxSize) *
-                          (kLegacyRaster / raster);
+                          (kLegacyRaster / rasterUsed);
   int maxPx = 0;
   if (maxWidthUnits > 0.01f) {
     maxPx = static_cast<int>(maxWidthUnits / stepPerPx);
@@ -811,10 +863,17 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     int a2 = 0;
     float lineW = 0.0f;
     while (a2 < n) {
+      if (cps[static_cast<std::size_t>(a2)] == '\n') {
+        ++a2;
+        lineBegin.push_back(a2);
+        lineW = 0.0f;
+        continue;
+      }
       const int w = wordOf[static_cast<std::size_t>(a2)];
       int b2 = a2;
       float wordW = 0.0f;
-      while (b2 < n && wordOf[static_cast<std::size_t>(b2)] == w) {
+      while (b2 < n && cps[static_cast<std::size_t>(b2)] != '\n'
+             && wordOf[static_cast<std::size_t>(b2)] == w) {
         wordW += adv[static_cast<std::size_t>(b2)];
         ++b2;
       }
@@ -841,6 +900,7 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
                          : static_cast<int>(cps.size());
     float lineW = 0.0f;
     for (int q = cBegin; q < cEnd; ++q) {
+      if (cps[static_cast<std::size_t>(q)] == '\n') continue;
       lineW += adv[static_cast<std::size_t>(q)];
     }
     const int rowW = static_cast<int>(lineW) + 4;
@@ -859,7 +919,9 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     float penX = 2.0f;
     for (int q = cBegin; q < cEnd; ++q) {
       const unsigned int cp = cps[static_cast<std::size_t>(q)];
-      const int ownerIdx = wordOf[static_cast<std::size_t>(q)];
+      if (cp == '\n') continue;
+      const int ownerIdx = (firstNl >= 0 && q > firstNl)
+                               ? 0xFFFF : wordOf[static_cast<std::size_t>(q)];
       // 字体里没有这个字形时不要拿 .notdef 画方框。
       // .notdef 在 Noto / MiSans 里就是个空心矩形（实测 12x20、alpha 总量 17783），
       // 正是玩家看到的那一排 □。这里直接跳过，宽度照常推进，
@@ -905,13 +967,13 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
     const float cy = static_cast<float>(lineH) * 0.5f;
     for (int y = 0; y < lineH; ++y) {
       for (int x = 0; x < rowW; ++x) {
-        // 不再二值化：只要覆盖度不是几乎为 0 就保留，把值带进去。
-        // 门槛取 32（约 12%）—— 再低的像素画出来也看不见，只会白增几何。
+        // 覆盖度直接带入，不再二值化。门槛取 16（约 6%）：
+        // 16 档覆盖率 + 逐顶点颜色能把最外圈的半透明边缘也保住。
         const std::size_t off =
             static_cast<std::size_t>(y) * static_cast<std::size_t>(rowW) +
             static_cast<std::size_t>(x);
         const unsigned char cov = alpha[off];
-        if (cov < 32) {
+        if (cov < 16) {
           continue;
         }
         Pixel p;
@@ -919,13 +981,13 @@ bool buildMesh(const std::string &text, std::vector<Pixel> &out, float &stepOut,
         p.x = (static_cast<float>(x) - cx) * stepPerPx;
         // 屏幕 y 向下、世界 y 向上，所以要取反。
         p.y = (cy - static_cast<float>(y) + lineOffsetPx) * stepPerPx;
-        p.charIdx = (owner[off] == 0xFFFF) ? 0 : static_cast<int>(owner[off]);
+        p.charIdx = (owner[off] == 0xFFFF) ? -1 : static_cast<int>(owner[off]);
         out.push_back(p);
       }
     }
   }
   stepOut = stepPerPx;
-  charCountOut = wordCount;
+  charCountOut = mainWordCount;
   return !out.empty();
 }
 
@@ -958,12 +1020,8 @@ constexpr float kPi2Eq = 3.14159265f / 180.0f;
 // 实时视口尺寸：main.cpp 每帧调 setWorldScreenSize 写进来。
 // 水平半视场必须跟着宽高比走，不能用固定 57.3 度
 // —— 20:9 实际约 65 度、4:3 只有约 47 度，写死会把字推出屏幕。
-std::atomic<int> gScreenW{2400};
-std::atomic<int> gScreenH{1080};
 // 纵向 FOV 假设 70 度（游戏默认）；横向按宽高比推。
 constexpr float kVFovHalfDeg = 35.0f;
-
-constexpr int kGlowLayers = 5;
 
 float hHalfDegNow() {
   const int w = gScreenW.load(std::memory_order_relaxed);
@@ -979,6 +1037,7 @@ struct Panel {
   std::string text;
   std::vector<Pixel> pixels;
   float step = 0.0f;
+  float rasterPx = 0.0f;
   int charCount = 0;          // 这句共几个字符（卡拉 OK 均分时间用）
   long long lineStartMs = 0;  // 这句在音频时间轴上的起点
   long long lineEndMs = 0;    // 这句的终点（其实是「下一行的开始」）
@@ -1083,33 +1142,134 @@ struct Panel {
   float faceYawDeg = 0.0f;
   float facePitchDeg = 0.0f;
   // 按 alpha 档预分组。原来绘制时每个档位都把 pixels 整表扫一遍，
-  // 2 档就是 2N 次判断；预分组之后每档只碰自己的元素，合计仍是 N。
-  std::vector<PixelRun> byBand[2];
+  // 16 档若逐档扫描会是 16N 次判断；预分组之后每档只碰自己的元素，合计仍是 N。
+  std::vector<PixelRun> byBand[kAlphaBands];
   // 细粒度副本：每像素一条、不合并，只在消失动画期间用。
   // 炸散是逐像素的，用合并后的横条会变成条状碎片，粗糙 5~6 倍。
   // 消失只持续 kExitMs（620ms），这期间顶点数临时回到约 1.6 万/句。
-  std::vector<PixelRun> byBandFine[2];
-  // 柔光扩散：按字形距离场生成的 5 层轮廓，逐层叠加成连续衰减的光晕。
-  // 不再按像素块外扩，避免近看能数出方块粒子。
-  std::vector<PixelRun> glowRuns[kGlowLayers];
+  std::vector<PixelRun> byBandFine[kAlphaBands];
+  // 光晕不区分覆盖率档位（同一层所有像素 alpha 相同），把 alpha>=160 的
+  // 所有像素按一个 union mask 合并，跨档边界的相邻像素也能并成一条，
+  // 减少 4 层光晕的四边形数。
+  std::vector<PixelRun> glowRuns;
+  std::vector<PixelRun> glowRunsFine;
+  std::vector<PixelRun> glowRuns5[kGlowLayers5];
 };
+
+// 把一组像素按 (字, 行, x) 排好，合并同字同行的连续像素；需要光晕时
+// 传入的集合就是所有 alpha>=160 的像素 union。输出合并条和逐像素副本。
+void mergeRunsFromPixels(std::vector<const Pixel *> &src, float step,
+                         std::vector<PixelRun> &out,
+                         std::vector<PixelRun> &fine) {
+  out.clear();
+  fine.clear();
+  if (src.empty()) {
+    return;
+  }
+  const float gap = (step > 1e-5f) ? (step * 1.2f) : 0.02f;
+  std::sort(src.begin(), src.end(), [](const Pixel *u, const Pixel *v) {
+    if (u->charIdx != v->charIdx) {
+      return u->charIdx < v->charIdx;
+    }
+    if (u->y != v->y) {
+      return u->y < v->y;
+    }
+    return u->x < v->x;
+  });
+  out.reserve(src.size() / 4 + 8);
+  for (const Pixel *px : src) {
+    if (!out.empty()) {
+      PixelRun &last = out.back();
+      // 同一字、同一行、x 间隔不超过一个半格子 -> 接上
+      if (last.charIdx == px->charIdx &&
+          std::fabs(last.y - px->y) < gap * 0.5f &&
+          px->x <= last.x1 + gap) {
+        if (px->x > last.x1) {
+          last.x1 = px->x;
+        }
+        continue;
+      }
+    }
+    PixelRun r;
+    r.x0 = px->x;
+    r.x1 = px->x;
+    r.y = px->y;
+    r.charIdx = px->charIdx;
+    out.push_back(r);
+  }
+  // ── 竖直合并 ──
+  // 同字、x 边界几乎一致、y 相邻的横条合并；只在 x 边界差 < 0.35 个
+  // 格子时合并，横笔画不会误合，视觉上没有变化。
+  const float halfH =
+      ((step > 1e-5f) ? (step * 1.35f) : 0.02f) * 0.5f;
+  const float kDx = (step > 1e-5f) ? (step * 0.35f) : 0.006f;
+  const float kDy = (step > 1e-5f) ? (step * 1.6f) : 0.03f;
+  for (auto &r : out) {
+    r.yLow = r.y - halfH;
+    r.yHigh = r.y + halfH;
+  }
+  std::sort(out.begin(), out.end(), [](const PixelRun &u, const PixelRun &v) {
+    if (u.charIdx != v.charIdx) {
+      return u.charIdx < v.charIdx;
+    }
+    if (u.x0 != v.x0) {
+      return u.x0 < v.x0;
+    }
+    if (u.x1 != v.x1) {
+      return u.x1 < v.x1;
+    }
+    return u.y < v.y;
+  });
+  {
+    std::size_t w = 0;
+    for (std::size_t ri = 0; ri < out.size(); ++ri) {
+      const PixelRun &cur = out[ri];
+      if (w > 0) {
+        PixelRun &last = out[w - 1];
+        const float dy = cur.y - last.y;
+        if (last.charIdx == cur.charIdx &&
+            std::fabs(last.x0 - cur.x0) <= kDx &&
+            std::fabs(last.x1 - cur.x1) <= kDx && dy > 0.0f &&
+            dy <= kDy) {
+          last.yHigh = cur.y + halfH;
+          last.y = cur.y;  // 记最新一行，供下一次相邻判断
+          continue;
+        }
+      }
+      out[w++] = cur;
+    }
+    out.resize(w);
+  }
+  // 细粒度副本：一个像素一条，不合并；只在消失炸散时使用。
+  fine.reserve(src.size());
+  for (const Pixel *px : src) {
+    PixelRun r;
+    r.x0 = px->x;
+    r.x1 = px->x;
+    r.y = px->y;
+    r.yLow = px->y - halfH;
+    r.yHigh = px->y + halfH;
+    r.charIdx = px->charIdx;
+    fine.push_back(r);
+  }
+}
 
 // 用字形距离场生成柔光轮廓。每个词单独计算（受逐字弹出/揭示控制），
 // 以像素格为单位做两遍倒角距离变换，再按阈值切成 5 层由外到内叠加。
 // 这样光晕边界沿字形平滑衰减，不再是逐像素方块向外扩。
-void buildGlowRuns(Panel &p) {
-  for (int l = 0; l < kGlowLayers; ++l) {
-    p.glowRuns[l].clear();
+void buildGlowLayers5(Panel &p) {
+  for (int l = 0; l < kGlowLayers5; ++l) {
+    p.glowRuns5[l].clear();
   }
   if (p.pixels.empty() || p.charCount <= 0 || !(p.step > 1e-5f)) {
     return;
   }
   const float step = p.step;
   constexpr int kPad = 8;
-  static const float kThresh[kGlowLayers] = {0.10f, 0.19f, 0.30f, 0.44f, 0.62f};
+  static const float kThresh[kGlowLayers5] = {0.10f, 0.19f, 0.30f, 0.44f, 0.62f};
   constexpr float kSigma = 3.4f;
-  float radius[kGlowLayers];
-  for (int l = 0; l < kGlowLayers; ++l) {
+  float radius[kGlowLayers5];
+  for (int l = 0; l < kGlowLayers5; ++l) {
     radius[l] = kSigma * std::sqrt(-2.0f * std::log(kThresh[l]));
   }
   std::vector<std::vector<const Pixel *>> groups(
@@ -1184,9 +1344,9 @@ void buildGlowRuns(Panel &p) {
     const float ox = minX - static_cast<float>(kPad) * step;
     const float oy = minY - static_cast<float>(kPad) * step;
     const float half = step * 0.675f;
-    for (int l = 0; l < kGlowLayers; ++l) {
+    for (int l = 0; l < kGlowLayers5; ++l) {
       const float rad = radius[l];
-      auto &out = p.glowRuns[l];
+      auto &out = p.glowRuns5[l];
       std::vector<Active> prev;
       for (int y = 0; y < H; ++y) {
         std::vector<Active> cur;
@@ -1234,114 +1394,29 @@ void buildGlowRuns(Panel &p) {
   }
 }
 
-// 把像素按 alpha 档分组，再把同字同行的连续像素合并成横条。
-// 生成与重建都要调一次（p.step 必须已经就位）。
+// 把像素按 alpha 档分组，再把同字同行的连续像素合并成横条；
+// 同时生成 alpha>=160 的光晕 union mask（跨档合并，减少光晕顶点）。
 void splitBands(Panel &p) {
-  p.byBand[0].clear();
-  p.byBand[1].clear();
-  std::vector<const Pixel *> tmp[2];
+  for (int b = 0; b < kAlphaBands; ++b) {
+    p.byBand[b].clear();
+    p.byBandFine[b].clear();
+  }
+  p.glowRuns.clear();
+  p.glowRunsFine.clear();
+  std::vector<const Pixel *> tmp[kAlphaBands];
+  std::vector<const Pixel *> glow;
   for (const Pixel &px : p.pixels) {
-    tmp[bandIndex(px.a)].push_back(&px);
-  }
-  const float gap = (p.step > 1e-5f) ? (p.step * 1.2f) : 0.02f;
-  for (int b = 0; b < 2; ++b) {
-    // 按 (字, 行, x) 排序：同字的同一行才会相邻，才能安全合并。
-    // 不跨字合并，否则逐字出场/抖动会把整条一起带走。
-    std::sort(tmp[b].begin(), tmp[b].end(),
-              [](const Pixel *u, const Pixel *v) {
-                if (u->charIdx != v->charIdx) {
-                  return u->charIdx < v->charIdx;
-                }
-                if (u->y != v->y) {
-                  return u->y < v->y;
-                }
-                return u->x < v->x;
-              });
-    auto &out = p.byBand[b];
-    out.reserve(tmp[b].size() / 4 + 8);
-    for (const Pixel *px : tmp[b]) {
-      if (!out.empty()) {
-        PixelRun &last = out.back();
-        // 同一字、同一行、x 间隔不超过一个半格子 -> 接上
-        if (last.charIdx == px->charIdx &&
-            std::fabs(last.y - px->y) < gap * 0.5f &&
-            px->x <= last.x1 + gap) {
-          if (px->x > last.x1) {
-            last.x1 = px->x;
-          }
-          continue;
-        }
-      }
-      PixelRun r;
-      r.x0 = px->x;
-      r.x1 = px->x;
-      r.y = px->y;
-      r.charIdx = px->charIdx;
-      out.push_back(r);
-    }
-    // ── 竖直合并 ──
-    // 汉字竖笔画在点阵里占连续多行，每行 x 边界几乎完全相同。
-    // 原来每行一条横条，一个字十几条；这里把同字、x 边界几乎一致、
-    // y 相邻的横条合成一条高条，条数掉一半以上。
-    // 只在 x 边界差 < 0.35 个格子时合并，所以横笔画（各行 x 范围不同）
-    // 不会误合，视觉上没有变化。
-    const float halfH =
-        ((p.step > 1e-5f) ? (p.step * 1.35f) : 0.02f) * 0.5f;
-    const float kDx = (p.step > 1e-5f) ? (p.step * 0.35f) : 0.006f;
-    const float kDy = (p.step > 1e-5f) ? (p.step * 1.6f) : 0.03f;
-    for (auto &r : out) {
-      r.yLow = r.y - halfH;
-      r.yHigh = r.y + halfH;
-    }
-    std::sort(out.begin(), out.end(),
-              [](const PixelRun &u, const PixelRun &v) {
-                if (u.charIdx != v.charIdx) {
-                  return u.charIdx < v.charIdx;
-                }
-                if (u.x0 != v.x0) {
-                  return u.x0 < v.x0;
-                }
-                if (u.x1 != v.x1) {
-                  return u.x1 < v.x1;
-                }
-                return u.y < v.y;
-              });
-    {
-      std::size_t w = 0;
-      for (std::size_t ri = 0; ri < out.size(); ++ri) {
-        const PixelRun &cur = out[ri];
-        if (w > 0) {
-          PixelRun &last = out[w - 1];
-          const float dy = cur.y - last.y;
-          if (last.charIdx == cur.charIdx &&
-              std::fabs(last.x0 - cur.x0) <= kDx &&
-              std::fabs(last.x1 - cur.x1) <= kDx && dy > 0.0f &&
-              dy <= kDy) {
-            last.yHigh = cur.y + halfH;
-            last.y = cur.y;  // 记最新一行，供下一次相邻判断
-            continue;
-          }
-        }
-        out[w++] = cur;
-      }
-      out.resize(w);
-    }
-    // 细粒度副本：同一个已排序序列，一个像素一条，不做合并。
-    auto &fine = p.byBandFine[b];
-    fine.clear();
-    fine.reserve(tmp[b].size());
-    for (const Pixel *px : tmp[b]) {
-      PixelRun r;
-      r.x0 = px->x;
-      r.x1 = px->x;
-      r.y = px->y;
-      r.yLow = px->y - halfH;
-      r.yHigh = px->y + halfH;
-      r.charIdx = px->charIdx;
-      fine.push_back(r);
+    const int b = bandIndex(px.a);
+    tmp[b].push_back(&px);
+    if (b >= kGlowMinBand) {
+      glow.push_back(&px);
     }
   }
-  buildGlowRuns(p);
+  for (int b = 0; b < kAlphaBands; ++b) {
+    mergeRunsFromPixels(tmp[b], p.step, p.byBand[b], p.byBandFine[b]);
+  }
+  mergeRunsFromPixels(glow, p.step, p.glowRuns, p.glowRunsFine);
+  buildGlowLayers5(p);
 }
 
 std::mutex gPanelMutex;
@@ -1370,7 +1445,10 @@ void spawnPanel(const std::string &text, const Vec3 &cam, const Vec3 &fwd,
     // 3D 侧按词判定「唱到哪」，所以这里必须先换成词级，
     // 否则词序号会和字符序号错位，出现「字跳着出」。
     {
-      const std::vector<unsigned int> cps = utf8ToCps(text);
+      std::string timingText = text;
+      const std::size_t nl = timingText.find('\n');
+      if (nl != std::string::npos) timingText.resize(nl);
+      const std::vector<unsigned int> cps = utf8ToCps(timingText);
       std::vector<int> wordOf;
       const int nw = wordIndexOfCps(cps, wordOf);
       const int total = std::max(1, nw);
@@ -1539,8 +1617,10 @@ void spawnPanel(const std::string &text, const Vec3 &cam, const Vec3 &fwd,
   const float liveDist = layout.dist + extraDist;
   const float basePx = (layout.pxSize > 0.0005f) ? layout.pxSize : kPxSize;
   const float maxWidthUnits = maxWidthFromDist(liveDist);
+  const float baseRaster = rasterForPx(basePx, layout.dist);
+  p.rasterPx = baseRaster;
   if (!buildMesh(text, p.pixels, p.step, p.charCount, basePx,
-                 maxWidthUnits)) {
+                 maxWidthUnits, baseRaster)) {
     logLine("点阵生成失败: " + text + "\n");
     return;
   }
@@ -2367,10 +2447,6 @@ float panelAnim(const Panel &p, long long now, float &scaleOut, float &liftOut,
     a = e;
     sc = 0.88f + 0.12f * e;
     lift = (1.0f - e) * 0.18f;
-  } else if (p.dieAt == 0) {
-    // 活着且有轻微呼吸，避免死板
-    const float t = static_cast<float>(age - kEnterMs) * 0.001f;
-    lift = 0.012f * std::sin(t * 1.1f);
   }
 
   // 消失：炸成像素方块。
@@ -2384,7 +2460,15 @@ float panelAnim(const Panel &p, long long now, float &scaleOut, float &liftOut,
       const float t = static_cast<float>(d) / static_cast<float>(kExitMs);
       dieOut = t;
       const float e = t * t;  // ease-in：先慢后快，炸开更有力
-      a *= (1.0f - e);
+      const int exitStyle = gExitPreset.load(std::memory_order_relaxed);
+      if (exitStyle == 1) {
+        lift += e * p.step * 35.0f; // 上浮（约 1.5 个字高）
+      } else if (exitStyle == 2) {
+        lift -= e * p.step * 35.0f; // 下坠
+      } else if (exitStyle == 3) {
+        sc *= (1.0f - 0.85f * e);   // 收缩
+      }
+      a *= (exitStyle == 4) ? (1.0f - t) : (1.0f - e);
     }
   }
 
@@ -2417,6 +2501,7 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
       gFontReady = false;
       gFontData.clear();
       gBuiltPx = -1.0f;
+      gBuiltRaster = -1.0f;
     }
   }
 
@@ -2991,17 +3076,21 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
       }
     }
   }
-  if (std::fabs(livePx - gBuiltPx) > 1e-6f) {
+  const float liveRaster = rasterForPx(livePx, liveDist);
+  if (std::fabs(livePx - gBuiltPx) > 1e-6f ||
+      std::fabs(liveRaster - gBuiltRaster) > 2.0f) {
     gBuiltPx = livePx;
+    gBuiltRaster = liveRaster;
     for (auto &pp : gPanels) {
       std::vector<Pixel> np;
       float st = 0.0f;
       int cc = 0;
       if (buildMesh(pp.text, np, st, cc, livePx,
-                  maxWidthFromDist(liveDist)) &&
+                  maxWidthFromDist(liveDist), liveRaster) &&
         !np.empty()) {
         pp.pixels.swap(np);
         pp.step = st;
+        pp.rasterPx = liveRaster;
         pp.charCount = cc;
         gRebuildCount.fetch_add(1, std::memory_order_relaxed);
         // 重建用的是基础字号，必须乘回这块面板自己的距离补偿倍率，
@@ -3206,16 +3295,11 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     colors[i] = 1.0f;
   }
 
-  // 覆盖度分 4 档。宿主一次 tess 只有一个颜色，
-  // 所以同一块面板里不同透明度的像素必须各自 begin/render 一次。
-  // 2 档：每档都要一次 TessBegin + 一次 RenderMesh，这是每帧最贵的部分。
-  // 2 档等于半透明层数减半，overdraw 直接砍掉三分之一以上；
-  // 代价只是字形边缘不再有多级灰阶，变硬一点。
-  // 手机 GPU 对半透明最敏感，这里必须让位给帧率。
-  static const float kCoverAlpha[2] = {0.60f, 1.0f};
-  // 5 层柔光逐层叠加，由外到内每层透明度渐增；总和约 0.36，
-  // 再乘发光强度系数。叠加后形成连续衰减的光晕。
-  static const float kGlowAlpha[kGlowLayers] = {0.040f, 0.050f, 0.065f, 0.080f, 0.105f};
+  // 覆盖度分 16 档；所有档放在同一次 TessBegin/RenderMesh 里。
+  // TessColor 只写当前色，TessVertex 在提交每个顶点时读取它，因此同一次
+  // 绘制内可以逐档切换顶点 alpha，得到 16 级灰阶覆盖率抗锯齿。
+  // 旧版一次 tess 只有一种颜色，只能做 0.60/1.00 两档，这正是大字号
+  // 仍显锯齿的主因；不再靠简单地加大点阵来掩盖硬边。
   std::size_t submittedQuads = 0;
   alignas(8) char tex[0x58]{};
 
@@ -3223,7 +3307,7 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     const Panel &p = *it.panel;
     // 防御：步长超出合理范围（正常 0.004~0.014）说明这块面板的数据坏了，
     // 画出来就是一个巨大方块，宁可不画。
-    if (!(p.step > 0.0015f && p.step < 0.05f)) {
+    if (!(p.step > 0.0004f && p.step < 0.05f)) {
       continue;
     }
     // 看不见就不提交：省下的就是整块面板的全部顶点。
@@ -3310,8 +3394,9 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     };
     std::vector<CharXform> xf;
     const bool wantPop = gWordPop.load(std::memory_order_relaxed);
+    const int popStyle = gPopPreset.load(std::memory_order_relaxed);
     const bool wantWig = gWiggle.load(std::memory_order_relaxed);
-    if ((wantPop || wantWig) && p.charCount > 0 && !p.pixels.empty()) {
+    if (p.charCount > 0 && !p.pixels.empty()) {
       const std::size_t nCh = static_cast<std::size_t>(p.charCount);
       xf.resize(nCh);
       std::vector<int> cnt(nCh, 0);
@@ -3338,13 +3423,26 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
         }
         if (wantPop && i < p.charShownAt.size() &&
             p.charShownAt[i] != 0) {
-          // Q 弹：这个字第一次露头之后 170ms 内从 1.55 倍收回。
-          // 起点用它自己的出现时间，所以合并放出、跳进度、慢帧都不会失效。
-          const float t =
-              static_cast<float>(now - p.charShownAt[i]) / 170.0f;
-          if (t >= 0.0f && t < 1.0f) {
-            const float u = 1.0f - t;
-            xf[i].scale = 1.0f + 0.55f * u * u;
+          // 弹出预设：起点都用该字第一次出现的时间，合并/跳进度/慢帧不失效。
+          const float age = static_cast<float>(now - p.charShownAt[i]);
+          if (popStyle == 0) {
+            const float t = age / 170.0f;
+            if (t >= 0.0f && t < 1.0f) {
+              const float u = 1.0f - t;
+              xf[i].scale = 1.0f + 0.55f * u * u;
+            }
+          } else if (popStyle == 1) {
+            const float t = age / 240.0f;
+            if (t >= 0.0f && t < 1.0f) {
+              const float u = 1.0f - t;
+              xf[i].scale = 0.35f + 0.65f * (1.0f - u * u);
+            }
+          } else if (popStyle == 2) {
+            const float t = age / 260.0f;
+            if (t >= 0.0f && t < 1.0f) {
+              const float u = 1.0f - t;
+              xf[i].dy = -8.0f * p.step * u * u;
+            }
           }
         }
         if (wantWig) {
@@ -3361,6 +3459,15 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
           const float amp = p.step * 0.9f;  // 幅度跟着字号走
           xf[i].dx = rndAt(1) * amp;
           xf[i].dy = rndAt(2) * amp * 1.2f;
+        }
+        // 每个字第一次出现都带基础出场：缩小+上移，再由上面的弹出/抖动叠加。
+        if (i < p.charShownAt.size() && p.charShownAt[i] != 0) {
+          const float age = static_cast<float>(now - p.charShownAt[i]);
+          if (age >= 0.0f && age < 200.0f) {
+            const float u = 1.0f - age / 200.0f;
+            xf[i].scale *= 0.72f + 0.28f * (1.0f - u * u);
+            xf[i].dy -= 1.8f * p.step * u * u;
+          }
         }
       }
     }
@@ -3380,166 +3487,253 @@ void drawPanels(void *ctx, void *cam3, void *renderer) {
     // 顶到高水位并反复扩容，连游戏自身渲染都被拖慢。
     const bool faceLockedNow = gFaceLock.load(std::memory_order_relaxed);
     const bool frontOnly = !faceLockedNow;
-    const bool glowOn = gGlow.load(std::memory_order_relaxed);
-    // glowOn 时先画 5 层按字形距离场生成的柔光轮廓（逐层叠加），再画正常两档。
-    // 代价高时先减柔光层（装饰）而不是抽文字细节：
-    // 之前一超 0.6ms 就把文字 band 0（边缘覆盖率档）跳过 → 开光后字变糊、能看出像素。
-    int glowLayers = 0;
-    if (glowOn) {
-      const float costNow = gLyricCostEma.load(std::memory_order_relaxed);
-      glowLayers = kGlowLayers;
-      if (costNow > 0.6f) glowLayers = 4;
-      if (costNow > 1.2f) glowLayers = 3;
-      if (costNow > 2.0f) glowLayers = 2;
-      if (costNow > 3.0f) glowLayers = 1;
-    }
-    const int glowBase = kGlowLayers - glowLayers;
-    const int passCount = glowOn ? (glowLayers + 1) : 1;
-    for (int pass = 0; pass < passCount; ++pass) {
-    const bool glowPass = glowOn && pass < glowLayers;
-    const int glowIdx = glowBase + pass;
-    const int bandEnd = glowPass ? 1 : 2;
-    for (int band = 0; band < bandEnd; ++band) {
-      const std::vector<PixelRun> *runsPtr =
-          glowPass ? &p.glowRuns[glowIdx]
-                   : (it.fine ? &p.byBandFine[band] : &p.byBand[band]);
-      const std::vector<PixelRun> &runs = *runsPtr;
-      std::size_t eligible = 0;
-      for (const PixelRun &r : runs) {
+    std::size_t bandQuads[kAlphaBands] = {};
+    for (int band = 0; band < kAlphaBands; ++band) {
+      const std::vector<PixelRun> &cntRuns =
+          it.fine ? p.byBandFine[band] : p.byBand[band];
+      for (const PixelRun &r : cntRuns) {
         if (sungChars >= 0 && r.charIdx >= sungChars) {
           continue;
         }
-        ++eligible;
+        bandQuads[band] += 1;
       }
-      if (eligible == 0) {
+    }
+    const bool glowOn = gGlow.load(std::memory_order_relaxed);
+    // 光晕用跨档 union mask：原先按 6 个高覆盖档分别提交，档位边界会把
+    // 相邻像素拆成更多条；合并后一层光晕的条数明显更少，视觉形状不变。
+    const std::vector<PixelRun> &glowCntRuns =
+        it.fine ? p.glowRunsFine : p.glowRuns;
+    std::size_t glowQuads = 0;
+    for (const PixelRun &r : glowCntRuns) {
+      if (sungChars >= 0 && r.charIdx >= sungChars) {
         continue;
       }
-      // 自适应降档：耗时已经超过预算就丢掉低覆盖度档（band 0），
-      // 只画主体。字边缘会硬一点，但帧率回得来。
-      // 阈值 0.6ms：百帧机器每帧预算 8ms，我们超过 7.5% 就该让位。
-      // 只跳过普通文字的低覆盖度档；柔光层必须稳定存在，
-      // 否则性能计时一超阈值整层光晕就会消失，看起来是间歇性熄灭。
-      // 开了发光时不跳过文字 band 0（用户要求：开发光也要和不开一样清晰）。
-      if (!glowPass && band == 0 && !glowOn &&
-          gLyricCostEma.load(std::memory_order_relaxed) > 0.6f) {
-        continue;
+      glowQuads += 1;
+    }
+    // glowOn 时先画多层向外扩散的光晕（4 层，逐层外扩、逐层变淡），再画正常全档。
+    const int glowLayers = glowOn ? 4 : 0;
+    // 耗时高时只保留较高覆盖度档（仍比旧的 0.60/1.00 两档细腻）；
+    // 正常帧率下全部 16 档都提交，16 档共用一次 TessBegin/RenderMesh。
+    const bool lowQuality =
+        gLyricCostEma.load(std::memory_order_relaxed) > 0.6f;
+    const int normalMinBand = lowQuality ? kGlowMinBand : 0;
+    const float panelRaster = (p.rasterPx > 1.0f) ? p.rasterPx
+                                                  : rasterForPx(livePx, liveDist);
+    const std::size_t kQuadBudget = static_cast<std::size_t>(
+        2400.0f * panelRaster / 34.0f);
+    const std::vector<PixelRun> &silRuns =
+        it.fine ? p.glowRunsFine : p.glowRuns;
+    const int exitStyle = gExitPreset.load(std::memory_order_relaxed);
+
+    auto emitRun = [&](const PixelRun &r, float gpad,
+                       int stride, std::size_t &emitIdx) {
+      if (sungChars >= 0 && r.charIdx >= sungChars) {
+        return;
       }
-      // 面板整体的淡入/炸散透明度要乘进每一档
-      const float gsNow = gGlowStrength.load(std::memory_order_relaxed);
-      const float bandAlpha =
-          glowPass ? (it.alpha * kGlowAlpha[glowIdx] *
-                      (0.55f + 0.85f * gsNow))
-                   : (kCoverAlpha[band] * it.alpha);
-      if (bandAlpha <= 0.012f) {
-        continue;
+      if (stride > 1 &&
+          (emitIdx % static_cast<std::size_t>(stride)) != 0) {
+        ++emitIdx;
+        return;
       }
-      // 顶点预算：条数超过上限就按 stride 抽样，单帧顶点数有硬上限。
-      // 柔光轮廓比文字像素条多，给 1600；文字仍是 700。
-      // 高字号时点阵更细（6.2.0 rasterForPx），预算按分辨率同比放宽，
-      // 否则会用 stride 抽样把刚提升的字形细节又抽掉。
-      // 注意：TessBegin 声明的顶点数必须与实际提交完全一致，否则越界。
-      // 散去（炸散）用逐像素细档（byBandFine），条数比合并档多很多；
-      // 还按 700 预算就会被 stride 抽成「大像素」，所以细档单独给高预算。
-      const float budgetBase = glowPass ? 1600.0f : (it.fine ? 2600.0f : 700.0f);
-      const std::size_t kQuadBudget = static_cast<std::size_t>(
-          budgetBase * rasterForPx(livePx) / 34.0f);
+      ++emitIdx;
+      float lx = (r.x0 + r.x1) * 0.5f;
+      float ly = (r.yLow + r.yHigh) * 0.5f;
+      float hw = ((r.x1 - r.x0) + p.step) * 0.5f + p.step * 0.175f;
+      float hh = (r.yHigh - r.yLow) * 0.5f;
+      if (!xf.empty() && r.charIdx >= 0) {
+        std::size_t ci = static_cast<std::size_t>(r.charIdx);
+        if (ci >= xf.size()) ci = xf.size() - 1;
+        const CharXform &c = xf[ci];
+        lx = c.cx + (lx - c.cx) * c.scale + c.dx;
+        ly = c.cy + (ly - c.cy) * c.scale + c.dy;
+        hw *= c.scale;
+        hh *= c.scale;
+      }
+      Vec3 world = add(add(anchor, scale(right, lx)), scale(up, ly));
+      float qs = 1.0f;
+      if (dieE > 0.0f && exitStyle == 0) {
+        const float hx = hashUnit(lx, ly, 1) * 2.0f - 1.0f;
+        const float hy = hashUnit(lx, ly, 2) * 2.0f - 1.0f;
+        const float hz = hashUnit(lx, ly, 3) * 2.0f - 1.0f;
+        const float mag = 0.35f + hashUnit(lx, ly, 4) * 0.95f;
+        const Vec3 bnorm = norm(cross(right, up));
+        const Vec3 dir = add(add(scale(right, hx), scale(up, hy)),
+                             scale(bnorm, hz));
+        world = add(world, scale(dir, dieE * 1.6f * mag));
+        qs = 1.0f - 0.85f * dieE;
+      }
+      const Vec3 cc = sub(world, cam);
+      const Vec3 exN = scale(right, hw * qs + gpad);
+      const Vec3 eyN = scale(up, hh * qs + gpad);
+      const Vec3 x0 = sub(cc, exN), x1 = add(cc, exN);
+      const Vec3 y0 = scale(eyN, -1.0f), y1 = eyN;
+      const Vec3 v0 = add(x0, y0);
+      const Vec3 v1 = add(x1, y0);
+      const Vec3 v2 = add(x1, y1);
+      const Vec3 v3 = add(x0, y1);
+      tInOwnDraw = true;
+      gTessVertex(tess, v0.x, v0.y, v0.z);
+      gTessVertex(tess, v1.x, v1.y, v1.z);
+      gTessVertex(tess, v2.x, v2.y, v2.z);
+      gTessVertex(tess, v3.x, v3.y, v3.z);
+      if (!frontOnly) {
+        gTessVertex(tess, v3.x, v3.y, v3.z);
+        gTessVertex(tess, v2.x, v2.y, v2.z);
+        gTessVertex(tess, v1.x, v1.y, v1.z);
+        gTessVertex(tess, v0.x, v0.y, v0.z);
+      }
+      tInOwnDraw = false;
+    };
+
+    auto drawRuns = [&](const std::vector<PixelRun> &runs, std::size_t count,
+                        float gpad, float cr, float cg, float cb, float ca) {
+      if (count == 0 || ca <= 0.01f) return;
       int stride = 1;
-      if (eligible > kQuadBudget) {
-        stride = static_cast<int>((eligible + kQuadBudget - 1) /
-                                  kQuadBudget);
+      if (count > kQuadBudget) {
+        stride = static_cast<int>((count + kQuadBudget - 1) / kQuadBudget);
       }
       const std::size_t submitQuads =
-          (eligible + static_cast<std::size_t>(stride) - 1) /
+          (count + static_cast<std::size_t>(stride) - 1) /
           static_cast<std::size_t>(stride);
       gTessBegin(tess, nullptr, 1,
                  static_cast<int>(submitQuads) * 4 * (frontOnly ? 1 : 2),
                  0);
-      const unsigned int tc = gTextColor.load(std::memory_order_relaxed);
-      gTessColor(tess, ((tc >> 16) & 0xFF) / 255.0f,
-                 ((tc >> 8) & 0xFF) / 255.0f,
-                 (tc & 0xFF) / 255.0f, bandAlpha);
+      gTessColor(tess, cr, cg, cb, ca);
       std::size_t emitIdx = 0;
       for (const PixelRun &r : runs) {
-        if (sungChars >= 0 && r.charIdx >= sungChars) {
-          continue;
+        emitRun(r, gpad, stride, emitIdx);
+      }
+      gRenderMesh(ctx, tess, &gMaterial, tex);
+      submittedQuads += submitQuads;
+    };
+    auto drawSilhouette = [&](float gpad,
+                              float cr, float cg, float cb, float ca) {
+      drawRuns(silRuns, glowQuads, gpad, cr, cg, cb, ca);
+    };
+    auto countVisibleRuns = [&](const std::vector<PixelRun> &runs) {
+      std::size_t n = 0;
+      for (const PixelRun &r : runs) {
+        if (sungChars >= 0 && r.charIdx >= sungChars) continue;
+        ++n;
+      }
+      return n;
+    };
+
+    const float gsNow = gGlowStrength.load(std::memory_order_relaxed);
+
+    // 1) 光晕：本项目 4 层 union 外扩 / 上游 5 层距离场柔光。
+    const bool upstreamScheme = gScheme.load(std::memory_order_relaxed) == 1;
+    if (upstreamScheme) {
+      static const float kGlowAlpha5[kGlowLayers5] =
+          {0.040f, 0.050f, 0.065f, 0.080f, 0.105f};
+      for (int layer = 0; layer < kGlowLayers5; ++layer) {
+        const std::vector<PixelRun> &runs = p.glowRuns5[layer];
+        const std::size_t n = countVisibleRuns(runs);
+        if (n == 0) continue;
+        const float passAlpha = it.alpha * kGlowAlpha5[layer] *
+                                (0.55f + 0.85f * gsNow);
+        if (passAlpha <= 0.012f) continue;
+        drawRuns(runs, n, 0.0f, 1.0f, 1.0f, 1.0f, passAlpha);
+      }
+    } else {
+      for (int pass = 0; pass < glowLayers; ++pass) {
+        if (glowQuads == 0) continue;
+        const float passAlpha = it.alpha *
+            (0.24f * (0.35f + 0.85f * gsNow) /
+             (1.0f + 0.85f * static_cast<float>(pass)));
+        if (passAlpha <= 0.012f) continue;
+        const float gpad = p.step * (1.4f + 1.5f * static_cast<float>(pass)) *
+                           (0.45f + 0.90f * gsNow) * it.scale;
+        drawSilhouette(gpad, 1.0f, 1.0f, 1.0f, passAlpha);
+      }
+    }
+
+    // 2) 正常 16 档正面。
+    std::size_t totalRuns = 0;
+    for (int band = normalMinBand; band < kAlphaBands; ++band) {
+      totalRuns += bandQuads[band];
+    }
+    if (totalRuns > 0) {
+      int stride = 1;
+      if (totalRuns > kQuadBudget) {
+        stride = static_cast<int>((totalRuns + kQuadBudget - 1) / kQuadBudget);
+      }
+      const std::size_t submitQuads =
+          (totalRuns + static_cast<std::size_t>(stride) - 1) /
+          static_cast<std::size_t>(stride);
+      gTessBegin(tess, nullptr, 1,
+                 static_cast<int>(submitQuads) * 4 * (frontOnly ? 1 : 2),
+                 0);
+      std::size_t emitIdx = 0;
+      for (int band = normalMinBand; band < kAlphaBands; ++band) {
+        const std::vector<PixelRun> &runs =
+            it.fine ? p.byBandFine[band] : p.byBand[band];
+        const float bandAlpha = upstreamScheme
+                ? (band < kAlphaBands / 2 ? 0.60f : 1.0f)
+                : coverageAlpha(band);
+        gTessColor(tess, 1.0f, 1.0f, 1.0f, bandAlpha * it.alpha);
+        for (const PixelRun &r : runs) {
+          emitRun(r, 0.0f, stride, emitIdx);
         }
-        // 与上面数 eligible 的口径一致：过滤后再计数，保证抽取不越界。
-        if (stride > 1 &&
-            (emitIdx % static_cast<std::size_t>(stride)) != 0) {
-          ++emitIdx;
-          continue;
-        }
-        ++emitIdx;
-        // 横条中心与半尺寸。宽 = 覆盖的格子跨度 + 重叠余量，
-        // 高与原来的单像素一致（q 已含 1.35 倍重叠）。
-        float lx = (r.x0 + r.x1) * 0.5f;
-        // 竖直合并后这条可能跨多行，中心与半高都按实际覆盖区间算。
-        float ly = (r.yLow + r.yHigh) * 0.5f;
-        float hw = ((r.x1 - r.x0) + p.step) * 0.5f + p.step * 0.175f;
-        float hh = (r.yHigh - r.yLow) * 0.5f;
-        // 逐字变换：整条一起缩放/平移，效果与逐像素时一致。
-        if (!xf.empty()) {
-          std::size_t ci = (r.charIdx < 0)
-                               ? 0u
-                               : static_cast<std::size_t>(r.charIdx);
-          if (ci >= xf.size()) {
-            ci = xf.size() - 1;
-          }
-          const CharXform &c = xf[ci];
-          lx = c.cx + (lx - c.cx) * c.scale + c.dx;
-          ly = c.cy + (ly - c.cy) * c.scale + c.dy;
-          hw *= c.scale;
-          hh *= c.scale;
-        }
-        Vec3 world = add(add(anchor, scale(right, lx)), scale(up, ly));
-        float qs = 1.0f;
-        if (dieE > 0.0f) {
-          // 炸散：用横条中心做种子，保证每一帧方向一致，
-          // 否则看起来是「乱跳」而不是「炸开」。
-          const float hx = hashUnit(lx, ly, 1) * 2.0f - 1.0f;
-          const float hy = hashUnit(lx, ly, 2) * 2.0f - 1.0f;
-          const float hz = hashUnit(lx, ly, 3) * 2.0f - 1.0f;
-          const float mag = 0.35f + hashUnit(lx, ly, 4) * 0.95f;
-          // 第三轴取当前 billboard 的法线（right × up），
-          // 不再用生成时残留的 p.normal —— 后者与当前朝向无关。
-          const Vec3 bnorm = norm(cross(right, up));
-          const Vec3 dir = add(add(scale(right, hx), scale(up, hy)),
-                               scale(bnorm, hz));
-          world = add(world, scale(dir, dieE * 1.6f * mag));
-          qs = 1.0f - 0.85f * dieE;
-        }
-        const Vec3 cc = sub(world, cam);
-        // 柔光层已经按距离场轮廓展开，这里不再做逐条外扩。
-        const float gpad = 0.0f;
-        const Vec3 exN = scale(right, hw * qs + gpad);
-        const Vec3 eyN = scale(up, hh * qs + gpad);
-        const Vec3 x0 = sub(cc, exN), x1 = add(cc, exN);
-        const Vec3 y0 = scale(eyN, -1.0f), y1 = eyN;
-        // 绕序必须与原 +Z 面一致：(左下)-(右下)-(右上)-(左上)，
-        // 从正面看是逆时针。反过来写会被背面剔除整面吃掉，
-        // 表现就是「歌词一个像素都不显示」。
-        const Vec3 v0 = add(x0, y0);
-        const Vec3 v1 = add(x1, y0);
-        const Vec3 v2 = add(x1, y1);
-        const Vec3 v3 = add(x0, y1);
-        // 自己的歌词几何不能进空间统计，否则会把「周围有多封闭」评歪。
-        tInOwnDraw = true;
-        gTessVertex(tess, v0.x, v0.y, v0.z);
-        gTessVertex(tess, v1.x, v1.y, v1.z);
-        gTessVertex(tess, v2.x, v2.y, v2.z);
-        gTessVertex(tess, v3.x, v3.y, v3.z);
-        if (!frontOnly) {
-          // 反向面：世界锚定时从背后也能看见字。
-          gTessVertex(tess, v3.x, v3.y, v3.z);
-          gTessVertex(tess, v2.x, v2.y, v2.z);
-          gTessVertex(tess, v1.x, v1.y, v1.z);
-          gTessVertex(tess, v0.x, v0.y, v0.z);
-        }
-        tInOwnDraw = false;
       }
       gRenderMesh(ctx, tess, &gMaterial, tex);
       submittedQuads += submitQuads;
     }
+    if (gGroundGlow.load(std::memory_order_relaxed)) {
+      const float gs = gGlowStrength.load(std::memory_order_relaxed);
+      // 地面光斑改成柔和圆形光斑：旧版画同心方块，用户实测像一块大方块、很丑。
+      // 现在用 9 圈 x 32 段的环形面片拼成连续衰减的圆形光斑，
+      // 中心亮、边缘自然淡出，并带轻微火苗式呼吸抖动。
+      // 顶点仍用相机相对坐标（与歌词顶点一致）。
+      const float gy = cam.y - 1.62f + 0.045f;
+      const float gyRel = gy - cam.y;
+      const float cxRel = p.drawAnchor.x - cam.x;
+      const float czRel = p.drawAnchor.z - cam.z;
+      const float nowF = static_cast<float>(now & 0xFFFFF);
+      const float flicker = 1.0f + 0.045f * std::sin(nowF * 0.012f) +
+                            0.020f * std::sin(nowF * 0.031f + 1.3f);
+      const float rMax = std::min(
+          3.8f, std::max(0.9f, p.step * 230.0f * (0.75f + 0.45f * gs)));
+      const int kRings = 9;
+      const int kSeg = 32;
+      const float twoPi = 6.283185307179586f;
+      for (int ri = 0; ri < kRings; ++ri) {
+        const float t0 = static_cast<float>(ri) / kRings;
+        const float t1 = static_cast<float>(ri + 1) / kRings;
+        const float tm = (t0 + t1) * 0.5f;
+        const float fall = (1.0f - tm) * (1.0f - tm);
+        const float ga = it.alpha * (0.20f + 0.38f * gs) * flicker * fall;
+        if (ga <= 0.010f) {
+          continue;
+        }
+        const float r0 = rMax * t0;
+        const float r1 = rMax * t1;
+        gTessBegin(tess, nullptr, 1, kSeg * 8, 0);
+        // 偏薄荷的暖色，和歌词强调色一致。
+        gTessColor(tess, 0.62f, 0.98f, 0.74f, ga);
+        for (int k = 0; k < kSeg; ++k) {
+          const float a0 = twoPi * static_cast<float>(k) / kSeg;
+          const float a1 = twoPi * static_cast<float>(k + 1) / kSeg;
+          const float c0 = std::cos(a0), s0 = std::sin(a0);
+          const float c1 = std::cos(a1), s1 = std::sin(a1);
+          const float x00 = cxRel + c0 * r0, z00 = czRel + s0 * r0;
+          const float x01 = cxRel + c1 * r0, z01 = czRel + s1 * r0;
+          const float x10 = cxRel + c0 * r1, z10 = czRel + s0 * r1;
+          const float x11 = cxRel + c1 * r1, z11 = czRel + s1 * r1;
+          // 正面（法线朝上）
+          gTessVertex(tess, x00, gyRel, z00);
+          gTessVertex(tess, x01, gyRel, z01);
+          gTessVertex(tess, x11, gyRel, z11);
+          gTessVertex(tess, x10, gyRel, z10);
+          // 反面（双面可见）
+          gTessVertex(tess, x10, gyRel, z10);
+          gTessVertex(tess, x11, gyRel, z11);
+          gTessVertex(tess, x01, gyRel, z01);
+          gTessVertex(tess, x00, gyRel, z00);
+        }
+        gRenderMesh(ctx, tess, &gMaterial, tex);
+        submittedQuads += kSeg * 2;
+      }
     }
   }
   // 日志口径修正：原来打的是 pixels*6（旧统计），与真正提交的几何无关。
@@ -3981,7 +4175,8 @@ void startWorldMesh(const std::string &logPath) {
   }
   logLine(std::string("=== 世界内 3D 歌词（RenderLevel 版）===\n") +
           "日志路径=" + logPath +
-          (gLog == nullptr ? "（打开失败，稍后重试）" : "") + "\n");
+          (gLog == nullptr ? "（打开失败，稍后重试）" : "") + "\n" +
+          "边缘抗锯齿=16档逐顶点alpha/单次提交 栅格=屏幕像素自适应(上限=屏高)\n");
 
   auto resolveFn = reinterpret_cast<ResolveSigFn>(resolvePl(
       "_ZN2pl6memory16resolveSignatureENSt6__ndk117basic_string_viewIcNS1_11char_"
@@ -4459,6 +4654,16 @@ void setWorldText(const std::string &text) { setMeshLine(text); }
 void setWorldWordPop(bool on) {
   gWordPop.store(on, std::memory_order_relaxed);
 }
+void setWorldPopPreset(int v) {
+  gPopPreset.store(std::max(0, std::min(2, v)), std::memory_order_relaxed);
+}
+void setWorldExitPreset(int v) {
+  gExitPreset.store(std::max(0, std::min(4, v)), std::memory_order_relaxed);
+}
+void setWorldScheme(int v) {
+  gScheme.store(v == 1 ? 1 : 0, std::memory_order_relaxed);
+}
+
 void setWorldGlow(bool on) {
   gGlow.store(on, std::memory_order_relaxed);
 }
@@ -4467,10 +4672,10 @@ void setWorldGlowStrength(float s) {
   if (s > 1.0f) s = 1.0f;
   gGlowStrength.store(s, std::memory_order_relaxed);
 }
-
-void setWorldColor(unsigned int argb) {
-  gTextColor.store(argb | 0xFF000000u, std::memory_order_relaxed);
+void setWorldGroundGlow(bool on) {
+  gGroundGlow.store(on, std::memory_order_relaxed);
 }
+
 void setWorldWiggle(bool on) {
   gWiggle.store(on, std::memory_order_relaxed);
 }
@@ -4556,6 +4761,12 @@ bool worldDrawReady() {
 bool worldMeshActive() {
   const long long last = gLastDrawMs.load(std::memory_order_relaxed);
   return gEnabled.load() && last > 0 && (nowMs() - last) < 500;
+}
+
+// 世界是否仍在渲染（与 3D 歌词开关无关）。用于自动播放/离开世界续播。
+bool worldPresent() {
+  const long long last = gLastWorldRenderMs.load(std::memory_order_relaxed);
+  return last > 0 && (nowMs() - last) < 1000;
 }
 
 void setGameTickCallback(void (*cb)()) { gGameTickCb = cb; }

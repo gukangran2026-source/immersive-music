@@ -1,5 +1,5 @@
 #!/bin/sh
-# 6.2: 夜航电台原声 Android View UI + new Java backend + C++ host.
+# 6.5.6: 夜航电台原声 Android View UI + 统一账号中心 + 16 档逐像素几何（优化光晕）/极简小面板 + new Java backend + C++ host.
 set -eu
 ROOT=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${JAVA_HOME:-}" ]; then JAVAC="$JAVA_HOME/bin/javac"; JAVA="$JAVA_HOME/bin/java"; JAR="$JAVA_HOME/bin/jar"; else JAVAC=javac; JAVA=java; JAR=jar; fi
@@ -12,13 +12,6 @@ PRELOADER=${PRELOADER:-$ROOT/deps/preloader}
 FMT=${FMT:-$ROOT/deps/fmt}
 CC=${CC:-clang++}
 STRIP=${STRIP:-llvm-strip}
-# libunwind.a 在 NDK r27 里位于 clang 资源目录（sysroot 的 aarch64 目录没有）；
-# 先用 sysroot 的，找不到就回退到 clang 资源目录。
-UNWIND=${UNWIND:-$SYSROOT/usr/lib/aarch64-linux-android/libunwind.a}
-if [ ! -f "$UNWIND" ]; then
-  UNWIND=$(ls "$SYSROOT"/../lib/clang/*/lib/linux/aarch64/libunwind.a 2>/dev/null | head -1)
-fi
-if [ -z "$UNWIND" ] || [ ! -f "$UNWIND" ]; then echo "libunwind.a not found" >&2; exit 1; fi
 TARGET=${TARGET:-aarch64-linux-android26}
 # Refresh the native UI dex + its class jar before compiling the Java backend.
 sh "$ROOT/tools/build_ui_dex.sh"
@@ -36,10 +29,7 @@ mkdir -p "$ROOT/build/classes" "$ROOT/build/dex" "$ROOT/build/stubs" "$ROOT/dist
   --output "$ROOT/build/dex" \
   $(find "$ROOT/build/classes/com/immersive/rewrite" -name '*.class')
 cp -f "$ROOT/build/dex/classes.dex" "$ROOT/dist/classes.dex"
-CLANG_RES=$(ls -d "$SYSROOT"/../lib/clang/* 2>/dev/null | head -1)
-if [ -z "$CLANG_RES" ]; then echo "clang resource dir not found" >&2; exit 1; fi
 "$CC" --target="$TARGET" --sysroot="$SYSROOT" -std=c++20 -Os -fPIC \
-  -resource-dir "$CLANG_RES" -rtlib=compiler-rt -fuse-ld=lld -nostdlib++ \
   -fvisibility=hidden -fexceptions -DFMT_HEADER_ONLY=1 \
   -I "$PRELOADER/include" -I "$FMT/include" -I "$ROOT/src" \
   -isystem "$SYSROOT/usr/include/c++/v1" -nostdinc++ -shared \
@@ -49,7 +39,7 @@ if [ -z "$CLANG_RES" ]; then echo "clang resource dir not found" >&2; exit 1; fi
   "$ROOT/src/WorldMesh.cpp" "$ROOT/src/FontPick.cpp" \
   "$SYSROOT/usr/lib/aarch64-linux-android/libc++_static.a" \
   "$SYSROOT/usr/lib/aarch64-linux-android/libc++abi.a" \
-  "$UNWIND" \
+  "$SYSROOT/usr/lib/aarch64-linux-android/libunwind.a" \
   -llog -ldl -landroid
 "$STRIP" --strip-all "$ROOT/dist/libmusicmod.so"
 ls -l "$ROOT/dist/libmusicmod.so" "$ROOT/dist/classes.dex" "$ROOT/assets/ui.dex"

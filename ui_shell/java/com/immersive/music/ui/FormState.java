@@ -31,15 +31,23 @@ import android.view.View;
  */
 final class FormState {
 
-    /** 四种形态：Bar/Medium/Large + 6.2.2 新增的小胶囊 Circle。 */
+    /** 三种形态。 */
     enum Form {
         Bar,
         Medium,
         Large,
-        Circle
+        Circle,
+        CircleNotify
     }
 
     private FormState() {}
+
+    /** 小面板是否只画封面（极简 mini）。 */
+    private static boolean sBarCoverOnly;
+
+    static void setBarCoverOnly(boolean on) {
+        sBarCoverOnly = on;
+    }
 
     /** 上次 buildPanel 中降级的控件个数（诊断用）。 */
     private static int sLastDegraded;
@@ -52,6 +60,9 @@ final class FormState {
     static Form formFromName(String name) {
         if (name == null) {
             return Form.Bar;
+        }
+        if (name.startsWith("circlenotify") || name.equals("小胶囊提示")) {
+            return Form.CircleNotify;
         }
         if (name.startsWith("circle") || name.equals("小胶囊")) {
             return Form.Circle;
@@ -74,6 +85,8 @@ final class FormState {
                 return "medium";
             case Circle:
                 return "circle";
+            case CircleNotify:
+                return "circlenotify";
             default:
                 return "bar";
         }
@@ -81,23 +94,23 @@ final class FormState {
 
     /** 是否可拖：单行条与中面板可拖，大面板固定居中。 */
     static boolean isDraggable(Form form) {
-        return form == Form.Bar || form == Form.Medium || form == Form.Circle;
+        return form == Form.Bar || form == Form.Medium || form == Form.Circle
+                || form == Form.CircleNotify;
     }
 
     /** 面板圆角：Pill 26dp，Deck/Station 20dp。 */
     static float radiusFor(Form form) {
-        if (form == Form.Circle) {
+        if (form == Form.Circle || form == Form.CircleNotify) {
             return circleDiameterDp() / 2f;
         }
         if (form == Form.Bar) {
-            // 小面板（单行条）圆角 = 高度的一半：圆弧本身就是半圆，
-            // 它的直径直接决定小胶囊大小。
-            return Math.max(8f, UiShell.barHeightDp() / 2f);
+            return sBarCoverOnly && !UiShell.smallCapsuleMode()
+                    ? 12f : Math.max(8f, UiShell.barHeightDp() / 2f);
         }
         return Tokens.RADIUS_LARGE;
     }
 
-    /** 小胶囊直径 = 小面板（单行条）的圆弧直径 = 小面板高度。 */
+    /** 小胶囊直径 = 小面板高度；改小面板高度时胶囊一起变。 */
     static float circleDiameterDp() {
         return Math.max(8f, UiShell.barHeightDp());
     }
@@ -118,16 +131,40 @@ final class FormState {
         final int screenW = screenW(drag);
         final int screenH = screenH(drag);
         final float d = densityOf(drag);
-        if (form == Form.Circle) {
+        if (form == Form.CircleNotify) {
             final int size = Math.max(1, Math.round(dp(d, circleDiameterDp())));
-            int x;
-            int y;
+            final int ext = Math.max(1, Math.round(dp(d, UiShell.pillNotifyWidthDp())));
+            final int w = size + ext;
+            final int h = size;
+            int x, y;
             if (!firstLayout) {
                 x = drag.rect().x;
                 y = drag.rect().y;
             } else {
-                x = (screenW - size) / 2;
-                y = (screenH - size) / 2;
+                x = (screenW - w) / 2;
+                y = (screenH - h) / 2;
+            }
+            x = Math.max(0, Math.min(Math.max(0, screenW - w), x));
+            y = Math.max(0, Math.min(Math.max(0, screenH - h), y));
+            return new DragController.Rect(x, y, w, h);
+        }
+        if (form == Form.Circle) {
+            final int size = Math.max(1, Math.round(dp(d, circleDiameterDp())));
+            int x, y;
+            if (!firstLayout) {
+                x = drag.rect().x;
+                y = drag.rect().y;
+            } else {
+                // 胶囊和单行条共用位置；有保存位置时不要每次回正中央。
+                final int bx = UiShell.barHomeX();
+                final int by = UiShell.barHomeY();
+                if (bx >= 0 && by >= 0) {
+                    x = bx;
+                    y = by;
+                } else {
+                    x = (screenW - size) / 2;
+                    y = (screenH - size) / 2;
+                }
             }
             x = Math.max(0, Math.min(Math.max(0, screenW - size), x));
             y = Math.max(0, Math.min(Math.max(0, screenH - size), y));
@@ -150,9 +187,15 @@ final class FormState {
             int ly = Math.max(0, Math.min(hiY, cy));
             return new DragController.Rect(lx, ly, w, h);
         }
-        final float wDp = form == Form.Bar ? UiShell.barWidthDp() : Tokens.MEDIUM_W;
-        final float hDp = form == Form.Bar ? UiShell.barHeightDp() : Tokens.MEDIUM_H;
-        final float maxW = form == Form.Bar ? 0.40f : 0.78f;
+        final boolean miniCover = form == Form.Bar && sBarCoverOnly
+                && !UiShell.smallCapsuleMode();
+        final float wDp = form == Form.Bar
+                ? (miniCover ? Tokens.MINI_COVER
+                : (UiShell.pillNotifyBar() ? UiShell.pillNotifyWidthDp() : UiShell.barWidthDp()))
+                : Tokens.MEDIUM_W;
+        final float hDp = form == Form.Bar
+                ? (miniCover ? Tokens.MINI_COVER : UiShell.barHeightDp()) : Tokens.MEDIUM_H;
+        final float maxW = form == Form.Bar ? 0.68f : 0.78f;
         final int w = Math.min(Math.round(dp(d, wDp)), Math.round(screenW * maxW));
         final int h = Math.min(Math.round(dp(d, hDp)), Math.max(1, screenH));
         int x;
@@ -167,11 +210,10 @@ final class FormState {
             x = (screenW - w) / 2;
             y = (screenH - h) / 2;
         }
-        final boolean full = form == Form.Bar;   // 小面板（条子）：整块留在屏内
         final int keep = Math.min(Math.round(dp(d, 56f)), Math.min(w, h));
-        final int loX = full ? 0 : -(w - keep);
-        final int hiX = full ? Math.max(0, screenW - w) : Math.max(loX, screenW - keep);
-        final int hiY = full ? Math.max(0, screenH - h) : Math.max(0, screenH - keep);
+        final int loX = -(w - keep);
+        final int hiX = Math.max(loX, screenW - keep);
+        final int hiY = Math.max(0, screenH - keep);
         x = Math.max(loX, Math.min(hiX, x));
         y = Math.max(0, Math.min(hiY, y));
         return new DragController.Rect(x, y, w, h);
@@ -408,6 +450,7 @@ final class FormState {
         final View listView = view.find(PanelView.ROLE_LIST);
         final ComponentFactory.CanvasList list = findCanvasList(listView);
         if (list != null) {
+            list.setLoading(state.listLoading);
             // 列表四种视图：搜索分类列表 / 歌单列表 / 曲目列表（可能带上下返回行）/ 普通列表。
             final boolean plMode = state.showingPlaylists();
             final boolean inPl = state.favInPlaylist;
@@ -1251,7 +1294,7 @@ final class FormState {
     }
 
     /** MATCH_PARENT 宽、WRAP_CONTENT 高、无上边距（用于头部行）。 */
-    /** 「我的」页（原生 UI 侧自己画的）：三个开关。 */
+    /** 「我的」页（原生 UI 侧自己画的）：保留精简开关。 */
     private static void buildMinePage(Context ctx, android.widget.LinearLayout column,
             PanelView out, UiState state) {
         final android.widget.LinearLayout page = new android.widget.LinearLayout(ctx);
@@ -1261,8 +1304,6 @@ final class FormState {
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         pgp.topMargin = Tokens.dp(ctx, Tokens.SPACE_SM);
         column.addView(page, pgp);
-        addToggleRow(ctx, page, "空间混响", "reverb.toggle", state.reverbOn);
-        addToggleRow(ctx, page, "上传听歌数据", "upload.toggle", state.uploadOn);
         addToggleRow(ctx, page, "关闭中面板（精简）", "mini.toggle", state.miniOff);
 
         // ---- 扫码登录（网易云）----

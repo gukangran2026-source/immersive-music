@@ -45,6 +45,58 @@ final class LegacyLayout {
 
     private LegacyLayout() {}
 
+    // 设置分组折叠状态在本次进程内记住；重建面板后不丢。
+    private static final HashMap<String, Boolean> sCollapsedGroups = new HashMap<>();
+    private static final HashMap<View, ValueAnimator> sGroupAnimators = new HashMap<>();
+    /** 同一滑层重建前的滚动位置；状态更新后接着停在这里，不再拉回顶部。 */
+    private static int sSheetScrollY;
+    private static ScrollView sSheetScrollView;
+    private static final HashMap<String, android.graphics.Bitmap> sQueueCoverCache = new HashMap<>();
+    private static final HashMap<String, Boolean> sQueueCoverLoading = new HashMap<>();
+
+    private static void loadQueueCover(final android.widget.ImageView iv, final String src) {
+        if (iv == null || src == null || src.isEmpty()) return;
+        android.graphics.Bitmap cached = sQueueCoverCache.get(src);
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            return;
+        }
+        iv.setTag(src);
+        if (sQueueCoverLoading.containsKey(src)) return;
+        sQueueCoverLoading.put(src, Boolean.TRUE);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                android.graphics.Bitmap bmp = null;
+                try {
+                    if (src.startsWith("http://") || src.startsWith("https://")) {
+                        final java.net.HttpURLConnection c =
+                                (java.net.HttpURLConnection) new java.net.URL(src).openConnection();
+                        c.setConnectTimeout(8000);
+                        c.setReadTimeout(10000);
+                        c.setRequestProperty("User-Agent", "Mozilla/5.0");
+                        c.setRequestProperty("Referer", "https://www.kugou.com/");
+                        final java.io.InputStream in = c.getInputStream();
+                        bmp = android.graphics.BitmapFactory.decodeStream(in);
+                        in.close();
+                        c.disconnect();
+                    } else {
+                        bmp = android.graphics.BitmapFactory.decodeFile(src);
+                    }
+                } catch (Throwable ignored) {}
+                final android.graphics.Bitmap fb = bmp;
+                iv.post(new Runnable() {
+                    @Override public void run() {
+                        sQueueCoverLoading.remove(src);
+                        if (fb != null) {
+                            sQueueCoverCache.put(src, fb);
+                            if (src.equals(iv.getTag())) iv.setImageBitmap(fb);
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
     // 夜航电台调色板：6.3 起由 MonetPalette 动态派生（非 final，换色后重建取新值）。
     // 初始值 = 默认琥珀种子下的派生结果，static 初始化后由 syncFromMonet() 校准。
     static int C_TEXT = 0xFFF3EAD9;
@@ -89,16 +141,8 @@ final class LegacyLayout {
     private static final float STATION_BOTTOM_DP = 10f;
 
     private static final String[] SRC_NAMES = {"酷狗概念版", "酷狗", "网易云", "本地", "QQ 音乐"};
-    /** 歌源显示/循环顺序（索引语义不能动）：酷狗概念版、酷狗、网易云、QQ 音乐、本地。 */
-    static final int[] SRC_ORDER = {0, 1, 2, 4, 3};
-    /** 3D 歌词颜色预设：0 = 白，1..6 同 UI 配色预设（琥珀/海盐/苔绿/暮紫/珊瑚/樱粉）。 */
-    private static final int[] WORLD_COLOR_PRESETS = {
-            0xFFFFFFFF, 0xFFE7B26B, 0xFF72B8E8, 0xFF8FC98A,
-            0xFFB39AE8, 0xFFEA8D78, 0xFFE89AB8
-    };
-    private static final String[] WORLD_COLOR_NAMES = {
-            "白色", "琥珀", "海盐", "苔绿", "暮紫", "珊瑚", "樱粉"
-    };
+    /** 账号管理只列需要登录的四个音源（本地音乐不参与登录）。 */
+    private static final int[] ACCOUNT_SOURCES = {0, 1, 2, 4};
     private static final int[] SRC_COLORS = {
             0xFF19C37D, 0xFF2E7DFF, 0xFFE53B30, 0xFF8A8F98, 0xFF31C27C
     };
@@ -157,6 +201,8 @@ final class LegacyLayout {
                 return buildLarge(ctx, state);
             case Circle:
                 return buildCircle(ctx, state);
+            case CircleNotify:
+                return buildCircleNotify(ctx, state);
             default:
                 return null;
         }
@@ -205,6 +251,14 @@ final class LegacyLayout {
         return g;
     }
 
+    private static GradientDrawable bgRightRounded(int color, int radiusPx) {
+        final GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadii(new float[]{0f, 0f, radiusPx, radiusPx,
+                radiusPx, radiusPx, 0f, 0f});
+        return g;
+    }
+
     private static GradientDrawable bgStroke(int color, int radiusPx, int strokeColor, int strokePx) {
         final GradientDrawable g = new GradientDrawable();
         g.setColor(color);
@@ -230,72 +284,6 @@ final class LegacyLayout {
         tv.setEllipsize(TextUtils.TruncateAt.END);
         if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
         return tv;
-    }
-
-    /** 跑马灯标题：文字超宽才滚，从右往左走，末尾隔一段空隙接上开头，循环。 */
-    /** 跑马灯（不过 Lang.t：用于用户数据，如歌名）。 */
-    private static TextView marqueeLabelRaw(Context ctx, String text, float spSize, int color, boolean bold) {
-        final MarqueeTextView tv = new MarqueeTextView(ctx);
-        tv.setText(text == null ? "" : text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, SP(ctx, spSize));
-        tv.setTextColor(color);
-        tv.setIncludeFontPadding(false);
-        tv.setSingleLine(true);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
-        return tv;
-    }
-
-    private static TextView marqueeLabel(Context ctx, String text, float spSize, int color, boolean bold) {
-        final MarqueeTextView tv = new MarqueeTextView(ctx);
-        tv.setText(Lang.t(text == null ? "" : text));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, SP(ctx, spSize));
-        tv.setTextColor(color);
-        tv.setIncludeFontPadding(false);
-        tv.setSingleLine(true);
-        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
-        return tv;
-    }
-
-    static final class MarqueeTextView extends TextView {
-        private long startMs;
-
-        MarqueeTextView(Context ctx) {
-            super(ctx);
-        }
-
-        @Override
-        public void setText(CharSequence t, android.widget.TextView.BufferType type) {
-            super.setText(t, type);
-            startMs = android.os.SystemClock.uptimeMillis();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            final CharSequence cs = getText();
-            if (cs == null || cs.length() == 0) {
-                return;
-            }
-            final Paint p = getPaint();
-            p.setColor(getCurrentTextColor());
-            final float tw = p.measureText(cs, 0, cs.length());
-            final int avail = getWidth() - getPaddingLeft() - getPaddingRight();
-            if (avail <= 0 || tw <= avail) {
-                super.onDraw(canvas);   // 能放下：正常画
-                return;
-            }
-            final float gap = Tokens.dp(getContext(), 40f);
-            final float speed = Tokens.dp(getContext(), 30f);   // 30dp/s，跟列表跑马灯一致
-            final float cycle = tw + gap;
-            final long now = android.os.SystemClock.uptimeMillis();
-            final float off = ((now - startMs) / 1000f * speed) % cycle;
-            final float baseline = getBaseline();
-            canvas.save();
-            canvas.clipRect(getPaddingLeft(), 0, getWidth() - getPaddingRight(), getHeight());
-            canvas.drawText(cs, 0, cs.length(), getPaddingLeft() - off, baseline, p);
-            canvas.drawText(cs, 0, cs.length(), getPaddingLeft() - off + cycle, baseline, p);
-            canvas.restore();
-            postInvalidateOnAnimation();
-        }
     }
 
     /** 用户数据（队列名、歌名）不做语言替换，避免英文界面把歌名里的中文词典词改掉。 */
@@ -423,8 +411,32 @@ final class LegacyLayout {
         final int pw = UiShell.panelWidthFor(form);
         final int ph = UiShell.panelHeightFor(form);
         final HotFrame root = new HotFrame(ctx);
-        root.setBackground(bgStroke(panelColor(state), D(ctx, 26f), C_LINE, D(ctx, 0.8f)));
+        final boolean miniCover = state != null && state.miniCover
+                && !UiShell.smallCapsuleMode() && !UiShell.pillNotifyBar();
+        if (miniCover) {
+            root.setBackground(null);
+        } else {
+            root.setBackground(bgStroke(panelColor(state),
+                    D(ctx, Math.max(12f, UiShell.barHeightDp() / 2f)),
+                    C_LINE, D(ctx, 0.8f)));
+        }
         final PanelView out = new PanelView(root);
+
+        if (miniCover) {
+            // 极简小面板：只见封面；点击按正常展开逻辑，尊重「关闭中面板」。
+            final int side = Math.max(1, Math.min(pw, ph));
+            final View cover = ComponentFactory.cover(ctx, Tokens.MINI_COVER);
+            place(root, cover, (pw - side) / 2, (ph - side) / 2, side, side);
+            clickRun(cover, new Runnable() {
+                @Override
+                public void run() {
+                    UiShell.requestForm(FormState.Form.Medium);
+                }
+            });
+            cover.setContentDescription(Lang.t("展开播放机台"));
+            out.register(PanelView.ROLE_COVER, cover);
+            return out;
+        }
 
         final int coverSize = D(ctx, 32f);
         final View cover = ComponentFactory.cover(ctx, 32f);
@@ -432,23 +444,23 @@ final class LegacyLayout {
         out.register(PanelView.ROLE_COVER, cover);
 
         if (UiShell.pillNotifyBar()) {
-            // 切歌提示专用：只有封面 + 歌名（无三大键、无进度条）。
-            final TextView tOnly = marqueeLabel(ctx, "", 13f, 0xFFFFFFFF, true);
-            tOnly.setGravity(Gravity.CENTER_VERTICAL);
-            place(root, tOnly, D(ctx, 48f), 0,
+            // 切歌提示：只展开封面 + 歌名，不带控制键/进度条；宽度按歌名收缩。
+            final TextView titleOnly = label(ctx, "", 13f, C_TEXT, true);
+            titleOnly.setGravity(Gravity.CENTER_VERTICAL);
+            place(root, titleOnly, D(ctx, 48f), 0,
                     Math.max(D(ctx, 20f), pw - D(ctx, 48f) - D(ctx, 12f)), ph);
-            out.register(PanelView.ROLE_TITLE, tOnly);
+            out.register(PanelView.ROLE_TITLE, titleOnly);
             return out;
         }
 
-        final int btn = D(ctx, 44f);
+        final int btn = D(ctx, pw < D(ctx, 300f) ? 40f : 44f);
         final int right = pw - D(ctx, 8f);
         final int expX = right - btn;
         final int nextX = expX - btn;
         final int playX = nextX - btn;
         final int prevX = playX - btn;
 
-        final TextView title = marqueeLabel(ctx, "", 13f, 0xFFFFFFFF, true);
+        final TextView title = label(ctx, "", 13f, C_TEXT, true);
         title.setGravity(Gravity.CENTER_VERTICAL);
         place(root, title, D(ctx, 48f), 0, Math.max(D(ctx, 20f), prevX - D(ctx, 48f) - D(ctx, 4f)), ph);
         out.register(PanelView.ROLE_TITLE, title);
@@ -491,12 +503,43 @@ final class LegacyLayout {
         return out;
     }
 
-    /** 小胶囊（圆）：封面填满圆 + 贴着内沿的环形进度；点一下展开成小面板。 */
+    /** 小胶囊（圆）：封面填满圆 + 贴内沿环形进度；点一下展开回收起前的形态。 */
     private static PanelView buildCircle(Context ctx, UiState state) {
         final int d = UiShell.panelWidthFor(FormState.Form.Circle);
         final HotFrame root = new HotFrame(ctx);
-        root.setBackground(bg(0x00000000, 0));
+        root.setBackground(null);
         final PanelView out = new PanelView(root);
+        final ComponentFactory.CirclePillView pill =
+                (ComponentFactory.CirclePillView) ComponentFactory.circlePill(ctx);
+        place(root, pill, 0, 0, d, d);
+        out.register(PanelView.ROLE_COVER, pill);
+        click(pill, "pill.expand");
+        pill.setContentDescription(Lang.t("展开小面板"));
+        return out;
+    }
+
+    /** 胶囊切歌提示：圆胶囊保持不动，右侧延伸出一块只显示歌名的新部分。 */
+    private static PanelView buildCircleNotify(Context ctx, UiState state) {
+        final FormState.Form form = FormState.Form.CircleNotify;
+        final int pw = UiShell.panelWidthFor(form);
+        final int ph = UiShell.panelHeightFor(form);
+        final HotFrame root = new HotFrame(ctx);
+        final int d = Math.min(pw, ph);
+        // 整个展开层就是一个与胶囊同高、同圆角的药丸；圆胶囊画在最上层。
+        // 不用「左边直角、右边圆角」的拼接块，展开/收起过程也不会露出方形边。
+        root.setBackground(bg(C_CARD, D(ctx, ph / 2f)));
+        final PanelView out = new PanelView(root);
+        final TextView title = labelRaw(ctx,
+                state.title == null ? "" : state.title, 13f, C_TEXT, true);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setBackground(null);
+        title.setPadding(d + D(ctx, 10f), 0, D(ctx, 10f), 0);
+        title.setClickable(true);
+        click(title, "pill.expand");
+        place(root, title, 0, 0, Math.max(1, pw), ph);
+        out.register(PanelView.ROLE_TITLE, title);
         final ComponentFactory.CirclePillView pill =
                 (ComponentFactory.CirclePillView) ComponentFactory.circlePill(ctx);
         place(root, pill, 0, 0, d, d);
@@ -630,7 +673,7 @@ final class LegacyLayout {
         final int nowX = D(ctx, 160f);
         final int nowW = Math.max(D(ctx, 140f), pw - D(ctx, 310f));
 
-        final TextView title = marqueeLabel(ctx, "", 22f, 0xFFFFFFFF, true);
+        final TextView title = label(ctx, "", 22f, C_TEXT, true);
         title.setGravity(Gravity.CENTER_VERTICAL);
         place(root, title, nowX, bodyTop, Math.max(D(ctx, 20f), nowW - D(ctx, 48f)), D(ctx, 30f));
         out.register(PanelView.ROLE_TITLE, title);
@@ -721,7 +764,7 @@ final class LegacyLayout {
         final int cellW = Math.max(D(ctx, 36f), railW / 3);
         final boolean en = Lang.isEnglish();
         final LinearLayout t1 = toolButton(ctx, "queue-bars", en ? "Queue" : "队列",
-                "queue.open", "播放列表");
+                "queue.open", "播放队列");
         place(root, t1, railX, toolsY, cellW, D(ctx, 52f));
         final LinearLayout t2 = toolButton(ctx, "music-note", en ? "Lyrics" : "歌词",
                 "lyric", "歌词");
@@ -768,7 +811,7 @@ final class LegacyLayout {
         final int nowX = rx + coverSize + D(ctx, 12f);
         final int nowW = Math.max(D(ctx, 120f), rw - coverSize - D(ctx, 12f));
 
-        final TextView title = marqueeLabel(ctx, "", 18f, 0xFFFFFFFF, true);
+        final TextView title = label(ctx, "", 18f, C_TEXT, true);
         title.setGravity(Gravity.CENTER_VERTICAL);
         place(root, title, nowX, ry, Math.max(D(ctx, 20f), nowW - D(ctx, 48f)), D(ctx, 30f));
         out.register(PanelView.ROLE_TITLE, title);
@@ -858,7 +901,7 @@ final class LegacyLayout {
         final int toolX = rx + Math.max(0, rw - toolsW);
         final int tY = railY - D(ctx, 6f);
         final int tH = D(ctx, 44f);
-        final IconView tq = icon(ctx, "queue-bars", C_TEXT_DIM, 0, 18f, 18f, "queue.open", "播放列表");
+        final IconView tq = icon(ctx, "queue-bars", C_TEXT_DIM, 0, 18f, 18f, "queue.open", "播放队列");
         place(root, tq, toolX, tY, tH, tH);
         final IconView tl = icon(ctx, "music-note", C_TEXT_DIM, 0, 18f, 18f, "lyric", "歌词");
         place(root, tl, toolX + tH, tY, tH, tH);
@@ -949,7 +992,7 @@ final class LegacyLayout {
             click(back, "queue");
             back.setContentDescription(Lang.t("返回"));
             addChild(lib, back, pad, contentTop, D(ctx, 44f), D(ctx, 44f));
-            final TextView head = label(ctx, "播放列表", 15f, C_TEXT, true);
+            final TextView head = label(ctx, "播放队列", 15f, C_TEXT, true);
             head.setGravity(Gravity.CENTER_VERTICAL);
             addChild(lib, head, pad + D(ctx, 50f), contentTop,
                     Math.max(D(ctx, 40f), innerW - D(ctx, 50f)), D(ctx, 44f));
@@ -1074,6 +1117,17 @@ final class LegacyLayout {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         al.leftMargin = D(ctx, 8f);
         accRow.addView(acc, al);
+        final TextView manage = label(ctx, "账号管理", 11f, C_ACCENT, true);
+        manage.setGravity(Gravity.CENTER);
+        manage.setPadding(D(ctx, 10f), 0, D(ctx, 10f), 0);
+        manage.setBackground(bg(mix(C_RAISE, C_ACCENT, 0.18f), D(ctx, 10f)));
+        manage.setContentDescription(Lang.t("管理全部音源账号"));
+        click(manage, "accountpage.open");
+        final LinearLayout.LayoutParams ml = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, D(ctx, 26f));
+        ml.leftMargin = D(ctx, 6f);
+        accRow.addView(manage, ml);
+        click(accRow, "accountpage.open");
         addChild(mine, accRow, 0, 0, w, D(ctx, 30f));
         out.register(PanelView.ROLE_ACCOUNT, acc);
 
@@ -1145,6 +1199,8 @@ final class LegacyLayout {
         else if (state.queueAddOpen) kind = "queue-add";
         else if (state.worldPageOpen) kind = "world";
         else if (state.floatPageOpen) kind = "float";
+        else if (state.audioPageOpen) kind = "audio";
+        else if (state.accountsPageOpen) kind = "accounts";
         else if (state.settingsPageOpen) kind = "settings";
         else if (state.sourcePickerOpen) kind = "source";
         else if (state.lyricPageOpen) kind = "lyrics";
@@ -1158,9 +1214,10 @@ final class LegacyLayout {
         }
         // 同一滑层因语言/取色/数值更新重建时不重播「从右侧滑入」；真正从关闭到打开
         // 或切换到另一个滑层时才做展开动画。
+        final String prevKind = sLastSheetKind;
         final boolean animateIn = !kind.equals(sLastSheetKind);
         sLastSheetKind = kind;
-        addSheet(ctx, root, out, form, state, pw, ph, kind, animateIn);
+        addSheet(ctx, root, out, form, state, pw, ph, kind, animateIn, prevKind);
     }
 
     /** 滑层遮罩：单独记录卡片，用于滑层区域透明度（与主内容区分开）。 */
@@ -1180,9 +1237,27 @@ final class LegacyLayout {
         if (o.card != null) o.card.setAlpha(a);
     }
 
+    private static boolean isSettingsSurface(String k) {
+        return "settings".equals(k) || "world".equals(k) || "audio".equals(k)
+                || "float".equals(k) || "accounts".equals(k) || "source".equals(k);
+    }
+
+    private static boolean isSettingsSubpage(String k) {
+        return isSettingsSurface(k) && !"settings".equals(k);
+    }
+
     private static void addSheet(final Context ctx, final FrameLayout root, final PanelView out,
                                  final FormState.Form form, final UiState state,
-                                 int pw, int ph, final String kind, final boolean animateIn) {
+                                 int pw, int ph, final String kind, final boolean animateIn,
+                                 final String prevKind) {
+        final boolean queueStyle = "queue".equals(kind) || "queue-add".equals(kind)
+                || "world".equals(kind) || "audio".equals(kind)
+                || "accounts".equals(kind) || "float".equals(kind)
+                || "source".equals(kind);
+        final boolean settingsFlow = prevKind != null && !prevKind.equals(kind)
+                && isSettingsSurface(prevKind) && isSettingsSurface(kind);
+        final boolean returnToSettings = state != null && state.settingsPageOpen
+                && isSettingsSubpage(kind);
         final SheetOverlay overlay = new SheetOverlay(ctx);
         overlay.setBackground(bg(0x99000000, D(ctx, form == FormState.Form.Bar ? 26f : 20f)));
         overlay.setClickable(true);
@@ -1211,6 +1286,14 @@ final class LegacyLayout {
             title = "悬浮歌词";
             closeAction = "floatpage.close";
             closeIcon = "chevron-left";
+        } else if ("audio".equals(kind)) {
+            title = "音效与混音";
+            closeAction = "audiopage.close";
+            closeIcon = "chevron-left";
+        } else if ("accounts".equals(kind)) {
+            title = "账号管理";
+            closeAction = "accountpage.close";
+            closeIcon = "chevron-left";
         } else if ("settings".equals(kind)) {
             title = "设置";
             closeAction = "settings.close";
@@ -1220,7 +1303,8 @@ final class LegacyLayout {
             closeAction = "source.open";
             closeIcon = "close";
         } else if ("queue".equals(kind)) {
-            title = "播放列表";
+            title = (state.queueViewIdx >= 0 && state.queueViewIdx < state.queueNames.length)
+                    ? state.queueNames[state.queueViewIdx] : "播放队列";
             closeAction = "qlist.close";
             closeIcon = "close";
         } else if ("queue-add".equals(kind)) {
@@ -1239,15 +1323,35 @@ final class LegacyLayout {
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(D(ctx, 16f), D(ctx, 6f), D(ctx, 4f), 0);
         final TextView htv = label(ctx, title, 15f, C_TEXT, true);
-
+        if ("queue".equals(kind) && state != null && state.queueViewIdx >= 0
+                && state.queueViewIdx < state.queueNames.length) {
+            htv.setText(state.queueNames[state.queueViewIdx]);
+        }
         htv.setSingleLine(true);
         htv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         head.addView(htv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        if ("lyrics".equals(kind)) {
+            final IconView tr = new IconView(ctx, "translate",
+                    state != null && state.lyricTransOn ? C_ACCENT : C_TEXT_DIM, 0, D(ctx, 18f));
+            tr.setClickable(true);
+            tr.setContentDescription(Lang.t("翻译"));
+            click(tr, "lyric.trans.toggle");
+            pressAnim(tr);
+            head.addView(tr, new LinearLayout.LayoutParams(D(ctx, 44f), D(ctx, 44f)));
+            final IconView ro = new IconView(ctx, "romanization",
+                    state != null && state.lyricRomaOn ? C_ACCENT : C_TEXT_DIM, 0, D(ctx, 18f));
+            ro.setClickable(true);
+            ro.setContentDescription(Lang.t("罗马音"));
+            click(ro, "lyric.roma.toggle");
+            pressAnim(ro);
+            head.addView(ro, new LinearLayout.LayoutParams(D(ctx, 44f), D(ctx, 44f)));
+        }
         final IconView close = new IconView(ctx, closeIcon, C_TEXT_DIM, 0, D(ctx, 18f));
         close.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View ignored) {
-                closeSheetAnimated(overlay, card, actionOnClose);
+                if (returnToSettings) UiShell.dispatchAction(actionOnClose);
+                else closeSheetAnimated(overlay, card, actionOnClose, queueStyle);
             }
         });
         close.setClickable(true);
@@ -1279,6 +1383,20 @@ final class LegacyLayout {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             card.addView(sv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            final int restoreY = animateIn ? 0 : sSheetScrollY;
+            if (animateIn) sSheetScrollY = 0;
+            sSheetScrollView = sv;
+            sv.getViewTreeObserver().addOnScrollChangedListener(
+                    new android.view.ViewTreeObserver.OnScrollChangedListener() {
+                @Override public void onScrollChanged() {
+                    if (sSheetScrollView == sv) sSheetScrollY = sv.getScrollY();
+                }
+            });
+            if (restoreY > 0) {
+                sv.post(new Runnable() {
+                    @Override public void run() { sv.scrollTo(0, restoreY); }
+                });
+            }
             if ("settings".equals(kind)) {
                 fillSettingsSheet(ctx, body, state);
             } else if ("world".equals(kind)) {
@@ -1291,6 +1409,10 @@ final class LegacyLayout {
                 fillQueueAddSheet(ctx, body, state);
             } else if ("float".equals(kind)) {
                 fillFloatSheet(ctx, body, state);
+            } else if ("audio".equals(kind)) {
+                fillAudioSheet(ctx, body, state);
+            } else if ("accounts".equals(kind)) {
+                fillAccountsSheet(ctx, body, state);
             }
             if ("queue".equals(kind)) {
                 final int qv = state.queueViewIdx;
@@ -1298,20 +1420,20 @@ final class LegacyLayout {
                 sQueueSheetLastView = qv;
                 if (animateView) {
                     // 队列列表 ↔ 队列歌曲列表：内容视口轻滑+淡入（标题、返回行和页签不跟着动）。
-                    final float dx = D(ctx, qv >= 0 ? 16f : -16f);
-                    sv.setAlpha(0f);
-                    sv.setTranslationX(dx);
-                    sv.animate().alpha(1f).translationX(0f).setDuration(190L)
-                            .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
-                            .start();
+                    animateContentSlide(sv, D(ctx, qv >= 0 ? 16f : -16f));
                 }
+            }
+            if (settingsFlow) {
+                // 与队列面板点 Default 进入子页相同：标题/卡片不动，只让内容视口轻滑+淡入。
+                animateContentSlide(sv, D(ctx, isSettingsSubpage(kind) ? 16f : -16f));
             }
         }
 
         overlay.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View ignored) {
-                closeSheetAnimated(overlay, card, actionOnClose);
+                if (returnToSettings) UiShell.dispatchAction(actionOnClose);
+                else closeSheetAnimated(overlay, card, actionOnClose, queueStyle);
             }
         });
         card.setOnClickListener(new View.OnClickListener() {
@@ -1323,7 +1445,10 @@ final class LegacyLayout {
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (animateIn) {
-            if ("queue".equals(kind)) {
+            if (settingsFlow) {
+                overlay.setAlpha(1f);
+                card.setTranslationX(0f);
+            } else if (queueStyle) {
                 animateQueueSheetIn(overlay, card, cardW);
             } else {
                 animateSheetIn(overlay, card, cardW);
@@ -1367,46 +1492,219 @@ final class LegacyLayout {
     }
 
     /** 队列面板：列表层（新建/改名/删除）或某个队列的歌曲层（播放/删除，带音源图标）。 */
-    /** 播放列表：就是当前播放队列（点歌时整表复制进来的），无名、不可新建。 */
     private static void fillQueueSheet(final Context ctx, final LinearLayout body, final UiState state) {
-        final String[] q = state == null ? new String[0] : state.queue;
-        if (q == null || q.length == 0) {
-            addQueueHint(ctx, body, "播放列表是空的：点一首歌就会把整张列表建进来");
-            return;
-        }
-        for (int i = 0; i < q.length; i++) {
-            final int idx = i;
-            final LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(D(ctx, 8f), 0, D(ctx, 4f), 0);
-            row.setBackground(bg(i == state.queueIndex ? mix(C_FIELD, C_ACCENT, 0.16f)
-                    : C_FIELD, D(ctx, 10f)));
-            final TextView no = label(ctx, String.valueOf(i + 1), 11f,
-                    i == state.queueIndex ? C_ACCENT : C_TEXT_MUTED, i == state.queueIndex);
-            no.setGravity(Gravity.CENTER);
-            row.addView(no, new LinearLayout.LayoutParams(D(ctx, 24f), D(ctx, 44f)));
-            final String[] parts = splitQueueLabel(q[i]);
-            final LinearLayout col = new LinearLayout(ctx);
-            col.setOrientation(LinearLayout.VERTICAL);
-            final TextView t1 = marqueeLabelRaw(ctx, parts[0], 12.5f, C_TEXT, true);
-            t1.setSingleLine(true);
-            col.addView(t1, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            if (parts[1] != null && parts[1].length() > 0) {
+        final boolean inQueue = state.queueViewIdx >= 0 && state.queueViewIdx < state.queueNames.length;
+        if (inQueue) {
+            final LinearLayout back = new LinearLayout(ctx);
+            back.setOrientation(LinearLayout.HORIZONTAL);
+            back.setGravity(Gravity.CENTER_VERTICAL);
+            back.setPadding(D(ctx, 4f), 0, D(ctx, 4f), 0);
+            final IconView bi = new IconView(ctx, "chevron-left", C_TEXT_DIM, 0, D(ctx, 16f));
+            bi.setClickable(false);
+            back.addView(bi, new LinearLayout.LayoutParams(D(ctx, 20f), D(ctx, 20f)));
+            final TextView bl = label(ctx, "返回队列列表", 12f, C_TEXT_DIM, false);
+            final LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.leftMargin = D(ctx, 4f);
+            back.addView(bl, blp);
+            clickRun(back, new Runnable() {
+                @Override public void run() { UiShell.dispatchAction("qlist.list"); }
+            });
+            back.setClickable(true);
+            final LinearLayout.LayoutParams blp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 38f));
+            blp2.bottomMargin = D(ctx, 4f);
+            body.addView(back, blp2);
+
+            if (state.queueSongLabels.length == 0) {
+                addQueueHint(ctx, body, "队列还是空的");
+                return;
+            }
+            for (int i = 0; i < state.queueSongLabels.length; i++) {
+                final int songIdx = i;
+                final LinearLayout row = new LinearLayout(ctx);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(D(ctx, 6f), 0, 0, 0);
+                row.setBackground(bg(C_FIELD, D(ctx, 10f)));
+                final String srcCode = i < state.queueSongSources.length ? state.queueSongSources[i] : "";
+                final int si = SourceLogos.indexForCode(srcCode);
+                final String cov = i < state.queueSongCovers.length ? state.queueSongCovers[i] : "";
+                if (cov != null && !cov.isEmpty()) {
+                    final android.widget.FrameLayout box = new android.widget.FrameLayout(ctx);
+                    final android.widget.ImageView iv = new android.widget.ImageView(ctx);
+                    iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                    iv.setBackground(bg(C_RAISE, D(ctx, 8f)));
+                    if (si >= 0) iv.setImageBitmap(SourceLogos.get(si));
+                    loadQueueCover(iv, cov);
+                    box.addView(iv, new android.widget.FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    if (si >= 0) {
+                        final android.widget.ImageView badge = new android.widget.ImageView(ctx);
+                        badge.setImageBitmap(SourceLogos.get(si));
+                        badge.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                        badge.setBackground(bg(0xE61B1611, D(ctx, 9f)));
+                        badge.setPadding(D(ctx, 2f), D(ctx, 2f), D(ctx, 2f), D(ctx, 2f));
+                        final android.widget.FrameLayout.LayoutParams badgeLp =
+                                new android.widget.FrameLayout.LayoutParams(
+                                        D(ctx, 18f), D(ctx, 18f), Gravity.END | Gravity.BOTTOM);
+                        badgeLp.rightMargin = D(ctx, 1f);
+                        badgeLp.bottomMargin = D(ctx, 1f);
+                        box.addView(badge, badgeLp);
+                    }
+                    final LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                            D(ctx, 40f), D(ctx, 40f));
+                    ilp.leftMargin = D(ctx, 2f);
+                    ilp.rightMargin = D(ctx, 9f);
+                    row.addView(box, ilp);
+                } else if (si >= 0) {
+                    final android.widget.ImageView iv = new android.widget.ImageView(ctx);
+                    iv.setImageBitmap(SourceLogos.get(si));
+                    iv.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                    final LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                            D(ctx, 24f), D(ctx, 24f));
+                    ilp.leftMargin = D(ctx, 2f);
+                    ilp.rightMargin = D(ctx, 7f);
+                    row.addView(iv, ilp);
+                } else {
+                    final View dot = new View(ctx);
+                    dot.setBackground(circleBg(C_TEXT_MUTED));
+                    final LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                            D(ctx, 8f), D(ctx, 8f));
+                    dlp.leftMargin = D(ctx, 6f);
+                    dlp.rightMargin = D(ctx, 10f);
+                    row.addView(dot, dlp);
+                }
+                final LinearLayout col = new LinearLayout(ctx);
+                col.setOrientation(LinearLayout.VERTICAL);
+                final String[] parts = splitQueueLabel(state.queueSongLabels[i]);
+                final TextView t1 = labelRaw(ctx, parts[0], 12.5f, C_TEXT, true);
+                t1.setSingleLine(true);
+                t1.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                col.addView(t1, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 final TextView t2 = labelRaw(ctx, parts[1], 10.5f, C_TEXT_DIM, false);
                 t2.setSingleLine(true);
                 t2.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 col.addView(t2, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                final IconView del = new IconView(ctx, "trash", C_TEXT_MUTED, 0, D(ctx, 16f));
+                del.setClickable(true);
+                del.setContentDescription(Lang.t("从队列删除"));
+                del.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View ignored) {
+                        UiShell.dispatchAction("qlist.song.delete=" + songIdx);
+                    }
+                });
+                row.addView(del, new LinearLayout.LayoutParams(D(ctx, 44f), D(ctx, 44f)));
+                clickRun(row, new Runnable() {
+                    @Override public void run() { UiShell.dispatchAction("qlist.play=" + songIdx); }
+                });
+                final LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 54f));
+                rlp.bottomMargin = D(ctx, 5f);
+                body.addView(row, rlp);
             }
-            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            return;
+        }
+
+        // 列表层：输入名称 + 新建/保存。
+        final int[] editing = {-1};
+        final LinearLayout inputRow = new LinearLayout(ctx);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        final android.widget.EditText input = new android.widget.EditText(ctx);
+        input.setSingleLine(true);
+        input.setHint(Lang.t("新建队列名称"));
+        input.setTextSize(12.5f);
+        input.setTextColor(C_TEXT);
+        input.setHintTextColor(C_TEXT_MUTED);
+        input.setBackground(bg(C_FIELD, D(ctx, 10f)));
+        input.setPadding(D(ctx, 10f), 0, D(ctx, 10f), 0);
+        final LinearLayout.LayoutParams inpLp = new LinearLayout.LayoutParams(
+                0, D(ctx, 42f), 1f);
+        inputRow.addView(input, inpLp);
+        final TextView submit = label(ctx, "新建", 12f, C_ACCENT_INK, true);
+        submit.setGravity(Gravity.CENTER);
+        submit.setBackground(bg(C_ACCENT, D(ctx, 10f)));
+        submit.setClickable(true);
+        final LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                D(ctx, 60f), D(ctx, 42f));
+        subLp.leftMargin = D(ctx, 6f);
+        inputRow.addView(submit, subLp);
+        submit.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View ignored) {
+                final String name = input.getText() == null ? "" : input.getText().toString().trim();
+                if (name.isEmpty()) {
+                    UiShell.showToast(Lang.t("请输入队列名称"));
+                    return;
+                }
+                if (editing[0] >= 0) {
+                    UiShell.dispatchAction("qlist.rename=" + editing[0] + ":" + b64Name(name));
+                } else {
+                    UiShell.dispatchAction("qlist.create=" + b64Name(name));
+                }
+            }
+        });
+        final LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 44f));
+        inputLp.topMargin = D(ctx, 2f);
+        inputLp.bottomMargin = D(ctx, 10f);
+        body.addView(inputRow, inputLp);
+
+        if (state.queueNames.length == 0) {
+            addQueueHint(ctx, body, "还没有队列：在上面输入名称新建，或点歌曲旁的加号自动建 Default");
+            return;
+        }
+        for (int i = 0; i < state.queueNames.length; i++) {
+            final int qi = i;
+            final String qname = state.queueNames[i];
+            final LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(D(ctx, 4f), 0, 0, 0);
+            row.setBackground(bg(C_FIELD, D(ctx, 10f)));
+            final IconView playQ = new IconView(ctx, "play", C_ACCENT, 0, D(ctx, 16f));
+            playQ.setClickable(true);
+            playQ.setContentDescription(Lang.t("播放队列"));
+            playQ.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View ignored) {
+                    UiShell.dispatchAction("qlist.playqueue=" + qi);
+                }
+            });
+            row.addView(playQ, new LinearLayout.LayoutParams(D(ctx, 44f), D(ctx, 44f)));
+            final TextView name = labelRaw(ctx, qname, 13f, C_TEXT, true);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            final TextView rename = label(ctx, "改名", 11f, C_TEXT_DIM, false);
+            rename.setGravity(Gravity.CENTER);
+            rename.setClickable(true);
+            rename.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View ignored) {
+                    editing[0] = qi;
+                    input.setText(qname);
+                    input.requestFocus();
+                    submit.setText(Lang.t("保存"));
+                }
+            });
+            row.addView(rename, new LinearLayout.LayoutParams(D(ctx, 46f), D(ctx, 44f)));
+            final IconView del = new IconView(ctx, "trash", C_TEXT_MUTED, 0, D(ctx, 16f));
+            del.setClickable(true);
+            del.setContentDescription(Lang.t("删除队列"));
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View ignored) {
+                    UiShell.dispatchAction("qlist.delete=" + qi);
+                }
+            });
+            row.addView(del, new LinearLayout.LayoutParams(D(ctx, 44f), D(ctx, 44f)));
             clickRun(row, new Runnable() {
-                @Override public void run() { UiShell.dispatchAction("playlist.play=" + idx); }
+                @Override public void run() { UiShell.dispatchAction("qlist.select=" + qi); }
             });
             final LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 52f));
-            rlp.bottomMargin = D(ctx, 5f);
+                    ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f));
+            rlp.bottomMargin = D(ctx, 6f);
             body.addView(row, rlp);
         }
     }
@@ -1449,6 +1747,15 @@ final class LegacyLayout {
     }
 
     /** 队列面板从右缘展开：比普通滑层多一个轻微横向放大，强调“展开”。 */
+    /** 队列列表↔歌曲层 与 设置→3D等子页 共用同一内容动画参数（190ms / ±16dp）。 */
+    private static void animateContentSlide(final View sv, final float dx) {
+        sv.setAlpha(0f);
+        sv.setTranslationX(dx);
+        sv.animate().alpha(1f).translationX(0f).setDuration(190L)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
+                .start();
+    }
+
     private static void animateQueueSheetIn(final FrameLayout overlay, final View card, final int cardW) {
         overlay.setAlpha(0f);
         card.setTranslationX(cardW);
@@ -1481,7 +1788,7 @@ final class LegacyLayout {
     }
 
     private static void closeSheetAnimated(final FrameLayout overlay, final View card,
-                                            final String action) {
+                                            final String action, final boolean queueStyle) {
         if (overlay == null) {
             UiShell.dispatchAction(action);
             return;
@@ -1491,17 +1798,104 @@ final class LegacyLayout {
         final int w = card != null && card.getWidth() > 0 ? card.getWidth()
                 : D(overlay.getContext(), 300f);
         final android.view.animation.DecelerateInterpolator dec =
-                new android.view.animation.DecelerateInterpolator(1.6f);
+                new android.view.animation.DecelerateInterpolator(queueStyle ? 1.5f : 1.6f);
+        final int closeMs = queueStyle ? 200 : 150;
         if (card != null) {
-            card.animate().translationX(w).setDuration(150).setInterpolator(dec).start();
+            if (queueStyle) {
+                card.setPivotX(w);
+                card.animate().translationX(w).scaleX(0.92f).setDuration(closeMs)
+                        .setInterpolator(dec).start();
+            } else {
+                card.animate().translationX(w).setDuration(closeMs)
+                        .setInterpolator(dec).start();
+            }
         }
-        overlay.animate().alpha(0f).setDuration(150).setInterpolator(dec).start();
+        overlay.animate().alpha(0f).setDuration(closeMs).setInterpolator(dec).start();
         overlay.postDelayed(new Runnable() {
             @Override
             public void run() {
                 UiShell.dispatchAction(action);
             }
-        }, 150L);
+        }, closeMs);
+    }
+
+    /** 可折叠分组：返回内容容器，标题行负责展开/收起。 */
+    private static LinearLayout addCollapsibleGroup(LinearLayout parent, final Context ctx,
+                                                    final String key, String title,
+                                                    boolean defaultCollapsed) {
+        final boolean collapsed = sCollapsedGroups.containsKey(key)
+                ? sCollapsedGroups.get(key) : defaultCollapsed;
+        final LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView tv = label(ctx, title, 11f, C_TEXT_MUTED, true);
+        header.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        final IconView chev = new IconView(ctx,
+                collapsed ? "chevron-right" : "chevron-down",
+                C_TEXT_MUTED, 0, D(ctx, 14f));
+        chev.setClickable(false);
+        header.addView(chev, new LinearLayout.LayoutParams(D(ctx, 16f), D(ctx, 16f)));
+        header.setPadding(D(ctx, 2f), 0, D(ctx, 2f), 0);
+        final LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(D(ctx, 8f), D(ctx, 6f), D(ctx, 8f), D(ctx, 6f));
+        // 展开内容的淡描边：把一组设置收进同一个视觉容器，避免归属不清。
+        content.setBackground(bgStroke(0x00000000, D(ctx, 10f), C_LINE, D(ctx, 0.8f)));
+        content.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+        final LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 30f));
+        hlp.topMargin = D(ctx, 10f);
+        parent.addView(header, hlp);
+        parent.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        clickRun(header, new Runnable() {
+            @Override public void run() {
+                final ValueAnimator old = sGroupAnimators.remove(content);
+                if (old != null) old.cancel();
+                final boolean expanded = content.getVisibility() == View.VISIBLE;
+                final boolean nowCollapsed = expanded;
+                sCollapsedGroups.put(key, nowCollapsed);
+                chev.setIcon(expanded ? "chevron-right" : "chevron-down");
+                final int start = expanded ? content.getHeight() : 0;
+                final int target;
+                if (expanded) {
+                    target = 0;
+                } else {
+                    final int width = content.getWidth() > 0 ? content.getWidth()
+                            : Math.max(0, parent.getWidth() - parent.getPaddingLeft()
+                                    - parent.getPaddingRight());
+                    content.measure(
+                            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                    target = content.getMeasuredHeight();
+                    content.getLayoutParams().height = 0;
+                    content.setVisibility(View.VISIBLE);
+                    content.requestLayout();
+                }
+                final ValueAnimator anim = ValueAnimator.ofInt(start, target);
+                anim.setDuration(190L);
+                anim.setInterpolator(new android.view.animation.DecelerateInterpolator());
+                anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    @Override public void onAnimationUpdate(ValueAnimator a) {
+                        content.getLayoutParams().height = (Integer) a.getAnimatedValue();
+                        content.requestLayout();
+                    }
+                });
+                anim.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override public void onAnimationEnd(android.animation.Animator a) {
+                        sGroupAnimators.remove(content);
+                        final ViewGroup.LayoutParams lp = content.getLayoutParams();
+                        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                        content.setLayoutParams(lp);
+                        content.setVisibility(nowCollapsed ? View.GONE : View.VISIBLE);
+                        content.requestLayout();
+                    }
+                });
+                sGroupAnimators.put(content, anim);
+                anim.start();
+            }
+        });
+        return content;
     }
 
     private static void addGroupTitle(LinearLayout parent, Context ctx, String text) {
@@ -1553,6 +1947,52 @@ final class LegacyLayout {
         }
     }
 
+    private static String choiceGroup(String action) {
+        if (action.startsWith("font.")) return "font";
+        if (action.startsWith("float.font")) return "float.font";
+        final int eq = action == null ? -1 : action.indexOf('=');
+        return eq > 0 ? action.substring(0, eq) : (action == null ? "" : action);
+    }
+
+    /** 选择行原地刷新：避免设置页整页重建造成文字闪一下。 */
+    static void refreshChoiceGroup(View root, String group, String selectedAction) {
+        if (root == null) return;
+        final Object tag = root.getTag();
+        if (tag instanceof String && ((String) tag).startsWith("choice|")) {
+            final String[] p = ((String) tag).split("\\|", 3);
+            if (p.length == 3 && p[1].equals(group) && root instanceof ViewGroup) {
+                final ViewGroup row = (ViewGroup) root;
+                final boolean sel = p[2].equals(selectedAction);
+                if (row.getChildCount() > 0 && row.getChildAt(0) instanceof TextView) {
+                    final TextView tv = (TextView) row.getChildAt(0);
+                    tv.setTextColor(sel ? C_ACCENT : C_TEXT);
+                    tv.setTypeface(android.graphics.Typeface.DEFAULT,
+                            sel ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+                }
+                if (row.getChildCount() > 1 && row.getChildAt(1) instanceof IconView) {
+                    ((IconView) row.getChildAt(1)).setInk(sel ? C_ACCENT : C_TEXT_MUTED);
+                    row.getChildAt(1).setAlpha(sel ? 1f : 0f);
+                }
+            }
+        }
+        if (root instanceof ViewGroup) {
+            final ViewGroup g = (ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++) refreshChoiceGroup(g.getChildAt(i), group, selectedAction);
+        }
+    }
+
+    static void updateSmallModeVisibility(View root, boolean capsule) {
+        if (root == null) return;
+        final Object tag = root.getTag();
+        if ("mode:small".equals(tag)) root.setVisibility(capsule ? View.GONE : View.VISIBLE);
+        if ("mode:capsule".equals(tag)) root.setVisibility(capsule ? View.VISIBLE : View.GONE);
+        if ("mode:medtime".equals(tag)) root.setVisibility(UiShell.medCollapseOn() ? View.VISIBLE : View.GONE);
+        if (root instanceof ViewGroup) {
+            final ViewGroup g = (ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++) updateSmallModeVisibility(g.getChildAt(i), capsule);
+        }
+    }
+
     private static void addChoiceRow(LinearLayout parent, final Context ctx, String title,
                                      final String action, boolean selected) {
         final LinearLayout row = new LinearLayout(ctx);
@@ -1567,7 +2007,14 @@ final class LegacyLayout {
         check.setClickable(false);
         row.addView(check, new LinearLayout.LayoutParams(D(ctx, 18f), D(ctx, 18f)));
         row.setPadding(D(ctx, 2f), 0, D(ctx, 2f), 0);
-        click(row, action);
+        final String group = choiceGroup(action);
+        row.setTag("choice|" + group + "|" + action);
+        clickRun(row, new Runnable() {
+            @Override public void run() {
+                refreshChoiceGroup(row.getRootView(), group, action);
+                UiShell.dispatchAction(action);
+            }
+        });
         parent.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 44f)));
     }
@@ -1632,7 +2079,13 @@ final class LegacyLayout {
     }
 
     private static void fillSettingsSheet(Context ctx, LinearLayout body, final UiState state) {
-        addGroupTitle(body, ctx, "取色");
+        // 按常用度排序：歌词/面板/播放在前；取色、透明度、界面语言默认折叠。
+        final LinearLayout lyrics = addCollapsibleGroup(body, ctx, "g.lyrics", "歌词", false);
+        final LinearLayout panel = addCollapsibleGroup(body, ctx, "g.panel", "面板", false);
+        final LinearLayout play = addCollapsibleGroup(body, ctx, "g.play", "播放", false);
+        final LinearLayout color = addCollapsibleGroup(body, ctx, "g.color", "取色", true);
+        final LinearLayout opacity = addCollapsibleGroup(body, ctx, "g.opacity", "透明度", true);
+        final LinearLayout ui = addCollapsibleGroup(body, ctx, "g.ui", "界面", true);
         final View preview = new View(ctx);
         preview.setBackground(bg(C_ACCENT, D(ctx, 14f)));
         final LinearLayout prefRow = new LinearLayout(ctx);
@@ -1651,7 +2104,7 @@ final class LegacyLayout {
                 12f, C_ACCENT, true);
         prefRow.addView(curModeTv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        body.addView(prefRow, new LinearLayout.LayoutParams(
+        color.addView(prefRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 36f)));
 
         final LinearLayout modeRow = new LinearLayout(ctx);
@@ -1672,7 +2125,7 @@ final class LegacyLayout {
         final LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f));
         modeLp.bottomMargin = D(ctx, 4f);
-        body.addView(modeRow, modeLp);
+        color.addView(modeRow, modeLp);
 
         if (curMode == MonetPalette.MODE_PRESET) {
             final LinearLayout swRow = new LinearLayout(ctx);
@@ -1685,7 +2138,7 @@ final class LegacyLayout {
                 sw.setContentDescription(Lang.t(MonetPalette.PRESET_NAMES[i]));
                 swRow.addView(sw, new LinearLayout.LayoutParams(0, D(ctx, 44f), 1f));
             }
-            body.addView(swRow, new LinearLayout.LayoutParams(
+            color.addView(swRow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f)));
         } else if (curMode == MonetPalette.MODE_MANUAL) {
             // 手动：色相 0..359 + 饱和度 15..100；拖动只更新预览，松手才重建整块界面。
@@ -1699,7 +2152,7 @@ final class LegacyLayout {
             final TextView hv = label(ctx, hueBox[0] + "°", 12f, C_TEXT_DIM, true);
             hueHead.addView(hv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            body.addView(hueHead, new LinearLayout.LayoutParams(
+            color.addView(hueHead, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 22f)));
             final ComponentFactory.CanvasProgress hueBar =
                     new ComponentFactory.CanvasProgress(ctx, false,
@@ -1718,7 +2171,7 @@ final class LegacyLayout {
                     }
                 }
             });
-            body.addView(hueBar, new LinearLayout.LayoutParams(
+            color.addView(hueBar, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 40f)));
 
             final LinearLayout satHead = new LinearLayout(ctx);
@@ -1729,7 +2182,7 @@ final class LegacyLayout {
             final TextView sv = label(ctx, satBox[0] + "%", 12f, C_TEXT_DIM, true);
             satHead.addView(sv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            body.addView(satHead, new LinearLayout.LayoutParams(
+            color.addView(satHead, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 22f)));
             final ComponentFactory.CanvasProgress satBar =
                     new ComponentFactory.CanvasProgress(ctx, false,
@@ -1750,92 +2203,120 @@ final class LegacyLayout {
                     }
                 }
             });
-            body.addView(satBar, new LinearLayout.LayoutParams(
+            color.addView(satBar, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 40f)));
         }
 
-        addGroupTitle(body, ctx, "透明度");
         // 透明度拆成三个独立区域：背景 / 控件内容 / 滑层。背景仍存到 Backend 的
         // sAlpha（与旧配置兼容），内容与滑层存 UI 自己的 nightdeck_layers。
-        addLayerOpacity(ctx, body, "面板背景", Math.max(35, Math.min(100, UiShell.panelOpacity())),
+        addLayerOpacity(ctx, opacity, "面板背景", Math.max(35, Math.min(100, UiShell.panelOpacity())),
                 new OpacitySetter() {
                     @Override public void onOpacity(int pct, boolean committed) {
                         UiShell.panelOpacityChanged(pct, committed);
                     }
                 });
-        addLayerOpacity(ctx, body, "控件区域", Math.max(35, Math.min(100, UiShell.contentOpacity())),
+        addLayerOpacity(ctx, opacity, "控件区域", Math.max(35, Math.min(100, UiShell.contentOpacity())),
                 new OpacitySetter() {
                     @Override public void onOpacity(int pct, boolean committed) {
                         UiShell.contentOpacityChanged(pct, committed);
                     }
                 });
-        addLayerOpacity(ctx, body, "滑层区域", Math.max(35, Math.min(100, UiShell.sheetOpacity())),
+        addLayerOpacity(ctx, opacity, "滑层区域", Math.max(35, Math.min(100, UiShell.sheetOpacity())),
                 new OpacitySetter() {
                     @Override public void onOpacity(int pct, boolean committed) {
                         UiShell.sheetOpacityChanged(pct, committed);
                     }
                 });
 
-        addGroupTitle(body, ctx, "播放");
-        addSwitchRow(body, ctx, "自动播放", "autoPlay.toggle", state.autoPlay);
-        addSwitchRow(body, ctx, "离开世界继续播放", "continueOutsideWorld.toggle",
+        addActionRow(play, ctx, "音效与混音", "audiopage.open");
+        addSwitchRow(play, ctx, "进入世界自动播放", "autoPlay.toggle", state.autoPlay);
+        addSwitchRow(play, ctx, "离开世界继续播放", "continueOutsideWorld.toggle",
                 state.continueOutsideWorld);
-        addSwitchRow(body, ctx, "空间混响", "reverb.toggle", state.reverbOn);
 
-        addGroupTitle(body, ctx, "界面与面板");
-        addSwitchRow(body, ctx, "关闭中面板（精简）", "mini.toggle", state.miniOff);
-        addSwitchRow(body, ctx, "打开容器/暂停页隐藏面板", "guiGate.toggle",
+        final boolean capsuleMode = UiShell.smallCapsuleMode();
+        addGroupTitle(panel, ctx, "小面板形态（二选一）");
+        addChoiceRow(panel, ctx, "小面板", "smallmode=0", !capsuleMode);
+        addChoiceRow(panel, ctx, "胶囊", "smallmode=1", capsuleMode);
+
+        addSwitchRow(panel, ctx, "关闭中面板（精简）", "mini.toggle", state.miniOff);
+        addSwitchRow(panel, ctx, "打开容器/暂停页隐藏面板", "guiGate.toggle",
                 state.hideOnContainer);
-        final TextView lang = label(ctx,
-                "界面语言：" + (state.english ? "English" : "中文"), 13f, C_TEXT, false);
-        lang.setGravity(Gravity.CENTER_VERTICAL);
-        lang.setPadding(D(ctx, 2f), 0, D(ctx, 2f), 0);
-        click(lang, "lang.toggle");
-        body.addView(lang, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f)));
-
-        addIntSlider(ctx, body, "小面板长度", UiShell.barWidthDp(), 200, 480, "dp",
+        final LinearLayout smallModeBox = new LinearLayout(ctx);
+        smallModeBox.setOrientation(LinearLayout.VERTICAL);
+        smallModeBox.setTag("mode:small");
+        addSwitchRow(smallModeBox, ctx, "极简小面板（仅封面，点击展开）", "minicover.toggle",
+                state.miniCover);
+        smallModeBox.setVisibility(capsuleMode ? View.GONE : View.VISIBLE);
+        panel.addView(smallModeBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        addIntSlider(ctx, panel, "小面板长度", UiShell.barWidthDp(), 240, 560, " dp",
                 new IntSetter() {
                     @Override public void onValue(int v, boolean committed) {
                         UiShell.barSizeChanged(v, UiShell.barHeightDp(), committed);
                     }
                 });
-        addIntSlider(ctx, body, "小面板大小", UiShell.barHeightDp(), 44, 96, "dp",
+        addIntSlider(ctx, panel, "小面板高度", UiShell.barHeightDp(), 48, 96, " dp",
                 new IntSetter() {
                     @Override public void onValue(int v, boolean committed) {
                         UiShell.barSizeChanged(UiShell.barWidthDp(), v, committed);
                     }
                 });
-
-        addGroupTitle(body, ctx, "歌词");
-        addActionRow(body, ctx, "3D 歌词设置", "worldpage.open");
-        addSwitchRow(body, ctx, "屏幕悬浮歌词", "floatlyric.toggle", state.floatLyricOn);
-        addActionRow(body, ctx, "悬浮歌词外观", "floatpage.open");
-
-        addGroupTitle(body, ctx, "数据");
-        addSwitchRow(body, ctx, "上传听歌数据", "upload.toggle", state.uploadOn);
-
-        addGroupTitle(body, ctx, "小胶囊");
-        addIntSlider(ctx, body, "小胶囊透明度", UiShell.pillAlphaPct(), 0, 100, "%",
+        addSwitchRow(panel, ctx, "中面板闲置自动收起", "medcollapse.toggle",
+                UiShell.medCollapseOn());
+        final LinearLayout medTimeBox = new LinearLayout(ctx);
+        medTimeBox.setOrientation(LinearLayout.VERTICAL);
+        medTimeBox.setTag("mode:medtime");
+        addIntSlider(ctx, medTimeBox, "中面板自动收起时间", UiShell.medCollapseSec(),
+                1, 60, " 秒",
+                new IntSetter() {
+                    @Override public void onValue(int v, boolean committed) {
+                        UiShell.medCollapseSecChanged(v, committed);
+                    }
+                });
+        medTimeBox.setVisibility(UiShell.medCollapseOn() ? View.VISIBLE : View.GONE);
+        panel.addView(medTimeBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final LinearLayout capsuleBox = new LinearLayout(ctx);
+        capsuleBox.setOrientation(LinearLayout.VERTICAL);
+        capsuleBox.setTag("mode:capsule");
+        addGroupTitle(capsuleBox, ctx, "胶囊");
+        addIntSlider(ctx, capsuleBox, "小胶囊透明度", UiShell.pillAlphaPct(), 0, 100, "%",
                 new IntSetter() {
                     @Override public void onValue(int v, boolean committed) {
                         UiShell.pillAlphaChanged(v, committed);
                     }
                 });
-        addIntSlider(ctx, body, "自动收成小胶囊（0=关闭）", UiShell.pillCollapseSec(), 0, 60, " 秒",
+        addIntSlider(ctx, capsuleBox, "自动收成小胶囊（0=关闭）", UiShell.pillCollapseSec(),
+                0, 60, " 秒",
                 new IntSetter() {
                     @Override public void onValue(int v, boolean committed) {
                         UiShell.pillCollapseSecChanged(v, committed);
                     }
                 });
-        addSwitchRow(body, ctx, "切歌时展开小胶囊提示歌名", "pill.notify.toggle",
+        addSwitchRow(capsuleBox, ctx, "切歌时延伸歌名条", "pill.notify.toggle",
                 UiShell.pillNotifyOn());
-        addIntSlider(ctx, body, "切歌提示停留", UiShell.pillNotifySec(), 0, 10, " 秒",
+        addIntSlider(ctx, capsuleBox, "切歌提示停留", UiShell.pillNotifySec(), 0, 10, " 秒",
                 new IntSetter() {
                     @Override public void onValue(int v, boolean committed) {
                         UiShell.pillNotifySecChanged(v, committed);
                     }
                 });
+        capsuleBox.setVisibility(capsuleMode ? View.VISIBLE : View.GONE);
+        panel.addView(capsuleBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addActionRow(lyrics, ctx, "3D 歌词设置", "worldpage.open");
+        addSwitchRow(lyrics, ctx, "屏幕悬浮歌词", "floatlyric.toggle", state.floatLyricOn);
+        addActionRow(lyrics, ctx, "悬浮歌词外观", "floatpage.open");
+
+        final TextView lang = label(ctx,
+                "界面语言：" + (state.english ? "English" : "中文"), 13f, C_TEXT, false);
+        lang.setGravity(Gravity.CENTER_VERTICAL);
+        lang.setPadding(D(ctx, 2f), 0, D(ctx, 2f), 0);
+        click(lang, "lang.toggle");
+        ui.addView(lang, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f)));
+
     }
 
     interface IntSetter {
@@ -1866,8 +2347,7 @@ final class LegacyLayout {
         bar.setTicks(false);
         bar.setShowThumb(true);
         bar.setSeekListener(new ComponentFactory.CanvasProgress.SeekListener() {
-            @Override
-            public void onSeek(int percent, boolean committed) {
+            @Override public void onSeek(int percent, boolean committed) {
                 final int v = min + Math.round(percent * (max - min) / 100f);
                 value.setText(v + suffix);
                 setter.onValue(v, committed);
@@ -1909,61 +2389,70 @@ final class LegacyLayout {
         parent.addView(box, lp);
     }
 
+    private static void fillAudioSheet(Context ctx, LinearLayout body, final UiState state) {
+        // 音效与混音：实际处理已删除，仅保留设置入口和空页面占位。
+    }
+
     private static void fillWorldSheet(Context ctx, LinearLayout body, UiState state) {
-        addGroupTitle(body, ctx, "世界内显示");
-        addSwitchRow(body, ctx, "世界内 3D 歌词", "world.3d", state.w3dOn);
-        addSwitchRow(body, ctx, "逐词显示", "world.reveal", state.wReveal);
-        addSwitchRow(body, ctx, "逐字抖动", "world.wiggle", state.wWiggle);
-        addSwitchRow(body, ctx, "字体发光", "world.glow", state.wGlow);
-        addSwitchRow(body, ctx, "相邻字合并", "world.merge", state.wMerge);
-        addSwitchRow(body, ctx, "弹出特效", "world.pop", state.wPop);
-        addSwitchRow(body, ctx, "穿墙可见", "world.wall", state.wWall);
+        // 常用/核心在前展开；字体、特效、数值作为子集默认折叠。
+        final LinearLayout scheme = addCollapsibleGroup(body, ctx, "w.scheme", "3D歌词方案", false);
+        addChoiceRow(scheme, ctx, "本项目方案（16 档）", "world.scheme=0", state.wScheme == 0);
+        addChoiceRow(scheme, ctx, "上游方案（5 层柔光）", "world.scheme=1", state.wScheme == 1);
+        final LinearLayout display = addCollapsibleGroup(body, ctx, "w.display", "显示", false);
+        final LinearLayout follow = addCollapsibleGroup(body, ctx, "w.follow", "位置与跟随", false);
+        final LinearLayout font = addCollapsibleGroup(body, ctx, "w.font", "字体", true);
+        final LinearLayout effects = addCollapsibleGroup(body, ctx, "w.effects", "特效", true);
+        final LinearLayout values = addCollapsibleGroup(body, ctx, "w.values", "数值", true);
 
-        addGroupTitle(body, ctx, "颜色");
-        final LinearLayout wcRow = new LinearLayout(ctx);
-        wcRow.setOrientation(LinearLayout.HORIZONTAL);
-        wcRow.setGravity(Gravity.CENTER_VERTICAL);
-        for (int wci = 0; wci < WORLD_COLOR_PRESETS.length; wci++) {
-            final View wsw = colorSwatch(ctx, WORLD_COLOR_PRESETS[wci],
-                    wci == state.wColorIndex, "world.color=" + wci);
-            wsw.setContentDescription(Lang.t(WORLD_COLOR_NAMES[wci]));
-            wcRow.addView(wsw, new LinearLayout.LayoutParams(0, D(ctx, 44f), 1f));
-        }
-        body.addView(wcRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 48f)));
+        addSwitchRow(display, ctx, "世界内 3D 歌词", "world.3d", state.w3dOn);
+        addSwitchRow(display, ctx, "逐词显示", "world.reveal", state.wReveal);
+        addSwitchRow(display, ctx, "字体发光", "world.glow", state.wGlow);
+        addSwitchRow(display, ctx, "穿墙可见", "world.wall", state.wWall);
+        addSwitchRow(display, ctx, "显示翻译", "world.trans", state.wTrans);
+        addSwitchRow(display, ctx, "显示罗马音", "world.roma", state.wRoma);
 
-        addGroupTitle(body, ctx, "字体");
-        addChoiceRow(body, ctx, "内置 霞鹜文楷（默认）", "font.mode=0", state.worldFontMode == 0);
-        addChoiceRow(body, ctx, "系统字体", "font.mode=2", state.worldFontMode == 2);
+        addSwitchRow(follow, ctx, "跟随玩家", "world.follow", state.wFollow);
+        addSwitchRow(follow, ctx, "随视角转动而移动", "world.viewfollow", state.wViewFollow);
+        addSwitchRow(follow, ctx, "视野拉回", "world.keep", state.wKeep);
+        addSwitchRow(follow, ctx, "跟随惯性", "world.inertia", state.wInertia);
+        addSwitchRow(follow, ctx, "方向锁定", "world.facelock", state.wFaceLock);
+        addSwitchRow(follow, ctx, "跑动后退", "world.adaptive", state.wAdaptive);
+
+        addChoiceRow(font, ctx, "内置 霞鹜文楷（默认）", "font.mode=0",
+                state.worldFontMode == 0);
+        addChoiceRow(font, ctx, "系统字体", "font.mode=2", state.worldFontMode == 2);
         final String[] importedFonts = state.fontNames == null ? new String[0] : state.fontNames;
         for (int fi = 0; fi < importedFonts.length; fi++) {
             final String fn = importedFonts[fi];
             final boolean sel = state.worldFontMode == 3 && fn.equals(state.worldFontFile);
-            addChoiceRow(body, ctx, fn, "font.pick=" + b64Name(fn), sel);
+            addChoiceRow(font, ctx, fn, "font.pick=" + b64Name(fn), sel);
         }
-        addActionRow(body, ctx, "导入字体文件…", "font.import");
+        addActionRow(font, ctx, "导入字体文件…", "font.import");
         final TextView fhint = label(ctx,
                 "默认只加载内置字体；导入的字体需手动选择才会启用", 10.5f, C_TEXT_MUTED, false);
         fhint.setPadding(D(ctx, 2f), 0, D(ctx, 2f), D(ctx, 6f));
-        body.addView(fhint, new LinearLayout.LayoutParams(
+        font.addView(fhint, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        addGroupTitle(body, ctx, "位置与跟随");
-        addSwitchRow(body, ctx, "跟随玩家", "world.follow", state.wFollow);
-        addSwitchRow(body, ctx, "上下跟随", "world.followv", state.wFollowV);
-        addSwitchRow(body, ctx, "随视角转动而移动", "world.viewfollow", state.wViewFollow);
-        addSwitchRow(body, ctx, "跟随惯性", "world.inertia", state.wInertia);
-        addSwitchRow(body, ctx, "超出拉回", "world.keep", state.wKeep);
-        addSwitchRow(body, ctx, "方向锁定", "world.facelock", state.wFaceLock);
-        addSwitchRow(body, ctx, "自适应", "world.adaptive", state.wAdaptive);
+        addSwitchRow(effects, ctx, "逐字抖动", "world.wiggle", state.wWiggle);
+        addSwitchRow(effects, ctx, "相邻字合并", "world.merge", state.wMerge);
+        addSwitchRow(effects, ctx, "弹出特效", "world.pop", state.wPop);
+        addChoiceRow(effects, ctx, "弹出：弹跳", "world.poppreset=0", state.wPopPreset == 0);
+        addChoiceRow(effects, ctx, "弹出：放大", "world.poppreset=1", state.wPopPreset == 1);
+        addChoiceRow(effects, ctx, "弹出：上浮", "world.poppreset=2", state.wPopPreset == 2);
+        addChoiceRow(effects, ctx, "消失：炸散", "world.exitpreset=0", state.wExitPreset == 0);
+        addChoiceRow(effects, ctx, "消失：上浮", "world.exitpreset=1", state.wExitPreset == 1);
+        addChoiceRow(effects, ctx, "消失：下坠", "world.exitpreset=2", state.wExitPreset == 2);
+        addChoiceRow(effects, ctx, "消失：收缩", "world.exitpreset=3", state.wExitPreset == 3);
+        addChoiceRow(effects, ctx, "消失：淡出", "world.exitpreset=4", state.wExitPreset == 4);
+        addSwitchRow(effects, ctx, "照亮地面", "world.groundglow", state.wGroundGlow);
 
-        addGroupTitle(body, ctx, "数值");
-        addSliderRow(body, ctx, "dist", state.wDistPct);
-        addSliderRow(body, ctx, "lift", state.wLiftPct);
-        addSliderRow(body, ctx, "px", state.wPxPct);
-        addSliderRow(body, ctx, "adaptstr", state.wAdaptPct);
-        addSliderRow(body, ctx, "delay", state.wDelayPct);
-        addSliderRow(body, ctx, "glowstr", state.wGlowPct);
+        addSliderRow(values, ctx, "dist", state.wDistPct);
+        addSliderRow(values, ctx, "lift", state.wLiftPct);
+        addSliderRow(values, ctx, "px", state.wPxPct);
+        addSliderRow(values, ctx, "adaptstr", state.wAdaptPct);
+        addSliderRow(values, ctx, "delay", state.wDelayPct);
+        addSliderRow(values, ctx, "glowstr", state.wGlowPct);
 
         final TextView reset = label(ctx, "恢复默认", 13f, C_TEXT, true);
         reset.setGravity(Gravity.CENTER);
@@ -2028,8 +2517,7 @@ final class LegacyLayout {
 
     private static void fillSourceSheet(Context ctx, LinearLayout body, final UiState state) {
         final int cur = srcIndex(state);
-        for (int oi = 0; oi < SRC_ORDER.length; oi++) {
-            final int i = SRC_ORDER[oi];
+        for (int i = 0; i < SRC_NAMES.length; i++) {
             final int idx = i;
             final boolean selected = i == cur;
             final LinearLayout row = new LinearLayout(ctx);
@@ -2060,8 +2548,109 @@ final class LegacyLayout {
             click(row, "source.pick=" + i);
             final LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 52f));
-            rlp.topMargin = oi == 0 ? 0 : D(ctx, 4f);
+            rlp.topMargin = i == 0 ? 0 : D(ctx, 4f);
             body.addView(row, rlp);
+        }
+    }
+
+    /** 账号管理：四个音源独立登录，统一在这里登录/退出/刷新/领会员。 */
+    private static void fillAccountsSheet(Context ctx, LinearLayout body, final UiState state) {
+        if (state == null) return;
+        addGroupTitle(body, ctx, "已登录 " + state.loggedAccountCount() + " / "
+                + ACCOUNT_SOURCES.length);
+        final TextView note = label(ctx, "各音源账号独立保存，切换音源不会丢失登录。",
+                11f, C_TEXT_DIM, false);
+        note.setSingleLine(false);
+        body.addView(note, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        addActionRow(body, ctx, "刷新账号资料", "account.refresh");
+
+        for (int i = 0; i < ACCOUNT_SOURCES.length; ++i) {
+            final int src = ACCOUNT_SOURCES[i];
+            final boolean logged = state.accountLoggedAt(src);
+            final String status = state.accountLabelAt(src);
+            final String msg = state.accountMsgAt(src);
+            final LinearLayout card = new LinearLayout(ctx);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(D(ctx, 12f), D(ctx, 10f), D(ctx, 12f), D(ctx, 10f));
+            card.setBackground(bgStroke(mix(C_RAISE, SourceLogos.primary(src), 0.08f),
+                    D(ctx, 12f), C_LINE, D(ctx, 0.8f)));
+
+            final LinearLayout head = new LinearLayout(ctx);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            final android.widget.ImageView logo = new android.widget.ImageView(ctx);
+            final android.graphics.Bitmap lb = SourceLogos.get(src);
+            if (lb != null) {
+                logo.setImageBitmap(lb);
+                logo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+            } else {
+                logo.setBackground(circleBg(SourceLogos.primary(src)));
+            }
+            head.addView(logo, new LinearLayout.LayoutParams(D(ctx, 26f), D(ctx, 26f)));
+            final LinearLayout titles = new LinearLayout(ctx);
+            titles.setOrientation(LinearLayout.VERTICAL);
+            titles.setPadding(D(ctx, 10f), 0, 0, 0);
+            final TextView name = label(ctx, srcName(src), 13f, C_TEXT, true);
+            titles.addView(name, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            final TextView st = label(ctx, status, 11f,
+                    logged ? C_TEXT_DIM : C_TEXT_MUTED, false);
+            titles.addView(st, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            head.addView(titles, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            card.addView(head, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            if (msg != null && msg.length() > 0) {
+                final TextView m = label(ctx, msg, 11f,
+                        logged ? C_ACCENT : C_TEXT_MUTED, false);
+                m.setSingleLine(false);
+                final LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mlp.topMargin = D(ctx, 6f);
+                card.addView(m, mlp);
+            }
+
+            if (logged) {
+                final LinearLayout btnRow = new LinearLayout(ctx);
+                btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                final View relogin = ComponentFactory.rowButton(ctx, Lang.t("重新登录"),
+                        "account.login=" + src, "outlined", 11f);
+                btnRow.addView(relogin, new LinearLayout.LayoutParams(
+                        0, D(ctx, 38f), 1f));
+                final View logout = ComponentFactory.rowButton(ctx, Lang.t("退出登录"),
+                        "account.logout=" + src, "outlined", 11f);
+                final LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+                        0, D(ctx, 38f), 1f);
+                olp.leftMargin = D(ctx, 8f);
+                btnRow.addView(logout, olp);
+                final LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.topMargin = D(ctx, 8f);
+                card.addView(btnRow, blp);
+                if (src == 0) {
+                    final View claim = ComponentFactory.rowButton(ctx, Lang.t("签到领会员"),
+                            "account.claim=0", "filled", 11f);
+                    final LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 38f));
+                    clp.topMargin = D(ctx, 6f);
+                    card.addView(claim, clp);
+                }
+            } else {
+                final View login = ComponentFactory.rowButton(ctx, Lang.t("登录"),
+                        "account.login=" + src, "filled", 11f);
+                final LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 38f));
+                llp.topMargin = D(ctx, 8f);
+                card.addView(login, llp);
+            }
+
+            final LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.topMargin = D(ctx, 8f);
+            body.addView(card, cardLp);
         }
     }
 
@@ -2246,9 +2835,6 @@ final class LegacyLayout {
         private int percent = 80;
         private boolean compact;
         private boolean dragging;
-        /** 按下但还没拖开：条变粗提示，不改值（防误触）。 */
-        private boolean pressed;
-        private float downX;
         private final Paint bar = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint thumb = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2314,7 +2900,7 @@ final class LegacyLayout {
             drawIconOn(c, percent <= 0 ? "volume-mute"
                             : (percent < 50 ? "volume-low" : "volume-high"),
                     D(getContext(), 8f), cy, D(getContext(), 16f), C_TEXT_DIM);
-            final float barH = D(getContext(), (pressed || dragging) ? 7f : 4f);
+            final float barH = D(getContext(), 4f);
             final float r = barH / 2f;
             tmp.set(x0, cy - r, x1, cy + r);
             c.drawRoundRect(tmp, r, r, bar);
@@ -2323,7 +2909,7 @@ final class LegacyLayout {
                 tmp.set(x0, cy - r, fx, cy + r);
                 c.drawRoundRect(tmp, r, r, fill);
             }
-            c.drawCircle(fx, cy, D(getContext(), (pressed || dragging) ? 8f : 6f), thumb);
+            c.drawCircle(fx, cy, D(getContext(), 6f), thumb);
         }
 
         @Override
@@ -2345,46 +2931,24 @@ final class LegacyLayout {
                     invalidate();
                     return true;
                 }
-                {
-                    final float[] tb0 = trackBounds();
-                    final float fx0 = tb0[0] + (tb0[1] - tb0[0]) * (percent / 100f);
-                    if (Math.abs(e.getX() - fx0) > D(getContext(), 22f)) {
-                        return false;   // 没按到拇指：不触发
-                    }
-                }
-                pressed = true;
-                dragging = false;
-                downX = e.getX();
-                invalidate();
+                dragging = true;
                 final ViewParent p = getParent();
                 if (p != null) p.requestDisallowInterceptTouchEvent(true);
-                return true;
             }
-            final int a = e.getActionMasked();
-            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                if (dragging) {
-                    dragging = false;
-                    pressed = false;
-                    invalidate();
-                    UiShell.volumeSliderChanged(percent, true);
-                    return true;
-                }
-                pressed = false;
-                invalidate();
-                return true;
-            }
-            if (a != MotionEvent.ACTION_MOVE || !pressed) return false;
-            if (!dragging) {
-                if (Math.abs(e.getX() - downX) < D(getContext(), 6f)) return true;
-                dragging = true;
-            }
+            if (!dragging) return false;
             final float[] tb = trackBounds();
             final float x0 = tb[0], x1 = tb[1];
             final int v = Math.round(100f * Math.max(0f, Math.min(1f,
                     (e.getX() - x0) / Math.max(1f, x1 - x0))));
             percent = v;
             invalidate();
-            UiShell.volumeSliderChanged(percent, false);
+            final int a = e.getActionMasked();
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                UiShell.volumeSliderChanged(percent, true);
+            } else {
+                UiShell.volumeSliderChanged(percent, false);
+            }
             return true;
         }
     }
@@ -2451,8 +3015,12 @@ final class LegacyLayout {
             if (raw.equals("随机") || raw.equals(Lang.t("随机"))) {
                 return "shuffle";
             }
-            // 顺序播放：用循环（repeat）图标；单曲循环才是 repeat-one。
-            return "repeat";
+            if (raw.equals("列表循环") || raw.equals(Lang.t("列表循环"))) {
+                return "repeat";
+            }
+            // 顺序播放：用列表图标；没有列表循环之前，顺序与列表循环共用 repeat，
+            // 紧凑模式（只画图标）下会分不清。
+            return "playlist";
         }
 
         @Override

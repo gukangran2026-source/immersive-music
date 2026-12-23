@@ -2,10 +2,11 @@
 
 来源：`/data/user/0/ai.antigem/files/home/.dsh/workspaces/incoming/输入/music-player-icons`（56 语义 × outline/solid，v1.0.0）。
 
-- 本轮按设计用途拷贝 **33 个** 输入图标到本目录（28 outline + 5 solid）。
-- 输入集没有的 **3 个自绘 SVG**：`lyrics.svg`、`cube.svg`、`qr.svg`，放在 `outline/`。
-- 合计 36 个文件；全部 24×24 网格、2px 圆头描边、只使用 `currentColor` / `none`。
-- 输入图标里，`heart` 路径参考 Tabler Icons（MIT）；`window-pin` 路径参考 Lucide（ISC）；其余输入图标为图标包自绘（可作 CC0/MIT）。3 个自绘图标为本设计自绘。分发时保留本说明与上游 README 的许可信息。
+- 本轮按设计用途拷贝 **35 个** 输入图标到本目录（30 outline + 5 solid）。
+- 输入集没有的 **2 个自绘 SVG**：`library.svg`、`queue-bars.svg`（放在 `outline/`）。
+- 另外 2 个 Lucide 图标：`translate.svg`（languages）、`romanization.svg`（case-sensitive）。
+- 合计 39 个文件；全部 24×24 网格、2px 圆头描边、只使用 `currentColor` / `none`。
+- 输入图标里，`heart` 路径参考 Tabler Icons（MIT）；`window-pin` 路径参考 Lucide（ISC）；`translate`/`romanization` 参考 Lucide（ISC）；其余输入图标为图标包自绘（可作 CC0/MIT）。2 个自绘图标为本设计自绘。分发时保留本说明与上游 README 的许可信息。
 
 ## 变体规则
 
@@ -43,6 +44,8 @@
 | 3D 歌词设置 | `outline/cube.svg` | **自绘** |
 | 扫码 / 二维码 | `outline/qr.svg` | **自绘** |
 | 登录按钮 | `outline/login.svg` | 输入包 |
+| 歌词页翻译按钮 | `outline/translate.svg` | Lucide `languages` |
+| 歌词页罗马音按钮 | `outline/romanization.svg` | Lucide `case-sensitive` |
 | 账户 / 我的 | `outline/user-circle.svg` | 输入包 |
 | 缺封面占位 | `outline/album.svg`、`outline/music-note.svg` | 输入包 |
 | 行尾更多 | `outline/more-horizontal.svg` | 输入包 |
@@ -60,14 +63,14 @@
 
 ## 检查记录
 
-- 36 个 SVG 全部 XML 解析通过；`fill`/`stroke` 只出现 `none` / `currentColor`。
+- 39 个 SVG 全部 XML 解析通过；`fill`/`stroke` 只出现 `none` / `currentColor`。
 - 选用输入图标无 `<rect>`/`<line>` 等不支持元素，可用输入包自带的纯 Python 光栅器预览。
 - 3 个自绘图标已用同一光栅器渲染进 `../icon-sheet.png` 查看；外沿范围如上。
 - **未做**：Android VectorDrawable 转换与真机渲染检查；实现时转换后需在目标机复核笔画粗细（2px 线重在深色背景上的可读性）。
 
 ## 静态图
 
-- `../icon-sheet.png`：本轮 36 个图标的深色背景总览（Pillow + 输入包光栅器）。
+- `../icon-sheet.png`：本轮 39 个图标的深色背景总览（Pillow + 输入包光栅器）。
 
 ## 追加（2026-12-22）
 
@@ -80,4 +83,4 @@
 - 自绘 `outline/library.svg`：四个圆角格子，替换顶部音乐库按钮的 `playlist`（用户要求重绘音乐库图标，风格对齐输入集）。
 - 自绘 `outline/queue-bars.svg`：三横杠无加号（用户要求）。
 - 歌词工具改用输入集的 `music-note`；旧的 `lyrics`、`cube`、`qr` 已从图标表移除（备份在 `dist/历史/`）。活动 UI 的自绘图标只剩 `library` 与 `queue-bars`。
-- `IconPaths.java` 重生成后共 37 个图标；`SourceLogos.java` 的音源标志改由用户四个 SVG 直接栅格化 192px。
+- `IconPaths.java` 重生成后共 39 个图标；`SourceLogos.java` 的音源标志改由用户四个 SVG 直接栅格化 192px。

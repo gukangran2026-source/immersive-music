@@ -86,45 +86,25 @@ public final class UiShell {
     private static int sSheetAlphaPct = 100;   // 滑层区域不透明度（UI prefs）
     private static final String PREFS_LAYERS = "nightdeck_layers";
     private static final String PREFS_FLOAT = "nightdeck_float";
-    // ---- 小胶囊（圆） / 小面板尺寸（6.2.2，UI prefs）----
+    private static final String PREFS_LYRIC = "nightdeck_lyric";
     private static final String PREFS_PILL = "nightdeck_pill";
-    /** 小胶囊透明度 0..100，默认 50。 */
-    private static int sPillAlphaPct = 50;
-    /** 小面板无操作自动收成小胶囊的秒数（0 = 关闭），默认 5。 */
-    private static int sPillCollapseSec = 5;
-    /** 小面板（单行条）长度 / 大小（dp），默认 = 原常量 336 / 52。 */
     private static int sBarWdp = 336;
     private static int sBarHdp = 52;
-    /** 小胶囊是从哪个形态收起来的（点一下回到它）。 */
-    private static FormState.Form sPillFrom = FormState.Form.Bar;
-    /** 最后一次「点」面板的时间（拖动不算交互）。 */
-    private static long sLastInteractMs;
-    private static boolean sPillWatchPosted;
-    /** 切歌时自动展开小胶囊提示歌名（默认开）+ 停留秒数（默认 2）。 */
+    /** true=胶囊机制；false=小面板机制，两者互斥。 */
+    private static boolean sSmallCapsuleMode;
+    private static String[] sRowTitles = new String[0];
+    private static String[] sRowArtists = new String[0];
+    private static int sPillAlphaPct = 50;
+    private static int sPillCollapseSec = 5;
     private static boolean sPillNotifyOn = true;
     private static int sPillNotifySec = 2;
+    private static boolean sPillNotifyBar;
+    private static int sPillNotifyWdp = 0;
     private static long sPillNotifyAt;
     private static boolean sPillNotifyPending;
-    /** 切歌提示专用条：只有封面 + 歌名，没有三大键/进度条。 */
-    private static boolean sPillNotifyBar;
-    static boolean pillNotifyBar() { return sPillNotifyBar; }
-    /** 小胶囊透明度过渡：面板→小胶囊不瞬间跳。 */
-    private static float sPillAlphaNow = 1f;
-    private static float sPillAlphaFrom = 1f;
-    private static float sPillAlphaTo = 1f;
-    private static long sPillAlphaStartMs;
-    private static boolean sPillAlphaAnim;
-    /** 变形结束后再播「封面放大填满圆」的进场。 */
-    private static boolean sPillEnterPending;
-    // ---- 小胶囊逐帧动画（不走容器变形 / 不走快照交叉淡出）----
-    private static boolean sPillAnim;
-    private static long sPillAnimStartMs;
-    private static int sPillAnimDurMs;
-    private static int sPillAnimKind;      // 0 = 收窄（条子→圆），1 = 展开（圆→条子）
-    private static float sPillFromX, sPillFromW, sPillToX, sPillToW;
-    private static float sPillContentA = 1f;
-    private static float sPillCover0 = 1f;
-    private static View sPillCoverView;
+    private static FormState.Form sPillFrom = FormState.Form.Bar;
+    private static long sLastInteractMs;
+    private static boolean sPillWatchPosted;
     private static boolean sFloatLyricOn;
     private static float sFloatXFrac = 0.5f;
     private static float sFloatYFrac = 0.14f;
@@ -152,6 +132,19 @@ public final class UiShell {
     private static long sSuppressListFadeUntil;
     private static boolean sListFadePrimed;
     private static final int MORPH_SHOT_MAX_DIM = 1280;
+    /** 小面板↔胶囊、胶囊↔延伸歌名条 的宽度形变动画（保持圆胶囊形状不拉伸）。 */
+    private static boolean sPillAnim;
+    private static boolean sMedCollapseOn;
+    private static int sMedCollapseSec = 10;
+    private static boolean sBlankTap;
+    private static boolean sBlankMoved;
+    private static int sBlankDownX, sBlankDownY;
+    private static long sPillAnimStartMs;
+    private static int sPillAnimDurMs;
+    private static int sPillAnimKind; // 0=收窄到胶囊, 1=从胶囊向右展开
+    private static float sPillFromX, sPillFromW, sPillToX, sPillToW;
+    private static float sPillContentA = 1f;
+    private static boolean sPillFadeContent;
     /** 主题状态机。 */
     private static final ThemeState sTheme = new ThemeState();
     /** 封面莫奈取色的并发序号（旧线程结果不得覆盖新封面）。 */
@@ -174,7 +167,8 @@ public final class UiShell {
     private static boolean sheetOpenNow() {
         return sState.settingsPageOpen || sState.worldPageOpen
                 || sState.sourcePickerOpen || sState.lyricPageOpen
-                || sState.queuePageOpen || sState.queueAddOpen || sState.floatPageOpen;
+                || sState.queuePageOpen || sState.queueAddOpen || sState.floatPageOpen
+                || sState.accountsPageOpen || sState.audioPageOpen;
     }
 
     private static Handler sMainHandler;
@@ -288,6 +282,7 @@ public final class UiShell {
         MonetPalette.init(themed);
         loadLayerPrefs(themed);
         loadFloatPrefs(themed);
+        loadLyricPrefs(themed);
         loadPillPrefs(themed);
         sState.floatLyricOn = sFloatLyricOn;
         sListFadePrimed = false;
@@ -375,7 +370,8 @@ public final class UiShell {
             }
         });
 
-        // 首次渲染：形态取 native 规格里声明的那个（缺省 bar）。
+        // 首次渲染前先把小面板/中面板位置读回来，胶囊也能回到上次位置。
+        loadPositionsIfNeeded();
         render(true);
 
         // ── 挂载后立刻显示 ────────────────────────────────────────────────
@@ -404,6 +400,10 @@ public final class UiShell {
                 + panelRect().w + "x" + panelRect().h
                 + " rootVisibility=" + visibilityName(root.getVisibility()));
         NativeSink.safeMounted();
+        if (sForm == FormState.Form.Bar || sForm == FormState.Form.Medium) {
+            noteUserTap();
+            watchPillIdle();
+        }
         return true;
     }
 
@@ -569,9 +569,8 @@ public final class UiShell {
         final String titleBefore = sState.title;
         sState.applyFromNative(title, artist, playing, progressPercent, queueIndex,
                 queue, loop, positionSeconds, durationSeconds);
-        // 收藏态改由 native 问服务器后回推（UiShell.setFavorited），这里不再用本地收藏覆盖。
-        // 切歌：小胶囊自动展开提示新歌名（开关在「小胶囊」分组）。
-        if (sPillNotifyOn && sForm == FormState.Form.Circle
+        if (sPillNotifyOn && (sForm == FormState.Form.Circle
+                || sForm == FormState.Form.CircleNotify)
                 && sState.title != null && sState.title.length() > 0
                 && !sState.title.equals(titleBefore)) {
             pillNotifyExpand();
@@ -620,11 +619,24 @@ public final class UiShell {
     }
 
     /** Backend 推送命名队列名 + 当前查看队列的歌曲（队列面板呈现）。 */
+    /** 列表等待网络时显示骨架加载动画。 */
+    public static void setListLoading(boolean loading) {
+        if (sState.listLoading == loading) return;
+        sState.listLoading = loading;
+        if (sRoot != null) FormState.bind(sPanelView, sState);
+    }
+
     public static void setQueueData(String[] names, int viewIdx, String[] songs, String[] sources) {
+        setQueueData(names, viewIdx, songs, sources, null);
+    }
+
+    public static void setQueueData(String[] names, int viewIdx, String[] songs,
+                                    String[] sources, String[] covers) {
         sState.queueNames = names == null ? new String[0] : names;
         sState.queueViewIdx = viewIdx;
         sState.queueSongLabels = songs == null ? new String[0] : songs;
         sState.queueSongSources = sources == null ? new String[0] : sources;
+        sState.queueSongCovers = covers == null ? new String[0] : covers;
         if (sRoot != null) {
             if (sState.queuePageOpen || sState.queueAddOpen) {
                 rebuildPanelContent(sForm);
@@ -657,7 +669,11 @@ public final class UiShell {
             return false;
         }
         final String[] labels = new String[n];
+        sRowTitles = new String[n];
+        sRowArtists = new String[n];
         for (int i = 0; i < n; i++) {
+            sRowTitles[i] = titles[i] == null ? "" : titles[i];
+            sRowArtists[i] = artists[i] == null ? "" : artists[i];
             final String t = titles[i] == null ? "" : titles[i];
             final String a = artists[i] == null ? "" : artists[i];
             final String al = (albums != null && i < albums.length && albums[i] != null)
@@ -793,6 +809,17 @@ public final class UiShell {
      * 网易云 yrc 的行长这样：[225695,3970]<0,250,0>心<250,560,0>碎<810,0,0>…
      * 直接显示就是截图里那串乱码。把所有 [a,b] 与 <a,b,c> 都剥掉只留字。
      */
+    /** 平台翻译/罗马音与 setLyrics 的主歌词行对齐后回填。 */
+    public static boolean setLyricsExtras(String[] trans, String[] roma) {
+        synchronized (sState) {
+            sState.setLyricExtras(trans, roma);
+        }
+        if (sRoot == null) return false;
+        bindState();
+        if (sFloatView != null) sFloatView.invalidate();
+        return true;
+    }
+
     private static String stripLyricTags(String s) {
         if (s == null || s.isEmpty()) {
             return "";
@@ -873,10 +900,13 @@ public final class UiShell {
         if (bar instanceof ComponentFactory.CanvasProgress) {
             ((ComponentFactory.CanvasProgress) bar).setProgressCompat(sState.displayPercent());
         }
-        final View pillView = sPanelView == null ? null : sPanelView.find(PanelView.ROLE_COVER);
-        if (pillView instanceof ComponentFactory.CirclePillView) {
-            ((ComponentFactory.CirclePillView) pillView).setPercent(sState.displayPercent());
-            ((ComponentFactory.CirclePillView) pillView).setPlaying(sState.playing);
+        final View circleView = sPanelView == null ? null
+                : sPanelView.find(PanelView.ROLE_COVER);
+        if (circleView instanceof ComponentFactory.CirclePillView) {
+            final ComponentFactory.CirclePillView cp =
+                    (ComponentFactory.CirclePillView) circleView;
+            cp.setPercent(sState.displayPercent());
+            cp.setPlaying(playing);
         }
         setTextIfTextView(sPanelView == null ? null : sPanelView.find(PanelView.ROLE_PLAY),
                 playing ? "⏸" : "▶");
@@ -1116,7 +1146,6 @@ public final class UiShell {
         final boolean langChanged = (sState.english != en);
         sState.english = en;
         Lang.setEnglish(en);
-        sState.favorited = isLocalFavorite(sState.title, sState.artist);
         sState.loop = repeatAll != 0;
         sState.volume = Math.max(0, Math.min(100, volumePct));
         sState.playMode = Math.max(0, Math.min(3, playMode));
@@ -1155,13 +1184,7 @@ public final class UiShell {
         if (sPanelView != null) FormState.bind(sPanelView, sState);
     }
     public static void setWorld(int mask, int distPct, int liftPct, int pxPct,
-                                int adaptPct, int delayPct, int glowPct) {
-        setWorld(mask, distPct, liftPct, pxPct, adaptPct, delayPct, glowPct, 0);
-    }
-
-    public static void setWorld(int mask, int distPct, int liftPct, int pxPct,
-                                int adaptPct, int delayPct, int glowPct, int colorIdx) {
-        sState.wColorIndex = Math.max(0, Math.min(6, colorIdx));
+                                int adaptPct, int delayPct, int glowPct, int groundGlow) {
         sState.w3dOn = (mask & 1) != 0;
         sState.wFollow = (mask & 4) != 0;
         sState.wFollowV = (mask & 8) != 0;
@@ -1173,15 +1196,35 @@ public final class UiShell {
         sState.wPop = (mask & 512) != 0;
         sState.wAdaptive = (mask & 1024) != 0;
         sState.wGlow = (mask & 2048) != 0;
+        sState.wGroundGlow = (mask & 4096) != 0;
         sState.wWiggle = (mask & 8192) != 0;
         sState.wViewFollow = (mask & 16384) != 0;
         sState.wInertia = (mask & 32768) != 0;
+        sState.wTrans = (mask & (1 << 18)) != 0;
+        sState.wRoma = (mask & (1 << 19)) != 0;
         sState.wDistPct = clampPct(distPct);
         sState.wLiftPct = clampPct(liftPct);
         sState.wPxPct = clampPct(pxPct);
         sState.wAdaptPct = clampPct(adaptPct);
         sState.wDelayPct = clampPct(delayPct);
         sState.wGlowPct = clampPct(glowPct);
+        if (sPanelView != null) FormState.bind(sPanelView, sState);
+    }
+    /** 3D 歌词方案：0 本项目 / 1 上游。 */
+    public static void setWorldScheme(int scheme) {
+        final int next = Math.max(0, Math.min(1, scheme));
+        if (sState.wScheme == next) return;
+        sState.wScheme = next;
+        if (sPanelView != null) {
+            if (sState.worldPageOpen) rebuildPanelContent(sForm);
+            else FormState.bind(sPanelView, sState);
+        }
+    }
+
+    /** 弹出/消失预设回填。 */
+    public static void setWorldAnimations(int popPreset, int exitPreset) {
+        sState.wPopPreset = Math.max(0, Math.min(2, popPreset));
+        sState.wExitPreset = Math.max(0, Math.min(4, exitPreset));
         if (sPanelView != null) FormState.bind(sPanelView, sState);
     }
     /** 收藏页云端歌单名回显（C++ pushPlaylists → 这里）。 */
@@ -1209,7 +1252,7 @@ public final class UiShell {
             return String.format(java.util.Locale.US, "字号  %.4f", 0.0020f + pct * 0.00028f);
         }
         if ("adaptstr".equals(key)) {
-            return "自适应强度  " + pct + "%";
+            return "跑动后退强度  " + pct + "%";
         }
         if ("delay".equals(key)) {
             return String.format(java.util.Locale.US, "3D 歌词延迟  %+d ms", -500 + pct * 10);
@@ -1350,39 +1393,37 @@ public final class UiShell {
         } catch (Throwable ignored) {}
     }
 
-    // ---- 小胶囊 / 小面板尺寸（6.2.2）----
-    static int pillAlphaPct() { return sPillAlphaPct; }
-    static int pillCollapseSec() { return sPillCollapseSec; }
-    static boolean pillNotifyOn() { return sPillNotifyOn; }
-    static int pillNotifySec() { return sPillNotifySec; }
-    static void pillNotifyOnChanged(boolean on) {
-        sPillNotifyOn = on;
-        savePillPrefs();
-    }
-    static void pillNotifySecChanged(int sec, boolean committed) {
-        sPillNotifySec = Math.max(0, Math.min(10, sec));
-        if (committed) savePillPrefs();
-    }
-    static int barWidthDp() { return sBarWdp; }
-    static int barHeightDp() { return sBarHdp; }
-
     private static void loadPillPrefs(Context ctx) {
         try {
             final android.content.SharedPreferences p =
                     ctx.getSharedPreferences(PREFS_PILL, Context.MODE_PRIVATE);
+            sBarWdp = Math.max(240, Math.min(560, p.getInt("bw", 336)));
+            sBarHdp = Math.max(48, Math.min(96, p.getInt("bh", 52)));
             sPillAlphaPct = Math.max(0, Math.min(100, p.getInt("alpha", 50)));
             sPillCollapseSec = Math.max(0, Math.min(60, p.getInt("collapse", 5)));
-            sBarWdp = Math.max(200, Math.min(480, p.getInt("bw", 336)));
-            sBarHdp = Math.max(44, Math.min(96, p.getInt("bh", 52)));
             sPillNotifyOn = p.getBoolean("notify", true);
             sPillNotifySec = Math.max(0, Math.min(10, p.getInt("notifySec", 2)));
-        } catch (Throwable t) {
-            sPillAlphaPct = 50;
-            sPillCollapseSec = 5;
+            sSmallCapsuleMode = p.getBoolean("capsule", false);
+            sMedCollapseOn = p.getBoolean("medAuto", false);
+            sMedCollapseSec = Math.max(1, Math.min(60, p.getInt("medSec", 10)));
+        } catch (Throwable ignored) {
+            sSmallCapsuleMode = false;
             sBarWdp = 336;
             sBarHdp = 52;
+            sPillAlphaPct = 50;
+            sPillCollapseSec = 5;
             sPillNotifyOn = true;
             sPillNotifySec = 2;
+            sMedCollapseOn = false;
+            sMedCollapseSec = 10;
+        }
+        if (sSmallCapsuleMode && sForm == FormState.Form.Bar) {
+            sForm = FormState.Form.Circle;
+            sState.form = FormState.Form.Circle;
+            sPillFrom = sState.miniOff ? FormState.Form.Large : FormState.Form.Medium;
+        } else if (!sSmallCapsuleMode && sForm == FormState.Form.Circle) {
+            sForm = FormState.Form.Bar;
+            sState.form = FormState.Form.Bar;
         }
     }
 
@@ -1390,40 +1431,41 @@ public final class UiShell {
         if (sActivity == null) return;
         try {
             sActivity.getSharedPreferences(PREFS_PILL, Context.MODE_PRIVATE)
-                    .edit().putInt("alpha", sPillAlphaPct)
-                    .putInt("collapse", sPillCollapseSec)
-                    .putInt("bw", sBarWdp)
-                    .putInt("bh", sBarHdp)
+                    .edit().putInt("bw", sBarWdp).putInt("bh", sBarHdp)
+                    .putInt("alpha", sPillAlphaPct).putInt("collapse", sPillCollapseSec)
                     .putBoolean("notify", sPillNotifyOn)
-                    .putInt("notifySec", sPillNotifySec).apply();
+                    .putInt("notifySec", sPillNotifySec)
+                    .putBoolean("capsule", sSmallCapsuleMode)
+                    .putBoolean("medAuto", sMedCollapseOn)
+                    .putInt("medSec", sMedCollapseSec).apply();
         } catch (Throwable ignored) {}
     }
 
-    /** 设置页：小胶囊透明度。 */
-    static void pillAlphaChanged(int pct, boolean committed) {
-        sPillAlphaPct = Math.max(0, Math.min(100, pct));
-        if (sForm == FormState.Form.Circle) {
-            sPillAlphaNow = sPillAlphaPct / 100f;
-            sPillAlphaAnim = false;
-            refreshLayerAlphas();
-        }
-        if (committed) savePillPrefs();
+    static int barWidthDp() { return sBarWdp; }
+    static int barHeightDp() { return sBarHdp; }
+    static int barHomeX() { return sBarX; }
+    static int barHomeY() { return sBarY; }
+    static boolean medCollapseOn() { return sMedCollapseOn; }
+    static int medCollapseSec() { return sMedCollapseSec; }
+
+    static void medCollapseOnChanged(boolean on) {
+        sMedCollapseOn = on;
+        savePillPrefs();
+        noteUserTap();
+        if (sForm == FormState.Form.Medium) watchPillIdle();
     }
 
-    /** 设置页：自动收成小胶囊的秒数（0 = 关闭）。 */
-    static void pillCollapseSecChanged(int sec, boolean committed) {
-        sPillCollapseSec = Math.max(0, Math.min(60, sec));
-        sLastInteractMs = SystemClock.uptimeMillis();
+    static void medCollapseSecChanged(int sec, boolean committed) {
+        sMedCollapseSec = Math.max(1, Math.min(60, sec));
         if (committed) {
             savePillPrefs();
             if (sForm == FormState.Form.Medium) watchPillIdle();
         }
     }
 
-    /** 设置页：小面板（单行条）长度 / 大小（dp）。 */
     static void barSizeChanged(int wdp, int hdp, boolean committed) {
-        sBarWdp = Math.max(200, Math.min(480, wdp));
-        sBarHdp = Math.max(44, Math.min(96, hdp));
+        sBarWdp = Math.max(240, Math.min(560, wdp));
+        sBarHdp = Math.max(48, Math.min(96, hdp));
         if (!committed) return;
         savePillPrefs();
         if (sForm == FormState.Form.Bar) {
@@ -1435,7 +1477,6 @@ public final class UiShell {
             applyPanelRect();
             rebuildPanelContent(sForm);
         } else if (sForm == FormState.Form.Circle) {
-            // 小胶囊直径跟小面板高度走：改完尺寸就重建圆。
             final DragController.Rect nr = FormState.rectFor(FormState.Form.Circle, sDrag, false);
             panelRect().x = nr.x;
             panelRect().y = nr.y;
@@ -1446,33 +1487,90 @@ public final class UiShell {
         }
     }
 
-    /** 用户点了面板（点击才算交互；拖动不算）。 */
-    static void noteUserTap() {
-        sLastInteractMs = SystemClock.uptimeMillis();
+    static int pillAlphaPct() { return sPillAlphaPct; }
+    static int pillCollapseSec() { return sPillCollapseSec; }
+    static boolean pillNotifyOn() { return sPillNotifyOn; }
+    static int pillNotifySec() { return sPillNotifySec; }
+    static boolean pillNotifyBar() { return sPillNotifyBar; }
+    static int pillNotifyWidthDp() { return sPillNotifyWdp > 0 ? sPillNotifyWdp : sBarWdp; }
+    static boolean smallCapsuleMode() { return sSmallCapsuleMode; }
+
+    private static void smallModeChanged(boolean capsule) {
+        if (sSmallCapsuleMode == capsule) return;
+        sSmallCapsuleMode = capsule;
+        sPillNotifyPending = false;
+        sPillNotifyBar = false;
+        if (capsule) {
+            sPillFrom = FormState.Form.Bar;
+            // 胶囊是链条的最后一档：保留当前 大/中/小，由收起或闲置逐步到胶囊。
+            watchPillIdle();
+        } else {
+            if (sForm == FormState.Form.Circle || sForm == FormState.Form.CircleNotify) {
+                setForm("bar", true);
+            }
+        }
+        savePillPrefs();
     }
 
-    /** 小面板闲置计时：超时就收成小胶囊。 */
+    static void pillAlphaChanged(int pct, boolean committed) {
+        sPillAlphaPct = Math.max(0, Math.min(100, pct));
+        refreshLayerAlphas();
+        if (committed) savePillPrefs();
+    }
+
+    static void pillCollapseSecChanged(int sec, boolean committed) {
+        sPillCollapseSec = Math.max(0, Math.min(60, sec));
+        if (committed) {
+            savePillPrefs();
+            if (sForm == FormState.Form.Bar || sForm == FormState.Form.Medium) watchPillIdle();
+        }
+    }
+
+    static void pillNotifyOnChanged(boolean on) {
+        sPillNotifyOn = on;
+        savePillPrefs();
+    }
+
+    static void pillNotifySecChanged(int sec, boolean committed) {
+        sPillNotifySec = Math.max(0, Math.min(10, sec));
+        if (committed) savePillPrefs();
+    }
+
+    static void noteUserTap() {
+        sLastInteractMs = android.os.SystemClock.uptimeMillis();
+    }
+
     private static void watchPillIdle() {
+        if (sForm == FormState.Form.Medium) {
+            if (!sMedCollapseOn) return;
+        } else if (sForm == FormState.Form.Bar) {
+            if (!sSmallCapsuleMode) return;
+        } else {
+            return;
+        }
         if (sPillWatchPosted) return;
         sPillWatchPosted = true;
         mainHandler().postDelayed(new Runnable() {
             @Override public void run() {
                 sPillWatchPosted = false;
                 if (sForm != FormState.Form.Bar && sForm != FormState.Form.Medium) return;
-                if (sPillNotifyPending) { watchPillIdle(); return; }   // 切歌提示中：别抢着收
-                if (sPillCollapseSec <= 0) return;
-                if (sLastInteractMs <= 0L) sLastInteractMs = SystemClock.uptimeMillis();
+                if (sPillNotifyPending) { watchPillIdle(); return; }
+                if (sForm == FormState.Form.Medium) {
+                    if (!sMedCollapseOn) return;
+                } else if (sPillCollapseSec <= 0) return;
+                if (sLastInteractMs <= 0L) sLastInteractMs = android.os.SystemClock.uptimeMillis();
                 if (sRoot == null || !sVisible) return;
-                if (sheetOpenNow() || sMorph.isRunning()
+                if (sheetOpenNow() || sMorph.isRunning() || sPillAnim
                         || sDrag.phase() != DragController.Phase.Idle) {
-                    // 拖动中 / 滑层开着 / 变形中：先不收，下一轮再看。
                     watchPillIdle();
                     return;
                 }
-                final long idle = SystemClock.uptimeMillis() - sLastInteractMs;
-                if (idle >= sPillCollapseSec * 1000L) {
-                    Native.log("UiShell: 小面板闲置 " + (idle / 1000) + "s，收成小胶囊");
-                    setForm("circle", true);
+                final long idle = android.os.SystemClock.uptimeMillis() - sLastInteractMs;
+                final long limit = (sForm == FormState.Form.Medium
+                        ? sMedCollapseSec : sPillCollapseSec) * 1000L;
+                if (idle >= limit) {
+                    if (sForm == FormState.Form.Medium) setForm("bar", true);
+                    else setForm("circle", true);
                     return;
                 }
                 watchPillIdle();
@@ -1480,65 +1578,38 @@ public final class UiShell {
         }, 250L);
     }
 
-    private static void startPillAlphaAnim(float from, float to) {
-        sPillAlphaFrom = from;
-        sPillAlphaTo = to;
-        sPillAlphaNow = from;
-        sPillAlphaStartMs = SystemClock.uptimeMillis();
-        sPillAlphaAnim = true;
-        scheduleFrame();
-    }
-
-    /** 小胶囊逐帧动画：每帧算宽/位置/内容透明度/封面缩放。 */
-    private static void startPillAnim(FormState.Form previous, FormState.Form target) {
-        // 收起动画的起点 x/w 要用「改 rect 之前」的快照（sSavedFrom*），
-        // 否则 setForm 已经把 rect.x 改成「家」→ 动画变成瞬移到家再缩（卡顿感）。
-        final boolean hadSaved = sMorphHaveFrom;
-        final float savedX = sSavedFromX;
-        final float savedW = sSavedFromW;
-        sMorphHaveFrom = false;
-        sPillAnim = true;
-        sPillAnimStartMs = SystemClock.uptimeMillis();
-        final int d = Math.round(FormState.circleDiameterDp() * density());
-        if (target == FormState.Form.Circle) {
-            sPillAnimKind = 0;
-            sPillAnimDurMs = 300;
-            sPillFromX = hadSaved ? savedX : panelRect().x;
-            sPillFromW = hadSaved ? savedW : panelRect().w;
-            sPillToX = sDrag.rect().x;
-            sPillToW = d;
-            sPillContentA = 1f;
-        } else {
-            sPillAnimKind = 1;
-            sPillAnimDurMs = 380;
-            sPillFromW = d;
-            sPillToW = panelRect().w;
-            sPillFromX = sBarX >= 0 ? sBarX : panelRect().x;
-            final View cv = sPanelView == null ? null
-                    : sPanelView.find(PanelView.ROLE_COVER);
-            if (cv != null) {
-                final float cdp = Math.max(1f, 32f * density());
-                cv.setPivotX(cdp / 2f);
-                cv.setPivotY(cdp / 2f);
-                sPillCover0 = d / cdp;
-                sPillCoverView = cv;
-            } else {
-                sPillCoverView = null;
-                sPillCover0 = 1f;
-            }
-            setPillContentAlpha(0f);
-        }
-        scheduleFrame();
-    }
-
-    /** 切歌提示：从小胶囊展开成小面板，停一会儿再收回去。 */
     private static void pillNotifyExpand() {
-        if (sPillNotifySec <= 0 || sRoot == null) return;
-        sPillNotifyAt = SystemClock.uptimeMillis();
+        if (!sSmallCapsuleMode || sPillNotifySec <= 0 || sRoot == null) return;
+        final String title = sState.title == null ? "" : sState.title;
+        int ext = 100;
+        try {
+            final android.graphics.Paint p = new android.graphics.Paint();
+            p.setTextSize(Tokens.sp(sThemed, 13f));
+            final float tw = p.measureText(title);
+            final float density = sActivity == null ? 2.75f
+                    : sActivity.getResources().getDisplayMetrics().density;
+            ext = 30 + Math.round(tw / Math.max(0.5f, density));
+        } catch (Throwable ignored) {}
+        final int maxExt = Math.max(80, sBarWdp - Math.round(FormState.circleDiameterDp()) - 10);
+        sPillNotifyWdp = Math.max(80, Math.min(maxExt, ext));
+        sPillNotifyAt = android.os.SystemClock.uptimeMillis();
         sPillNotifyPending = true;
         sPillNotifyBar = true;
-        setForm(FormState.nameOf(FormState.Form.Bar), true);
-        sPillNotifyAt = SystemClock.uptimeMillis();
+        sPillFrom = FormState.Form.Bar;
+        if (sForm == FormState.Form.CircleNotify) {
+            // 连续切歌：宽度从当前药丸长/缩到新歌名需要的宽度，圆胶囊仍不动。
+            final float oldX = panelRect().x;
+            final float oldW = panelRect().w;
+            sRebuildFromSetForm = true;
+            rebuildPanelContent(FormState.Form.CircleNotify);
+            sRebuildFromSetForm = false;
+            final DragController.Rect nr =
+                    FormState.rectFor(FormState.Form.CircleNotify, sDrag, false);
+            startPillAnim(FormState.Form.CircleNotify, FormState.Form.CircleNotify,
+                    oldX, oldW, nr.x, nr.w, false);
+        } else {
+            setForm("circlenotify", true);
+        }
         schedulePillNotifyBack();
     }
 
@@ -1546,21 +1617,20 @@ public final class UiShell {
         mainHandler().postDelayed(new Runnable() {
             @Override public void run() {
                 if (!sPillNotifyPending) return;
-                if (sForm != FormState.Form.Bar) { sPillNotifyPending = false; return; }
-                if (sDrag.phase() != DragController.Phase.Idle || sPillAnim) {
+                if (sForm != FormState.Form.CircleNotify) { sPillNotifyPending = false; return; }
+                if (sDrag.phase() != DragController.Phase.Idle || sMorph.isRunning()
+                        || sPillAnim) {
                     schedulePillNotifyBack();
                     return;
                 }
                 if (sLastInteractMs > sPillNotifyAt) {
-                    sPillNotifyPending = false;   // 玩家点了：不自动收，换回正常条子
-                    if (sPillNotifyBar) {
-                        sPillNotifyBar = false;
-                        rebuildPanelContent(sForm);
-                    }
+                    sPillNotifyPending = false;
+                    sPillNotifyBar = false;
+                    if (sForm == FormState.Form.CircleNotify) setForm("circle", true);
                     return;
                 }
-                final long stay = sPillNotifySec * 1000L + pillMarqueeExtraMs();
-                if (SystemClock.uptimeMillis() - sPillNotifyAt >= stay) {
+                final long stay = sPillNotifySec * 1000L;
+                if (android.os.SystemClock.uptimeMillis() - sPillNotifyAt >= stay) {
                     sPillNotifyPending = false;
                     sPillNotifyBar = false;
                     setForm("circle", true);
@@ -1571,112 +1641,25 @@ public final class UiShell {
         }, 200L);
     }
 
-    /** 歌名太长要滚：多等两圈的时间（与标题跑马灯同参数：30dp/s，间隙 40dp）。 */
-    private static long pillMarqueeExtraMs() {
+    private static void loadLyricPrefs(Context ctx) {
         try {
-            final String t = sState.currentLabel();
-            if (t == null || t.length() == 0) return 0L;
-            final android.graphics.Paint p = new android.graphics.Paint();
-            p.setTextSize(Tokens.sp(sThemed, 13f));
-            final float tw = p.measureText(t);
-            final float avail = Tokens.dp(sThemed, sBarWdp - 60f);   // 提示条：封面 48 + 右 12
-            if (tw <= avail) return 0L;
-            final float cycle = tw + Tokens.dp(sThemed, 40f);
-            final float speed = Tokens.dp(sThemed, 30f);
-            return (long) (2f * cycle / Math.max(1f, speed) * 1000f);
-        } catch (Throwable th) {
-            return 0L;
+            final android.content.SharedPreferences p =
+                    ctx.getSharedPreferences(PREFS_LYRIC, Context.MODE_PRIVATE);
+            sState.lyricTransOn = p.getBoolean("trans", true);
+            sState.lyricRomaOn = p.getBoolean("roma", true);
+        } catch (Throwable ignored) {
+            sState.lyricTransOn = true;
+            sState.lyricRomaOn = true;
         }
     }
 
-    private static void setPillContentAlpha(float a) {
-        sPillContentA = Math.max(0f, Math.min(1f, a));
-        final FrameLayout panel = sPanel;
-        if (panel == null) return;
-        for (int i = 0; i < panel.getChildCount(); i++) {
-            final View c = panel.getChildAt(i);
-            if (c.getAlpha() != sPillContentA) c.setAlpha(sPillContentA);
-        }
-    }
-
-    private static boolean tickPillAnim(long now) {
-        if (!sPillAnim) return false;
-        final float p = Math.min(1f, (now - sPillAnimStartMs) / (float) sPillAnimDurMs);
-        final float e = p < 0.5f ? 2f * p * p
-                : 1f - (float) Math.pow(-2f * p + 2f, 2f) / 2f;
-        if (sPillAnimKind == 0) {
-            final float w = sPillFromW + (sPillToW - sPillFromW) * e;
-            final float x = sPillFromX + (sPillToX - sPillFromX) * e;
-            panelRect().x = Math.round(x);
-            panelRect().w = Math.max(1, Math.round(w));
-            applyPillRect();
-            setPillContentAlpha(Math.max(0f, 1f - e * 2.2f));
-            if (p >= 1f) {
-                finishPillCollapse();
-                return false;
-            }
-            return true;
-        }
-        final float w = sPillFromW + (sPillToW - sPillFromW) * e;
-        final float sw = sDrag.screenWidth() > 0 ? sDrag.screenWidth() : 1080;
-        final float homeX = sBarX >= 0 ? sBarX : sPillFromX;
-        float x = Math.min(homeX, sw - w);
-        if (x < 0f) x = 0f;
-        panelRect().x = Math.round(x);
-        panelRect().w = Math.max(1, Math.round(w));
-        applyPillRect();
-        setPillContentAlpha(Math.max(0f, (e - 0.35f) / 0.65f));
-        if (sPillCoverView != null) {
-            final float sc = sPillCover0 + (1f - sPillCover0) * e;
-            sPillCoverView.setScaleX(sc);
-            sPillCoverView.setScaleY(sc);
-        }
-        if (p >= 1f) {
-            finishPillExpand();
-            return false;
-        }
-        return true;
-    }
-
-    private static void finishPillCollapse() {
-        sPillAnim = false;
-        sPillContentA = 1f;
-        sRebuildFromSetForm = true;
-        rebuildPanelContent(FormState.Form.Circle);
-        sRebuildFromSetForm = false;
-        applyPanelRect();
-        sPillEnterPending = true;
-        scheduleFrame();
-    }
-
-    private static void finishPillExpand() {
-        sPillAnim = false;
-        sPillContentA = 1f;
-        if (sPillCoverView != null) {
-            sPillCoverView.setScaleX(1f);
-            sPillCoverView.setScaleY(1f);
-            sPillCoverView = null;
-        }
-        applyPanelRect();
-        refreshLayerAlphas();
-    }
-
-    private static boolean tickPillAlpha(long now) {
-        if (!sPillAlphaAnim) return false;
-        if (sMorphContent != null || sMorph.isRunning() || sPillAnim) {
-            // 形态变形还没结束：等它收完再开始透明度过渡（不瞬间跳）。
-            sPillAlphaStartMs = now;
-            return true;
-        }
-        final float p = Math.min(1f, (now - sPillAlphaStartMs) / 380f);
-        // 线性（用户要求：透明度是线性过去，不是瞬间跳）。
-        final float e = p;
-        sPillAlphaNow = sPillAlphaFrom + (sPillAlphaTo - sPillAlphaFrom) * e;
-        refreshLayerAlphas();
-        if (p < 1f) return true;
-        sPillAlphaAnim = false;
-        sPillAlphaNow = sPillAlphaTo;
-        return false;
+    private static void saveLyricPrefs() {
+        if (sActivity == null) return;
+        try {
+            sActivity.getSharedPreferences(PREFS_LYRIC, Context.MODE_PRIVATE)
+                    .edit().putBoolean("trans", sState.lyricTransOn)
+                    .putBoolean("roma", sState.lyricRomaOn).apply();
+        } catch (Throwable ignored) {}
     }
 
     private static void loadFloatPrefs(Context ctx) {
@@ -1950,21 +1933,6 @@ public final class UiShell {
      * 三层透明度：根背景 drawable alpha、内容子 View alpha、滑层卡片 alpha。
      * 不再用 panel.setAlpha，否则背景和内容会被同一个值绑死。
      */
-    /** 递归找第一个 ScrollView（滑层内容区）。 */
-    private static android.widget.ScrollView findSheetScroll(View v) {
-        if (v instanceof android.widget.ScrollView) {
-            return (android.widget.ScrollView) v;
-        }
-        if (v instanceof android.view.ViewGroup) {
-            final android.view.ViewGroup g = (android.view.ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                final android.widget.ScrollView r = findSheetScroll(g.getChildAt(i));
-                if (r != null) return r;
-            }
-        }
-        return null;
-    }
-
     private static void refreshLayerAlphas() {
         final FrameLayout panel = sPanel;
         if (panel == null) return;
@@ -1975,7 +1943,10 @@ public final class UiShell {
             }
             final boolean morphing = sMorphContent != null;
             if (!morphing) {
-                final float ca = Math.max(0f, Math.min(1f, sContentAlphaPct / 100f));
+                float ca = Math.max(0f, Math.min(1f, sContentAlphaPct / 100f));
+                if (sForm == FormState.Form.Circle) {
+                    ca *= Math.max(0f, Math.min(1f, sPillAlphaPct / 100f));
+                }
                 final float sa = Math.max(0f, Math.min(1f, sSheetAlphaPct / 100f));
                 final int n = panel.getChildCount();
                 for (int i = 0; i < n; i++) {
@@ -1983,10 +1954,8 @@ public final class UiShell {
                     if (c == sColorFadeView) continue;
                     if (LegacyLayout.isSheetOverlay(c)) {
                         LegacyLayout.applySheetAlpha(c, sa);
-                    } else if (sPillAnim) {
+                    } else if (sPillAnim && sPillFadeContent) {
                         c.setAlpha(ca * sPillContentA);
-                    } else if (sForm == FormState.Form.Circle) {
-                        c.setAlpha(ca * sPillAlphaNow);
                     } else {
                         c.setAlpha(ca);
                     }
@@ -2031,15 +2000,11 @@ public final class UiShell {
         // 容器用 C++ 的探测结果（container）。暂停菜单仍走宿主 PreloaderInput。
         // 两项都受设置「打开容器/暂停页隐藏面板」控制；
         // 另外开了「离开世界继续播放」时暂停菜单仍保持显示面板（音乐还在放）。
-        // 注意：宿主 isShowingMenu() 在暂停菜单时也是 1，之前只堵了 ps 那一支，
-        // 结果「两个开关都开」时进世界那一瞬间还是会因 menu=1 把面板藏掉。
-        // 现在 continueOutsideWorld 开着时，暂停类（ps / mn）一律不隐藏；
-        // 容器（container，C++ 探测）仍然照旧隐藏。
-        final boolean keepOnPause = sState.continueOutsideWorld;
-        final boolean pauseHide = (ps == 1) && sState.hideOnContainer && !keepOnPause;
+        final boolean pauseHide = (ps == 1) && sState.hideOnContainer
+                && !sState.continueOutsideWorld;
         // 宿主 PreloaderInput.isShowingMenu()：游戏当前是否有菜单/界面屏（容器、聊天、设置…）。
         // 与容器探测、暂停菜单一起受「打开容器/暂停页隐藏面板」控制。
-        final boolean menuHide = (mn == 1) && sState.hideOnContainer && !keepOnPause;
+        final boolean menuHide = (mn == 1) && sState.hideOnContainer;
         final boolean open = pauseHide || container || menuHide;
         if (open == sGuiHidden) {
             sGuiHits = 0;
@@ -2171,7 +2136,43 @@ public final class UiShell {
         sState.loggedIn = l;
         sState.accountLabel = lb;
         sState.vipMsg = mg;
-        if (changed && sRoot != null && sState.minePageOpen && sForm == FormState.Form.Large) {
+        if (changed && sRoot != null && sState.minePageOpen && sForm == FormState.Form.Large
+                && !sState.accountsPageOpen) {
+            rebuildPanelContent(sForm);
+        }
+    }
+
+    /** native→dex：全部音源账号状态（数组按音源下标 0..4，长度不足按未登录处理）。 */
+    public static void setAccounts(String[] labels, String[] msgs, int[] logged) {
+        final String[] ls = labels == null ? new String[0] : labels;
+        final String[] ms = msgs == null ? new String[0] : msgs;
+        final boolean[] lgs = new boolean[5];
+        if (logged != null) {
+            for (int i = 0; i < lgs.length && i < logged.length; ++i) lgs[i] = logged[i] != 0;
+        }
+        boolean changed = sState.accountLabels.length != ls.length
+                || sState.accountMsgs.length != ms.length;
+        if (!changed) {
+            for (int i = 0; i < ls.length; ++i) {
+                if (!ls[i].equals(sState.accountLabels[i])
+                        || !ms[i].equals(sState.accountMsgs[i])) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) {
+            for (int i = 0; i < lgs.length; ++i) {
+                if (i >= sState.accountLogged.length || lgs[i] != sState.accountLogged[i]) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        sState.accountLabels = ls;
+        sState.accountMsgs = ms;
+        sState.accountLogged = lgs;
+        if (changed && sRoot != null && sState.accountsPageOpen) {
             rebuildPanelContent(sForm);
         }
     }
@@ -2201,10 +2202,6 @@ public final class UiShell {
         if (visible) {
             // 显示时按当前形态重排一次：屏幕可能在我们不可见期间转过了。
             render(true);
-            if (sForm == FormState.Form.Bar || sForm == FormState.Form.Medium) {
-                sLastInteractMs = SystemClock.uptimeMillis();
-                watchPillIdle();
-            }
         } else {
             sDrag.cancel();
             sMorph.finish();
@@ -2242,78 +2239,6 @@ public final class UiShell {
                 android.content.Context.MODE_PRIVATE);
     }
 
-    // ── 本地面板「喜欢」：没有对应源的写接口，先把状态做成可持久化的本地收藏 ──
-    private static java.util.Set<String> sFavKeys;
-
-    private static android.content.SharedPreferences favPrefs() {
-        if (sActivity == null) return null;
-        return sActivity.getSharedPreferences("nightdeck_favs",
-                android.content.Context.MODE_PRIVATE);
-    }
-
-    private static String favKey(String title, String artist) {
-        // 用可见的 Unicode 分隔符（␟）而不是控制字符：SharedPreferences 写 XML 时控制字符不合法。
-        return (title == null ? "" : title).trim() + "\u241F"
-                + (artist == null ? "" : artist).trim();
-    }
-
-    private static void loadFavsIfNeeded() {
-        if (sFavKeys != null) return;
-        final java.util.HashSet<String> copy = new java.util.HashSet<String>();
-        try {
-            final android.content.SharedPreferences p = favPrefs();
-            if (p != null) {
-                final java.util.Set<String> cur = p.getStringSet("keys", null);
-                if (cur != null) copy.addAll(cur);
-            }
-        } catch (Throwable ignored) {
-        }
-        sFavKeys = copy;
-    }
-
-    /** native → dex：服务器回的收藏态（当前曲目）。 */
-    public static void setFavorited(boolean on) {
-        if (sState.favorited == on) return;
-        sState.favorited = on;
-        bindState();
-    }
-
-    /** 供 Backend 用：某首是否已收藏（本地持久化）。 */
-    public static boolean isFavTrack(String title, String artist) {
-        return isLocalFavorite(title, artist);
-    }
-
-    /** 供 Backend 用：切换某首的收藏（本地持久化），并同步当前曲目的心形。 */
-    public static void toggleFavTrack(String title, String artist) {
-        if (title == null || title.length() == 0) return;
-        final boolean next = !isLocalFavorite(title, artist);
-        setLocalFavorite(title, artist, next);
-        if (sState.title != null && sState.title.equals(title)) {
-            sState.favorited = next;
-            bindState();
-        }
-    }
-
-    private static boolean isLocalFavorite(String title, String artist) {
-        if (title == null || title.length() == 0) return false;
-        loadFavsIfNeeded();
-        return sFavKeys.contains(favKey(title, artist));
-    }
-
-    private static void setLocalFavorite(String title, String artist, boolean on) {
-        if (title == null || title.length() == 0) return;
-        loadFavsIfNeeded();
-        final String key = favKey(title, artist);
-        if (on) sFavKeys.add(key); else sFavKeys.remove(key);
-        try {
-            final android.content.SharedPreferences p = favPrefs();
-            if (p != null) {
-                p.edit().putStringSet("keys", new java.util.HashSet<String>(sFavKeys)).apply();
-            }
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static void savePositions() {
         android.content.SharedPreferences p = posPrefs();
         if (p == null) {
@@ -2335,7 +2260,7 @@ public final class UiShell {
         }
         final DragController.Rect r = sDrag.rect();
         if (sForm == FormState.Form.Bar || sForm == FormState.Form.Circle) {
-            // 条子与小胶囊共用一份位置。
+            // 条子与小胶囊共用一份位置，拖动后退出/重进能回到原处。
             sBarX = r.x;
             sBarY = r.y;
         } else if (sForm == FormState.Form.Medium) {
@@ -2375,6 +2300,11 @@ public static boolean setForm(String form, boolean animated) {
         if (target == FormState.Form.Medium && sState.miniOff) {
             target = FormState.Form.Bar;
         }
+        // 小面板方案没有胶囊；胶囊模式允许 大→中→小→胶囊 的链。
+        if (!sSmallCapsuleMode && (target == FormState.Form.Circle
+                || target == FormState.Form.CircleNotify)) {
+            target = FormState.Form.Bar;
+        }
         if (sRoot == null) {
             // 还没挂载：记下来，挂载时用。
             sForm = target;
@@ -2388,10 +2318,7 @@ public static boolean setForm(String form, boolean animated) {
         }
         final FormState.Form previous = sForm;
         final boolean canAnimate = animated && morphAllowed();
-        // 条子 ↔ 小胶囊：走逐帧动画，不走容器变形 + 快照交叉淡出。
-        final boolean pillAnim = canAnimate
-                && ((previous == FormState.Form.Bar && target == FormState.Form.Circle)
-                 || (previous == FormState.Form.Circle && target == FormState.Form.Bar));
+        final boolean pillAnim = canPillAnimate(previous, target, canAnimate);
 
         // 形态切换 = 容器几何 380ms morph + 同一时间线上旧/新两张面板快照交叉淡出：
         // 新快照不透明垫底、旧快照在上层从 1→0。任何时刻（含 t=0）画面都被
@@ -2424,11 +2351,13 @@ public static boolean setForm(String form, boolean animated) {
         if (previous == FormState.Form.Medium) {
             sMedX = sDrag.rect().x;
             sMedY = sDrag.rect().y;
+        } else if (previous == FormState.Form.Bar) {
+            sBarX = sDrag.rect().x;
+            sBarY = sDrag.rect().y;
         }
-        // 「家」只在用户拖动时更新（persistDragPosition）；
-        // 形态切换不写：条子被顶开过 / 从大面板回来都不能把家改掉。
         savePositions();
-        final boolean fromPill = previous == FormState.Form.Circle;
+        final boolean fromPill = previous == FormState.Form.Circle
+                || previous == FormState.Form.CircleNotify;
         if (target == FormState.Form.Medium) {
             if (!fromPill && sMedX >= 0) {
                 sDrag.rect().x = sMedX;
@@ -2449,14 +2378,13 @@ public static boolean setForm(String form, boolean animated) {
             }
         }
         if (target == FormState.Form.Circle) {
-            // 小胶囊回「家」（共用位置）；没存过就落在条子左端。
             final int size = Math.round(FormState.circleDiameterDp() * density());
             final int sw = sDrag.screenWidth() > 0 ? sDrag.screenWidth() : 1080;
             final int sh = sDrag.screenHeight() > 0 ? sDrag.screenHeight() : 2400;
             final DragController.Rect cur = sDrag.rect();
             int cx;
             int cy;
-            if (sBarX >= 0 && sBarY >= 0) {
+            if (sBarX >= 0 && sBarY >= 0 && previous != FormState.Form.CircleNotify) {
                 cx = sBarX;
                 cy = sBarY;
             } else {
@@ -2467,9 +2395,7 @@ public static boolean setForm(String form, boolean animated) {
             cy = Math.max(0, Math.min(Math.max(0, sh - size), cy));
             sDrag.rect().x = cx;
             sDrag.rect().y = cy;
-        } else if (previous == FormState.Form.Circle
-                && (target == FormState.Form.Bar || target == FormState.Form.Medium)) {
-            // 向右展开：右边顶到屏幕就往左顶（边展开边往左移），右边缘不出屏。
+        } else if (fromPill && (target == FormState.Form.Bar || target == FormState.Form.Medium)) {
             final int sw = sDrag.screenWidth() > 0 ? sDrag.screenWidth() : 1080;
             final int w = FormState.rectFor(target, sDrag, false).w;
             final int x = Math.max(0, Math.min(sDrag.rect().x, Math.max(0, sw - w)));
@@ -2481,45 +2407,39 @@ public static boolean setForm(String form, boolean animated) {
         Native.log("UiShell.setForm: " + previous.name() + " → " + target.name()
                 + " animated=" + canAnimate);
         NativeSink.safeFormChanged(FormState.nameOf(target));
-        if (target != FormState.Form.Bar) {
+        if (target != FormState.Form.CircleNotify) {
             sPillNotifyBar = false;
         }
         if (target == FormState.Form.Circle) {
-            sPillFrom = previous == FormState.Form.Large ? FormState.Form.Bar : previous;
-            startPillAlphaAnim(1f, sPillAlphaPct / 100f);
-            sPillEnterPending = true;
-        } else {
-            sPillAlphaNow = 1f;
-            sPillAlphaAnim = false;
+            sPillFrom = FormState.Form.Bar;
         }
-        if (target == FormState.Form.Bar || target == FormState.Form.Medium) {
-            sLastInteractMs = SystemClock.uptimeMillis();
-            watchPillIdle();
+
+        // 宽形变：小面板→胶囊 只收窄宽度并让条内容淡出；胶囊→歌名延伸条
+        // 只从圆胶囊右侧长出新部分，圆胶囊本体尺寸/圆角不变。
+        if (pillAnim) {
+            sPendingRebuildFor = null;
+            final DragController.Rect tr = FormState.rectFor(target, sDrag, false);
+            if (target == FormState.Form.Circle) {
+                startPillAnim(previous, target, sSavedFromX, sSavedFromW,
+                        tr.x, tr.w, previous == FormState.Form.Bar);
+                return true;
+            }
+            // 目标 CircleNotify：先按目标宽度建好内容，再从旧圆胶囊宽度向右展开。
+            sRebuildFromSetForm = true;
+            rebuildPanelContent(target);
+            sRebuildFromSetForm = false;
+            setPillContentAlpha(1f);
+            startPillAnim(previous, target, sSavedFromX, sSavedFromW,
+                    tr.x, tr.w, false);
+            return true;
         }
 
         // 所有方向统一：立即构建目标内容（控件集合/尺寸都已定），再让容器从旧几何
         // morph 到目标几何；快照交叉淡出保证内容切换没有可见的硬切。
         sPendingRebuildFor = null;
-        if (pillAnim && target == FormState.Form.Circle) {
-            // 收起：先不重建，在旧条子上逐帧收窄，收完再建圆。
-            startPillAnim(previous, target);
-            return true;
-        }
-        if (pillAnim) {
-            // 展开前把目标宽/高写进 rect：不写的话 rect 还是圆的宽（d），
-            // sPillToW 会变成 d，动画变成「原地不动」然后 snap 瞬间跳到位（= 掉帧）。
-            final DragController.Rect tr = FormState.rectFor(target, sDrag, false);
-            sDrag.rect().w = tr.w;
-            sDrag.rect().h = tr.h;
-        }
         sRebuildFromSetForm = true;
         rebuildPanelContent(target);
         sRebuildFromSetForm = false;
-        if (pillAnim) {
-            // 展开：新条子已建好，逐帧变宽 + 内容淡入。
-            startPillAnim(previous, target);
-            return true;
-        }
         if (canAnimate) {
             final DragController.Rect tr = FormState.rectFor(target, sDrag, false);
             final android.graphics.Bitmap newShot =
@@ -2531,6 +2451,10 @@ public static boolean setForm(String form, boolean animated) {
             try { if (!oldShot.isRecycled()) oldShot.recycle(); } catch (Throwable ignored) {}
         }
         startMorph(target, canAnimate);
+        if (target == FormState.Form.Bar || target == FormState.Form.Medium) {
+            noteUserTap();
+            watchPillIdle();
+        }
         return true;
     }
 
@@ -2622,6 +2546,10 @@ public static boolean setForm(String form, boolean animated) {
     /** ViewFactory 里的按钮回调统一走这里。 */
     static void dispatchAction(String action) {
         noteUserTap();
+        if (sSmallCapsuleMode && (sForm == FormState.Form.Bar
+                || sForm == FormState.Form.Medium)) {
+            watchPillIdle();
+        }
         sActions++;
         // 诊断：每个点击都留一行日志（排查「点了没反应」用）。
         Native.log("UiShell.dispatch: " + action);
@@ -2699,9 +2627,10 @@ public static boolean setForm(String form, boolean animated) {
             if (sState.title == null || sState.title.length() == 0) {
                 return null;
             }
-            // 收藏改成走服务器（按曲目自己的源），本地只做乐观更新。
-            sState.favorited = !sState.favorited;
+            final boolean next = !sState.favorited;
+            sState.favorited = next;
             bindState();
+            // 通知后端写对应音源账号；成功后后端回推真实收藏态与列表标记。
             return "favorite.toggle";
         }
         if ("play".equals(action) || "pause".equals(action)) {
@@ -2816,6 +2745,7 @@ public static boolean setForm(String form, boolean animated) {
             }
             sState.minePageOpen = false;
             sState.worldPageOpen = false;
+            sState.accountsPageOpen = false;
             // 离开收藏页：后端 showTab() 同时会清掉在途加载。
             sState.favInPlaylist = false;
             if (!needSlide) {
@@ -2836,8 +2766,17 @@ public static boolean setForm(String form, boolean animated) {
             sState.settingsPageOpen = open;
             if (open) {
                 sState.minePageOpen = false;
+                sState.audioPageOpen = false;
+            } else {
+                sState.audioPageOpen = false;
             }
             rebuildPanelContent(sForm);
+            // 胶囊模式下，从设置返回时如果还停在单行小面板，立即收起；
+            // 否则设置里切换模式后会在关闭设置时露出一小段互斥的小面板。
+            if (!open && sSmallCapsuleMode && sForm == FormState.Form.Bar
+                    && !sheetOpenNow()) {
+                setForm("circle", true);
+            }
             return action;
         }
         if ("worldpage.open".equals(action) || "worldpage.close".equals(action)) {
@@ -2856,6 +2795,25 @@ public static boolean setForm(String form, boolean animated) {
             rebuildPanelContent(sForm);
             return action;
         }
+        if ("audiopage.open".equals(action) || "audiopage.close".equals(action)) {
+            sState.audioPageOpen = "audiopage.open".equals(action);
+            rebuildPanelContent(sForm);
+            return action;
+        }
+        if ("accountpage.open".equals(action) || "accountpage.close".equals(action)) {
+            final boolean open = "accountpage.open".equals(action);
+            sState.accountsPageOpen = open;
+            if (open) {
+                sState.worldPageOpen = false;
+                sState.floatPageOpen = false;
+                sState.settingsPageOpen = false;
+                sState.sourcePickerOpen = false;
+                sState.lyricPageOpen = false;
+                sState.audioPageOpen = false;
+            }
+            rebuildPanelContent(sForm);
+            return action;
+        }
         if (action.startsWith("float.font=")) {
             String v = action.substring("float.font=".length());
             if (v.startsWith("file:")) {
@@ -2867,31 +2825,48 @@ public static boolean setForm(String form, boolean animated) {
                 }
             }
             setFloatFontChoice(v);
-            rebuildPanelContent(sForm);
             return action;
+        }
+        if ("lyric.trans.toggle".equals(action)) {
+            sState.lyricTransOn = !sState.lyricTransOn;
+            saveLyricPrefs();
+            rebuildPanelContent(sForm);
+            return null;
+        }
+        if ("lyric.roma.toggle".equals(action)) {
+            sState.lyricRomaOn = !sState.lyricRomaOn;
+            saveLyricPrefs();
+            rebuildPanelContent(sForm);
+            return null;
         }
         if ("world.reset".equals(action)) {
             // 3D 歌词恢复默认（C++ resetWorldDefaults 之后会把新快照推回来）。
             sState.w3dOn = true;
-            sState.wFollow = false;
+            sState.wFollow = true;
             sState.wFollowV = false;
-            sState.wKeep = false;
-            sState.wReveal = false;
+            sState.wKeep = true;
+            sState.wReveal = true;
             sState.wWall = false;
             sState.wFaceLock = false;
-            sState.wMerge = false;
-            sState.wPop = false;
-            sState.wAdaptive = false;
+            sState.wMerge = true;
+            sState.wPop = true;
+            sState.wAdaptive = true;
             sState.wDistPct = 22;
             sState.wLiftPct = 28;
             sState.wPxPct = 20;
             sState.wAdaptPct = 40;
             sState.wDelayPct = 50;
-            sState.wGlowPct = 50;
-            sState.wColorIndex = 0;
-            sState.wWiggle = false;
-            sState.wViewFollow = false;
-            sState.wInertia = false;
+            sState.wGlowPct = 20;
+            sState.wGlow = false;
+            sState.wGroundGlow = false;
+            sState.wWiggle = true;
+            sState.wViewFollow = true;
+            sState.wInertia = true;
+            sState.wTrans = false;
+            sState.wRoma = false;
+            sState.wPopPreset = 0;
+            sState.wExitPreset = 0;
+            sState.wScheme = 0;
             rebuildPanelContent(sForm);
             return "world.reset";
         }
@@ -2920,13 +2895,23 @@ public static boolean setForm(String form, boolean animated) {
             rebuildPanelContent(sForm);
             return "world." + k + "=" + v;
         }
-        if (action.startsWith("world.color=")) {
+        if (action.startsWith("world.scheme=")) {
+            sState.wScheme = action.endsWith("=1") ? 1 : 0;
+            return action;
+        }
+        if (action.startsWith("world.poppreset=")) {
             try {
-                sState.wColorIndex = Math.max(0, Math.min(6,
-                        Integer.parseInt(action.substring("world.color=".length()))));
-            } catch (Throwable ignored) {
-            }
-            rebuildPanelContent(sForm);
+                sState.wPopPreset = Math.max(0, Math.min(2,
+                        Integer.parseInt(action.substring("world.poppreset=".length()))));
+                sState.wPop = true;
+            } catch (Throwable ignored) {}
+            return action;
+        }
+        if (action.startsWith("world.exitpreset=")) {
+            try {
+                sState.wExitPreset = Math.max(0, Math.min(4,
+                        Integer.parseInt(action.substring("world.exitpreset=".length()))));
+            } catch (Throwable ignored) {}
             return action;
         }
         if (action.startsWith("world.") && action.indexOf('=') > 0) {
@@ -2955,12 +2940,20 @@ public static boolean setForm(String form, boolean animated) {
                 sState.wAdaptive = on;
             } else if ("glow".equals(k)) {
                 sState.wGlow = on;
+            } else if ("groundglow".equals(k)) {
+                sState.wGroundGlow = on;
             } else if ("wiggle".equals(k)) {
                 sState.wWiggle = on;
             } else if ("viewfollow".equals(k)) {
                 sState.wViewFollow = on;
             } else if ("inertia".equals(k)) {
                 sState.wInertia = on;
+            } else if ("trans".equals(k)) {
+                sState.wTrans = on;
+            } else if ("roma".equals(k)) {
+                sState.wRoma = on;
+            } else if ("scheme".equals(k)) {
+                sState.wScheme = on ? 1 : 0;
             } else {
                 return action;
             }
@@ -3032,16 +3025,7 @@ public static boolean setForm(String form, boolean animated) {
             return null;
         }
         if ("source.next".equals(action)) {
-            // 循环顺序跟歌源页一致：酷狗概念版、酷狗、网易云、QQ 音乐、本地。
-            final int[] order = LegacyLayout.SRC_ORDER;
-            int pos = 0;
-            for (int i = 0; i < order.length; i++) {
-                if (order[i] == sState.sourceIndex) {
-                    pos = i;
-                    break;
-                }
-            }
-            final int next = order[(pos + 1) % order.length];
+            final int next = (sState.sourceIndex + 1) % SOURCE_COUNT;
             sState.sourceIndex = next;
             return "source.select=" + next;
         }
@@ -3061,6 +3045,16 @@ public static boolean setForm(String form, boolean animated) {
         }
         if (action.startsWith("mini.toggle=")) {
             sState.miniOff = "1".equals(action.substring("mini.toggle=".length()));
+            return action;
+        }
+        if (action.startsWith("minicover.toggle=")) {
+            sState.miniCover = "1".equals(action.substring("minicover.toggle=".length()));
+            return action;
+        }
+        if (action.startsWith("medcollapse.toggle=")) {
+            medCollapseOnChanged("1".equals(
+                    action.substring("medcollapse.toggle=".length())));
+            LegacyLayout.updateSmallModeVisibility(sPanel, sSmallCapsuleMode);
             return action;
         }
         if ("alpha.cycle".equals(action)) {
@@ -3087,26 +3081,36 @@ public static boolean setForm(String form, boolean animated) {
             sState.setLoop("1".equals(action.substring("toggle.loop=".length())));
             return "toggle.loop=" + (sState.loop ? "1" : "0");
         }
-        if ("form.collapse".equals(action)) {
-            // 收起：大 → 中 → 小（单行条）。「关闭中面板」开着时大 → 小（跳过中）。
-            requestForm(sForm == FormState.Form.Large
-                    ? (sState.miniOff ? FormState.Form.Bar : FormState.Form.Medium)
-                    : FormState.Form.Bar);
-            return null;
-        }
-        if ("form.close".equals(action)) {
-            requestForm(FormState.Form.Bar);
-            return null;
+        if ("pill.expand".equals(action)) {
+            requestForm(sPillFrom);
+            return "pill=0";
         }
         if (action.startsWith("pill.notify.toggle=")) {
             pillNotifyOnChanged("1".equals(
                     action.substring("pill.notify.toggle=".length())));
             return action;
         }
-        if ("pill.expand".equals(action)) {
-            // 点小胶囊：展开回它收起来时的那个形态（带变形动画）。
-            requestForm(sPillFrom);
-            return "pill=0";
+        if ("form.collapse".equals(action)) {
+            // 大 → 中 → 小面板 → 胶囊；关闭中面板时跳过多余中面板。
+            if (sForm == FormState.Form.Large) {
+                requestForm(sState.miniOff ? FormState.Form.Bar : FormState.Form.Medium);
+            } else if (sForm == FormState.Form.Medium || sForm == FormState.Form.Bar) {
+                requestForm(sSmallCapsuleMode && sForm == FormState.Form.Bar
+                        ? FormState.Form.Circle : FormState.Form.Bar);
+            } else if (sForm == FormState.Form.CircleNotify) {
+                requestForm(FormState.Form.Circle);
+            }
+            return null;
+        }
+        if ("form.close".equals(action)) {
+            requestForm(FormState.Form.Bar);
+            return null;
+        }
+        if (action.startsWith("smallmode=")) {
+            final boolean capsule = "1".equals(action.substring("smallmode=".length()));
+            smallModeChanged(capsule);
+            LegacyLayout.updateSmallModeVisibility(sPanel, capsule);
+            return action;
         }
         if ("mine.open".equals(action)) {
             final boolean wasMine = sState.minePageOpen;
@@ -3128,6 +3132,8 @@ public static boolean setForm(String form, boolean animated) {
             sState.settingsPageOpen = false;
             sState.sourcePickerOpen = false;
             sState.lyricPageOpen = false;
+            sState.accountsPageOpen = false;
+            sState.audioPageOpen = false;
             if (sForm != FormState.Form.Large) {
                 requestForm(FormState.Form.Large);
             } else if (needSlide) {
@@ -3144,9 +3150,6 @@ public static boolean setForm(String form, boolean animated) {
             }
             return "mine=1";
         }
-        if (action.startsWith("playlist.play=")) {
-            return action;   // 交给 native 按当前播放队列的下标起播
-        }
         if ("queue.open".equals(action)) {
             // 队列工具改为像歌词一样的侧滑层：中/大面板都能直接开，不再为了看队列切到大面板。
             final boolean open = !sState.queuePageOpen;
@@ -3155,6 +3158,7 @@ public static boolean setForm(String form, boolean animated) {
                 sState.queueViewIdx = -1;
                 sState.queueSongLabels = new String[0];
                 sState.queueSongSources = new String[0];
+                sState.queueSongCovers = new String[0];
                 // 先拉数据、后置 open：qlist.list 会同步回调 setQueueData，
                 // 若当时 queuePageOpen 已为 true 会先 rebuild 一次（启动进入动画），
                 // 随后这里的 rebuild 又把它换成无动画的新滑层，看起来就是“直接显示”。
@@ -3207,7 +3211,6 @@ public static boolean setForm(String form, boolean animated) {
      * @param committed true = 抬手（此刻才该真正 seek）
      */
     static void onSeek(int percent, boolean committed) {
-        noteUserTap();
         sState.onSeek(percent, committed);
         // 拖动中每帧都要重绘（时间文本在变），抬手也要一次（最终值）。
         bindState();
@@ -3269,23 +3272,41 @@ public static boolean setForm(String form, boolean animated) {
         Native.log("UiShell: 搜索分类返回");
         NativeSink.safeAction("search.back");
     }
-    /** native→dex：当前显示列表每行的已收藏标记（"1010"）。 */
+    /** native→dex：当前显示列表每行的已收藏标记（"1010"），由后端按音源账号回推。 */
     public static void setRowFavs(String flags) {
         final String f = flags == null ? "" : flags;
         if (f.equals(sState.rowFavs)) return;
         sState.rowFavs = f;
         if (sRoot != null) bindState();
     }
+
+    /** native→dex：当前曲目是否已收藏（音源账号状态）。 */
+    public static void setFavorited(boolean on) {
+        if (sState.favorited == on) return;
+        sState.favorited = on;
+        if (sRoot != null) bindState();
+    }
+
     static void addRowToFav(int index) {
         sActions++;
-        Native.log("UiShell: 收藏 第 " + index + " 行");
-        NativeSink.safeAction("favtrack=" + index);
+        if (sRowTitles == null || index < 0 || index >= sRowTitles.length) return;
+        Native.log("UiShell: 收藏到音源 第 " + index + " 行");
+        // 行爱心由 CanvasList 先做乐观翻转；实际状态由后端写音源后回推。
+        UiShell.dispatchAction("favtrack=" + index);
     }
     static void addRowToNext(int index) {
         sActions++;
-        Native.log("UiShell: 加到下一首 第 " + index + " 行");
-        // 命名队列已取消：直接插到当前播放队列的下一首，不再弹「添加至」面板。
-        NativeSink.safeAction("qlist.add.auto=" + index);
+        Native.log("UiShell: 加至队列 第 " + index + " 行");
+        if (sState.queueNames == null || sState.queueNames.length == 0) {
+            // 没有队列时不弹「添加至」面板；Backend 直接创建 Default 并加入。
+            NativeSink.safeAction("qlist.add.auto=" + index);
+            return;
+        }
+        sState.queueAddOpen = true;
+        sState.queuePageOpen = false;
+        sState.queueAddRow = index;
+        NativeSink.safeAction("qlist.add.prepare=" + index);
+        rebuildPanelContent(sForm);
     }
 
     /** 「添加至」面板选中某个队列后调用。 */
@@ -3317,6 +3338,11 @@ public static boolean setForm(String form, boolean animated) {
             dispatchAction("qlist.create=" + b);
         } catch (Throwable ignored) {}
     }
+    /** 让原生命令层也能复用同一份英文词典。 */
+    public static String translateText(String text) {
+        return Lang.t(text == null ? "" : text);
+    }
+
     /** Java 面板里没有 C++ notify 的显示层，用系统 Toast 给一句可见反馈。 */
     static void showToast(String text) {
         try {
@@ -3327,7 +3353,7 @@ public static boolean setForm(String form, boolean animated) {
                 @Override
                 public void run() {
                     try {
-                        android.widget.Toast.makeText(sActivity, text,
+                        android.widget.Toast.makeText(sActivity, Lang.t(text),
                                 android.widget.Toast.LENGTH_SHORT).show();
                     } catch (Throwable ignored) {
                     }
@@ -3388,6 +3414,24 @@ public static boolean setForm(String form, boolean animated) {
         return setForm(FormState.nameOf(target), true);
     }
 
+    /** native→dex：小面板极简封面开关（点击按正常展开逻辑，尊重「关闭中面板」）。 */
+    public static void setMiniCover(boolean on) {
+        final boolean changed = sState.miniCover != on;
+        sState.miniCover = on;
+        FormState.setBarCoverOnly(on);
+        if (!changed) {
+            return;
+        }
+        if (sRoot != null && sForm == FormState.Form.Bar && sPanel != null) {
+            final int x = panelRect().x;
+            final int y = panelRect().y;
+            final DragController.Rect target =
+                    FormState.rectFor(FormState.Form.Bar, sDrag, false);
+            sDrag.setRect(x, y, target.w, target.h);
+            rebuildPanelContent(FormState.Form.Bar);
+        }
+    }
+
     /** 诊断快照，供 native 打日志。 */
     public static String describeState() {
         StringBuilder sb = new StringBuilder();
@@ -3399,6 +3443,7 @@ public static boolean setForm(String form, boolean animated) {
         sb.append(" draggable=").append(sDraggable);
         sb.append(" drag=").append(sDrag.phase());
         sb.append(" morph=").append(sMorph.isRunning());
+        sb.append(" pillAnim=").append(sPillAnim);
         sb.append(" theme{").append(sTheme.describe()).append('}');
         sb.append(" themeSwitches=").append(sModeSwitches);
         sb.append(" renders=").append(sRenderCount);
@@ -3453,7 +3498,7 @@ public static boolean setForm(String form, boolean animated) {
             panelRect().w = target.w;
             panelRect().h = target.h;
             applyPanelRect();
-        } else if (!sMorph.isRunning()) {
+        } else if (!sMorph.isRunning() && !sPillAnim) {
             panelRect().x = target.x;
             panelRect().y = target.y;
             panelRect().w = target.w;
@@ -3474,32 +3519,9 @@ public static boolean setForm(String form, boolean animated) {
         lp.topMargin = panelRect().y;
         lp.gravity = Gravity.TOP | Gravity.START;
         panel.setLayoutParams(lp);
-        panel.setTranslationX(0f);
         // 内容宽度变了：通知子控件重排（LinearLayout 会自己处理，但我们要
         // 保证下一次 measure 用的是新宽度——requestLayout 是显式且便宜的）。
         panel.requestLayout();
-    }
-
-    /**
-     * 小胶囊逐帧动画专用：宽度才走 LayoutParams，x 走 translationX。
-     * 每帧改 leftMargin 会触发父容器整棵布局（动画会卡）；translationX 只影响绘制。
-     */
-    private static void applyPillRect() {
-        final FrameLayout panel = sPanel;
-        if (panel == null) return;
-        final android.view.ViewGroup.LayoutParams raw = panel.getLayoutParams();
-        if (!(raw instanceof FrameLayout.LayoutParams)) {
-            applyPanelRect();
-            return;
-        }
-        final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
-        final int w = Math.max(1, panelRect().w);
-        if (lp.width != w || lp.height != panelRect().h) {
-            lp.width = w;
-            lp.height = panelRect().h;
-            panel.requestLayout();
-        }
-        panel.setTranslationX(panelRect().x - lp.leftMargin);
     }
 
     /** 重建面板内容（按形态）。旧内容整体丢弃，新内容一次性建好再换上。 */
@@ -3556,19 +3578,11 @@ public static boolean setForm(String form, boolean animated) {
         // 只在 startMorph 里更新是不对的，首次挂载与主题重建都绕过 startMorph，
         // 那样 describeState 会长期报着上一个形态的可拖状态（诊断说谎）。
         sDraggable = FormState.isDraggable(form);
-        // 条子 / 小胶囊：整块必须留在屏内（不能被拖出屏、不能只露一点）。
-        sDrag.setFullKeep(form == FormState.Form.Bar || form == FormState.Form.Circle);
         final Context ctx = sThemed;
         if (ctx == null || sRoot == null) {
             return;
         }
         final FrameLayout old = sPanel;
-        // 重建前记住滑层 ScrollView 的滚动位置（换颜色/开关等重建后不再跳回顶部）。
-        int keepScrollY = -1;
-        if (old != null) {
-            final android.widget.ScrollView sv0 = findSheetScroll(old);
-            if (sv0 != null) keepScrollY = sv0.getScrollY();
-        }
         sSuppressListFadeUntil = SystemClock.uptimeMillis() + 500L;
         clearListFade();
         clearColorFade();
@@ -3655,20 +3669,6 @@ public static boolean setForm(String form, boolean animated) {
         refreshLayerAlphas();
         syncSourcePicker();
         ensureRippleTop();
-        if (keepScrollY > 0 && sPanel != null) {
-            final FrameLayout host = sPanel;
-            final int y = keepScrollY;
-            host.post(new Runnable() {
-                @Override public void run() {
-                    final android.widget.ScrollView sv = findSheetScroll(host);
-                    if (sv != null) sv.scrollTo(0, y);
-                }
-            });
-        }
-        // 小面板/中面板一建好就开始盯闲置（幂等，不会重复挂）。
-        if (form == FormState.Form.Bar || form == FormState.Form.Medium) {
-            watchPillIdle();
-        }
     }
 
     // ------------------------------------------------------------------
@@ -4000,6 +4000,95 @@ public static boolean setForm(String form, boolean animated) {
         FormState.bind(sPanelView, sState);
     }
 
+    /** 这些切换用「宽度形变」而不是整框缩放：圆胶囊本身不拉伸。 */
+    private static boolean canPillAnimate(FormState.Form previous, FormState.Form target,
+                                          boolean canAnimate) {
+        if (!canAnimate) return false;
+        if (target == FormState.Form.Circle) {
+            return previous == FormState.Form.Bar || previous == FormState.Form.CircleNotify;
+        }
+        return target == FormState.Form.CircleNotify && previous == FormState.Form.Circle;
+    }
+
+    private static void setPillContentAlpha(float a) {
+        sPillContentA = Math.max(0f, Math.min(1f, a));
+        final FrameLayout panel = sPanel;
+        if (panel == null) return;
+        for (int i = 0; i < panel.getChildCount(); i++) {
+            final View c = panel.getChildAt(i);
+            if (c.getAlpha() != sPillContentA) c.setAlpha(sPillContentA);
+        }
+    }
+
+    /** 宽度走 LayoutParams，x 走 translationX：避免每帧整棵父布局重排。 */
+    private static void applyPillRect() {
+        final FrameLayout panel = sPanel;
+        if (panel == null) return;
+        final android.view.ViewGroup.LayoutParams raw = panel.getLayoutParams();
+        if (!(raw instanceof FrameLayout.LayoutParams)) {
+            applyPanelRect();
+            return;
+        }
+        final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+        final int w = Math.max(1, panelRect().w);
+        if (lp.width != w || lp.height != panelRect().h) {
+            lp.width = w;
+            lp.height = panelRect().h;
+            panel.requestLayout();
+        }
+        panel.setTranslationX(panelRect().x - lp.leftMargin);
+    }
+
+    private static void startPillAnim(FormState.Form previous, FormState.Form target,
+                                      float fromX, float fromW, float toX, float toW,
+                                      boolean fadeContent) {
+        sMorphHaveFrom = false;
+        sPillAnim = true;
+        sPillAnimStartMs = android.os.SystemClock.uptimeMillis();
+        sPillAnimKind = target == FormState.Form.Circle ? 0 : 1;
+        sPillAnimDurMs = sPillAnimKind == 0 ? 300 : 380;
+        sPillFromX = fromX;
+        sPillFromW = fromW;
+        sPillToX = toX;
+        sPillToW = toW;
+        sPillFadeContent = fadeContent;
+        sPillContentA = 1f;
+        if (fadeContent) setPillContentAlpha(1f);
+        scheduleFrame();
+    }
+
+    private static boolean tickPillAnim(long now) {
+        if (!sPillAnim) return false;
+        final float p = Math.min(1f, (now - sPillAnimStartMs) / (float) sPillAnimDurMs);
+        final float e = p < 0.5f ? 2f * p * p
+                : 1f - (float) Math.pow(-2f * p + 2f, 2f) / 2f;
+        final float w = sPillFromW + (sPillToW - sPillFromW) * e;
+        final float x = sPillFromX + (sPillToX - sPillFromX) * e;
+        panelRect().x = Math.round(x);
+        panelRect().w = Math.max(1, Math.round(w));
+        applyPillRect();
+        if (sPillFadeContent) {
+            setPillContentAlpha(Math.max(0f, 1f - e * 2.2f));
+        }
+        if (p >= 1f) {
+            sPillAnim = false;
+            sPillContentA = 1f;
+            if (sPillAnimKind == 0) {
+                sRebuildFromSetForm = true;
+                rebuildPanelContent(FormState.Form.Circle);
+                sRebuildFromSetForm = false;
+                applyPanelRect();
+                if (sPanel != null) sPanel.setTranslationX(0f);
+            } else {
+                applyPanelRect();
+                if (sPanel != null) sPanel.setTranslationX(0f);
+                refreshLayerAlphas();
+            }
+            return false;
+        }
+        return true;
+    }
+
     /** 启动容器变换动画。 */
     private static void startMorph(FormState.Form target, boolean animated) {
         if (sPanel == null) {
@@ -4258,7 +4347,6 @@ public static boolean setForm(String form, boolean animated) {
                 boolean needMore = false;
                 needMore |= tickSide(now);
                 needMore |= tickSlide(now);
-                needMore |= tickPillAlpha(now);
                 needMore |= tickPillAnim(now);
                 if (sMorph.isRunning()) {
                     needMore |= sMorph.tick(now);
@@ -4268,14 +4356,6 @@ public static boolean setForm(String form, boolean animated) {
                     panelRect().w = Math.round(box.w);
                     panelRect().h = Math.round(box.h);
                     applyPanelRect();
-                }
-                if (sPillEnterPending && !sMorph.isRunning() && !sPillAnim) {
-                    sPillEnterPending = false;
-                    final View pv = sPanelView == null ? null
-                            : sPanelView.find(PanelView.ROLE_COVER);
-                    if (pv instanceof ComponentFactory.CirclePillView) {
-                        ((ComponentFactory.CirclePillView) pv).playEnter();
-                    }
                 }
                 if (!sMorph.isRunning() && !sPillAnim
                         && sDrag.phase() == DragController.Phase.Idle) {
@@ -4416,24 +4496,34 @@ public static boolean setForm(String form, boolean animated) {
         final int action = event.getActionMasked();
 
         if (action == MotionEvent.ACTION_DOWN) {
+            sBlankTap = false;
+            sBlankMoved = false;
             // 注意：拖动起点**不在这里**登记。本方法只在"没有子控件消费 DOWN"
             // 时才会被调用，在这里记起点会导致起点停留在上一次手势（详见
             // buildRoot 里 onInterceptTouchEvent 的说明）。这里只做计数。
             if (!sPanelRectContains(x, y)) {
                 sTouchPassThrough++;
+                // 面板外任意空白：面板还能收小时，拦截这次点击；已经是最小形态时
+                // 不消费，避免挡住游戏点击。
+                if (canCollapseOutside()) {
+                    sBlankTap = true;
+                    sBlankMoved = false;
+                    sBlankDownX = x;
+                    sBlankDownY = y;
+                    return true;
+                }
                 return false; // 面板外：让游戏拿到这个事件
             }
             sTouchInPanel++;
-            // 面板内：
-            //  - 子控件（按钮 / 列表 / 进度条）若消费 DOWN，会先于这里拿到事件，
-            //    根本到不了这一行；
-            //  - 能走到这里 = 点在空白/文字上、没有子控件要 → 如果这个形态可拖，
-            //    必须把 DOWN 认下来（return true）。否则 dispatch 返回 false，
-            //    父级会把后续 MOVE 交给游戏 —— 空白处就永远拖不动
-            //    （用户实测：「除了按钮的地方，其他地方按不住滑动」）。
             return FormState.isDraggable(sForm) && !sheetOpenNow();
         }
 
+        if (action == MotionEvent.ACTION_MOVE && sBlankTap) {
+            final int slop = Math.max(1, Math.round(Tokens.DRAG_TOUCH_SLOP_DP * density()));
+            final int dx = x - sBlankDownX, dy = y - sBlankDownY;
+            if (dx * dx + dy * dy > slop * slop) sBlankMoved = true;
+            return true;
+        }
         if (action == MotionEvent.ACTION_MOVE && sDragCandidate
                 && sDrag.phase() == DragController.Phase.Idle) {
             // DOWN 没被子控件消费时，ViewGroup 之后直接把事件发给 onTouchEvent
@@ -4481,7 +4571,36 @@ public static boolean setForm(String form, boolean animated) {
                 return true;
             }
         }
+        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                && sBlankTap) {
+            final boolean tap = action == MotionEvent.ACTION_UP && !sBlankMoved;
+            sBlankTap = false;
+            sBlankMoved = false;
+            if (tap) collapseFromOutsideTap();
+            return true;
+        }
         return false;
+    }
+
+    private static boolean canCollapseOutside() {
+        if (sForm == FormState.Form.Large || sForm == FormState.Form.Medium) return true;
+        if (sForm == FormState.Form.Bar) return sSmallCapsuleMode;
+        return false;
+    }
+
+    /** 面板外空白点击：关闭滑层，直接收紧到当前方案的最小形态。 */
+    private static void collapseFromOutsideTap() {
+        sState.settingsPageOpen = false;
+        sState.worldPageOpen = false;
+        sState.sourcePickerOpen = false;
+        sState.lyricPageOpen = false;
+        sState.queuePageOpen = false;
+        sState.queueAddOpen = false;
+        sState.floatPageOpen = false;
+        sState.accountsPageOpen = false;
+        sState.audioPageOpen = false;
+        sState.minePageOpen = false;
+        requestForm(sSmallCapsuleMode ? FormState.Form.Circle : FormState.Form.Bar);
     }
 
     /**
@@ -4527,8 +4646,10 @@ public static boolean setForm(String form, boolean animated) {
                 return child.canScrollVertically(1) || child.canScrollVertically(-1);
             }
             if (child instanceof ComponentFactory.CanvasProgress) {
-                // 进度条被按住拖动时，手势属于它（否则"调进度"变成"拖窗子"）。
-                return ((ComponentFactory.CanvasProgress) child).isScrubbing();
+                // 进度条区域优先给进度条：按在条上就不能先被面板拖动抢走。
+                // 之前只判断 isScrubbing，父层先收到 MOVE 时还没置位，于是面板
+                // 先进入拖动，中面板/未固定面板的进度条几乎拖不动。
+                return true;
             }
             if (hitScrollable(child, cx, cy)) {
                 return true;
@@ -4572,6 +4693,7 @@ public static boolean setForm(String form, boolean animated) {
     /** 拖动真正开始时的收尾：记数、停止正在跑的吸附/滑行。 */
     private static void onDragStarted() {
         sDragCount++;
+        sBlankTap = false;
         clearListFade();
         // 正在用吸附动画回位时被抓住：立刻停下，从当前几何接着拖，
         // 否则动画会继续改 rect 与手动拖动打架。

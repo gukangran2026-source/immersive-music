@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
 ROOT=$(cd "$(dirname "$0")" && pwd)
-VERSION=6.4.2
+VERSION=6.5.6
 TMP=${TMPDIR:-/tmp}/musicmod-pkg-$$
 rm -rf "$TMP"
+rm -f "$ROOT/dist/沉浸播放-$VERSION.levipack"
 mkdir -p "$TMP/沉浸播放"
 cp -f "$ROOT/mod/manifest.json" "$ROOT/mod/icon.png" "$TMP/沉浸播放/"
 cp -R "$ROOT/mod/config" "$TMP/沉浸播放/config"
