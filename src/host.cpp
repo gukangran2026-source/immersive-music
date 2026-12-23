@@ -164,6 +164,7 @@ void jniWorldFollow(JNIEnv *, jclass, jboolean a, jboolean b, jboolean c, jboole
   musicmod::setWorldAdaptive(d == JNI_TRUE);
 }
 jboolean jniWorldActive(JNIEnv *, jclass) { return musicmod::worldMeshActive() ? JNI_TRUE : JNI_FALSE; }
+jboolean jniWorldPresent(JNIEnv *, jclass) { return musicmod::worldPresent() ? JNI_TRUE : JNI_FALSE; }
 void jniWorldChar(JNIEnv *env, jclass, jlongArray arr) {
   if (arr == nullptr) return;
   const jsize n = env->GetArrayLength(arr);
@@ -173,9 +174,12 @@ void jniWorldChar(JNIEnv *env, jclass, jlongArray arr) {
 }
 void jniWorldReveal(JNIEnv *, jclass, jboolean on) { musicmod::setWorldRevealWords(on == JNI_TRUE); }
 void jniWorldPop(JNIEnv *, jclass, jboolean on) { musicmod::setWorldWordPop(on == JNI_TRUE); }
+void jniWorldPopPreset(JNIEnv *, jclass, jint v) { musicmod::setWorldPopPreset(v); }
+void jniWorldExitPreset(JNIEnv *, jclass, jint v) { musicmod::setWorldExitPreset(v); }
+void jniWorldScheme(JNIEnv *, jclass, jint v) { musicmod::setWorldScheme(v); }
 void jniWorldGlow(JNIEnv *, jclass, jboolean on) { musicmod::setWorldGlow(on == JNI_TRUE); }
 void jniWorldGlowStrength(JNIEnv *, jclass, jfloat v) { musicmod::setWorldGlowStrength(v); }
-void jniWorldColor(JNIEnv *, jclass, jint c) { musicmod::setWorldColor(static_cast<unsigned int>(c)); }
+void jniWorldGroundGlow(JNIEnv *, jclass, jboolean on) { musicmod::setWorldGroundGlow(on == JNI_TRUE); }
 void jniWorldMerge(JNIEnv *, jclass, jboolean on) { musicmod::setWorldMergeChars(on == JNI_TRUE); }
 void jniWorldWall(JNIEnv *, jclass, jboolean on) { musicmod::setWorldThroughWall(on == JNI_TRUE); }
 void jniWorldFaceLock(JNIEnv *, jclass, jboolean on) { musicmod::setWorldFaceLock(on == JNI_TRUE); }
@@ -204,12 +208,16 @@ const JNINativeMethod kWorldNatives[] = {
     {"setWorldRing", "(FF)V", reinterpret_cast<void *>(&jniWorldRing)},
     {"setWorldFollow", "(ZZZZ)V", reinterpret_cast<void *>(&jniWorldFollow)},
     {"worldActive", "()Z", reinterpret_cast<void *>(&jniWorldActive)},
+    {"worldPresent", "()Z", reinterpret_cast<void *>(&jniWorldPresent)},
     {"setWorldCharStarts", "([J)V", reinterpret_cast<void *>(&jniWorldChar)},
     {"setWorldReveal", "(Z)V", reinterpret_cast<void *>(&jniWorldReveal)},
     {"setWorldPop", "(Z)V", reinterpret_cast<void *>(&jniWorldPop)},
+    {"setWorldPopPreset", "(I)V", reinterpret_cast<void *>(&jniWorldPopPreset)},
+    {"setWorldExitPreset", "(I)V", reinterpret_cast<void *>(&jniWorldExitPreset)},
+    {"setWorldScheme", "(I)V", reinterpret_cast<void *>(&jniWorldScheme)},
     {"setWorldGlow", "(Z)V", reinterpret_cast<void *>(&jniWorldGlow)},
     {"setWorldGlowStrength", "(F)V", reinterpret_cast<void *>(&jniWorldGlowStrength)},
-    {"setWorldColor", "(I)V", reinterpret_cast<void *>(&jniWorldColor)},
+    {"setWorldGroundGlow", "(Z)V", reinterpret_cast<void *>(&jniWorldGroundGlow)},
     {"setWorldMerge", "(Z)V", reinterpret_cast<void *>(&jniWorldMerge)},
     {"setWorldWall", "(Z)V", reinterpret_cast<void *>(&jniWorldWall)},
     {"setWorldFaceLock", "(Z)V", reinterpret_cast<void *>(&jniWorldFaceLock)},
@@ -218,7 +226,15 @@ const JNINativeMethod kWorldNatives[] = {
     {"setWorldInertia", "(Z)V", reinterpret_cast<void *>(&jniWorldInertia)},
     {"setWorldFontMode", "(ILjava/lang/String;)V", reinterpret_cast<void *>(&jniWorldFontMode)},
     {"setWorldAdaptiveStrength", "(F)V", reinterpret_cast<void *>(&jniWorldAdaptiveStrength)},
+
 };
+
+constexpr jsize kUiNativeCount =
+    static_cast<jsize>(sizeof(kUiNatives) / sizeof(kUiNatives[0]));
+constexpr jsize kSinkNativeCount =
+    static_cast<jsize>(sizeof(kSinkNatives) / sizeof(kSinkNatives[0]));
+constexpr jsize kWorldNativeCount =
+    static_cast<jsize>(sizeof(kWorldNatives) / sizeof(kWorldNatives[0]));
 
 jclass loadOne(JNIEnv *env, jobject loader, jmethodID loadClass, const char *name) {
   jstring s = env->NewStringUTF(name);
@@ -287,12 +303,8 @@ bool loadBackend(JNIEnv *env) {
     env->DeleteLocalRef(uiLoader); env->DeleteLocalRef(parent);
     return false;
   }
-  const int uiNativeCount =
-      static_cast<int>(sizeof(kUiNatives) / sizeof(kUiNatives[0]));
-  const int sinkNativeCount =
-      static_cast<int>(sizeof(kSinkNatives) / sizeof(kSinkNatives[0]));
-  if (env->RegisterNatives(nativeCls, kUiNatives, uiNativeCount) != 0 ||
-      env->RegisterNatives(sinkCls, kSinkNatives, sinkNativeCount) != 0) {
+  if (env->RegisterNatives(nativeCls, kUiNatives, kUiNativeCount) != 0 ||
+      env->RegisterNatives(sinkCls, kSinkNatives, kSinkNativeCount) != 0) {
     env->ExceptionClear();
     logLine("UI native registration failed");
   }
@@ -313,9 +325,7 @@ bool loadBackend(JNIEnv *env) {
     env->DeleteLocalRef(backLoader); env->DeleteLocalRef(uiLoader); env->DeleteLocalRef(parent);
     return false;
   }
-  const int worldNativeCount =
-      static_cast<int>(sizeof(kWorldNatives) / sizeof(kWorldNatives[0]));
-  if (env->RegisterNatives(world, kWorldNatives, worldNativeCount) != 0) {
+  if (env->RegisterNatives(world, kWorldNatives, kWorldNativeCount) != 0) {
     env->ExceptionClear();
     logLine("World native registration failed");
   }

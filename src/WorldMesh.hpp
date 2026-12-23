@@ -49,9 +49,12 @@ void setMeshEnabled(bool enabled);
 void setWorldCharStarts(const std::vector<long long> &starts);
 void setWorldRevealWords(bool on);
 void setWorldWordPop(bool on);
+void setWorldPopPreset(int v);
+void setWorldExitPreset(int v);
+void setWorldScheme(int v);
 void setWorldGlow(bool on);
 void setWorldGlowStrength(float strength);
-void setWorldColor(unsigned int argb);
+void setWorldGroundGlow(bool on);
 void setWorldMergeChars(bool on);
 void setWorldThroughWall(bool on);
 void setWorldFaceLock(bool on);
@@ -67,6 +70,7 @@ void setWorldAdaptiveStrength(float strength);
 
 // 状态查询（用于日志与界面判断）。
 bool worldMeshActive();
+bool worldPresent();
 // 空间封闭度估计（0~1；-1 表示样本不足或探针未启用）。
 // 来自顶点流探针：近距顶点占比 + 六轴「撞墙」方向数。
 // 每调用一次会清空统计窗口，所以只应由一个线程按固定节奏调用。

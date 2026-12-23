@@ -94,6 +94,11 @@ final class UiState {
     /** 每行的逐字时间（绝对毫秒，逐字歌词；没有逐字数据时为 null）。 */
     long[][] lyricCharStarts = new long[0][];
     long[][] lyricCharEnds = new long[0][];
+    /** 平台提供的翻译/罗马音，与 lyricTexts 对齐；无数据为空串。 */
+    String[] lyricTrans = new String[0];
+    String[] lyricRoma = new String[0];
+    boolean lyricTransOn = true;
+    boolean lyricRomaOn = true;
     /** 歌词页是否展开（用户点「词」按钮切换）。 */
     boolean lyricPageOpen;
     /** 「我的」页是否打开（大面板里换掉列表区，像歌词页那样二选一）。 */
@@ -130,6 +135,8 @@ final class UiState {
     /** 当前歌源的子页签名字 + 选中的下标（每个源不一样，由 C++ 推下来）。 */
     String[] recTabs = new String[0];
     int recTab;
+    /** 当前列表是否在等待网络请求。 */
+    boolean listLoading;
     /** 播放队列（歌单）视图是否打开（C++ mQueueView 回推）。 */
     boolean queueView;
 
@@ -139,12 +146,15 @@ final class UiState {
     /** 当前打开的队列里歌曲的显示名（与 queueSongSources 对齐）。 */
     String[] queueSongLabels = new String[0];
     String[] queueSongSources = new String[0];
+    String[] queueSongCovers = new String[0];
     /** 当前查看的队列下标；-1 = 显示队列列表。 */
     int queueViewIdx = -1;
     /** 队列面板 / 添加至面板是否打开（本地，像歌词页那样作为滑层）。 */
     boolean queuePageOpen;
     /** 悬浮歌词字号/字体设置页。 */
     boolean floatPageOpen;
+    /** 音效与混音设置页。 */
+    boolean audioPageOpen;
     boolean queueAddOpen;
     int queueAddRow = -1;
     /** 当前音源的短名（歌源按钮上直接显示，看得出切没切）。 */
@@ -180,28 +190,32 @@ final class UiState {
     }
     // ── 3D 歌词设置：真实值以 C++ HudUi 的 ui.json 为准，setWorld 每 500ms 回推 ──
     boolean w3dOn = true;        // 世界内 3D 歌词（mShowFloatingLyric）
-    boolean wFollow;             // 跟随玩家
-    boolean wFollowV;            // 上下跟随
-    boolean wKeep;               // 超出视野拉回
-    boolean wReveal;             // 逐词显示
+    boolean wFollow = true;      // 跟随玩家
+    boolean wFollowV;            // 旧位：竖向跟随已并入跟随玩家（UI 开关已删）
+    boolean wKeep = true;        // 超出视野拉回
+    boolean wReveal = true;      // 逐词显示
     boolean wWall;               // 穿墙可见
-    boolean wFaceLock;           // 方向锁定
-    boolean wMerge;              // 相邻字合并
-    boolean wPop;                // 弹出特效
-    boolean wAdaptive;
+    boolean wFaceLock;           // 方向锁定（默认关）
+    boolean wMerge = true;       // 相邻字合并
+    boolean wPop = true;         // 弹出特效
+    boolean wAdaptive = true;
     /** 3D 字幕发光（世界内 3D 歌词外圈光晕）。 */
     String trackSource = "";  // 当前播歌曲来源缩写（NE/KC/KG/LC/QQ）
-    boolean wGlow;           // 字体发光
-    boolean wWiggle;         // 逐字抖动
-    boolean wViewFollow;     // 随视角转动而移动
-    boolean wInertia;        // 跟随惯性
-    int wGlowPct = 50;       // 发光亮度 0..100
-    /** 3D 歌词颜色预设：0 = 白，1..6 同 UI 配色预设（琥珀/海盐/苔绿/暮紫/珊瑚/樱粉）。 */
-    int wColorIndex;
+    boolean wGlow;           // 字体发光（默认关）
+    boolean wWiggle = true;  // 逐字抖动
+    boolean wViewFollow = true; // 随视角转动而移动
+    boolean wInertia = true;    // 跟随惯性
+    int wGlowPct = 20;       // 发光亮度 0..100
+    boolean wGroundGlow;     // 发光照亮地面
+    boolean wTrans;          // 3D 显示平台翻译
+    boolean wRoma;           // 3D 显示平台罗马音
+    int wScheme;             // 3D 方案：0 本项目 / 1 上游
+    int wPopPreset;          // 弹出预设 0 弹跳 1 放大 2 上浮；单字出现是常驻基础动画
+    int wExitPreset;         // 消失预设 0 炸散 1 上浮 2 下坠 3 收缩 4 淡出
     int wDistPct = 22;           // 距离：1.0 + pct*0.09 格
     int wLiftPct = 28;           // 离准星高度：pct*0.015 格
     int wPxPct = 20;             // 字号：0.0020 + pct*0.00028
-    int wAdaptPct = 40;          // 自适应强度 0..100%（>0 即开启自适应）
+    int wAdaptPct = 40;          // 跑动后退强度 0..100%（>0 即开启跑动后退）
     int wDelayPct = 50;          // 3D 歌词延迟：-500 + pct*10 毫秒
     /** 屏幕悬浮歌词（2D，Java View 自绘；独立于世界内 3D）。 */
     boolean floatLyricOn;
@@ -219,6 +233,45 @@ final class UiState {
     boolean reverbOn;
     boolean uploadOn;
     boolean miniOff;
+    /** 小面板是否切换成只显示封面的极简 mini。 */
+    boolean miniCover;
+    /** 账号管理滑层是否打开。 */
+    boolean accountsPageOpen;
+    /** 多账号中心：按音源下标（0 酷狗概念 / 1 酷狗 / 2 网易云 / 4 QQ）存储。 */
+    String[] accountLabels = new String[0];
+    String[] accountMsgs = new String[0];
+    boolean[] accountLogged = new boolean[0];
+
+    boolean accountLoggedAt(int src) {
+        if (src < 0) return false;
+        if (src < accountLogged.length) return accountLogged[src];
+        return src == sourceIndex && loggedIn;
+    }
+
+    String accountLabelAt(int src) {
+        if (src >= 0 && src < accountLabels.length) {
+            final String v = accountLabels[src];
+            if (v != null && v.length() > 0) return v;
+        }
+        if (src == sourceIndex && loggedIn) return accountLabel != null ? accountLabel : "已登录";
+        return src == 3 ? "本地音乐无需登录" : "未登录";
+    }
+
+    String accountMsgAt(int src) {
+        if (src >= 0 && src < accountMsgs.length) {
+            final String v = accountMsgs[src];
+            if (v != null) return v;
+        }
+        return src == sourceIndex && vipMsg != null ? vipMsg : "";
+    }
+
+    int loggedAccountCount() {
+        int n = 0;
+        for (int src = 0; src < 5; ++src) {
+            if (src != 3 && accountLoggedAt(src)) ++n;
+        }
+        return n;
+    }
     /** 打开容器/暂停页面时隐藏面板（设置页开关，C++ ui.json 持久化）。 */
     boolean hideOnContainer = true;
     /** 「我的」页账号区：登录态 / 账号名 / 会员领取结果（C++ pushAccount 推下来）。 */
@@ -252,8 +305,49 @@ final class UiState {
                 lyricCharEnds[i] = charEnds[i];
             }
         }
+        lyricTrans = new String[0];
+        lyricRoma = new String[0];
         activeLyric = -1;
         lyricVersion++;
+    }
+
+    void setLyricExtras(String[] trans, String[] roma) {
+        final int n = lyricTexts.length;
+        lyricTrans = new String[n];
+        lyricRoma = new String[n];
+        for (int i = 0; i < n; i++) {
+            lyricTrans[i] = (trans != null && i < trans.length && trans[i] != null)
+                    ? trans[i] : "";
+            lyricRoma[i] = (roma != null && i < roma.length && roma[i] != null)
+                    ? roma[i] : "";
+        }
+        lyricVersion++;
+    }
+
+    boolean hasLyricExtras() {
+        for (String t : lyricTrans) if (t != null && !t.isEmpty()) return true;
+        for (String t : lyricRoma) if (t != null && !t.isEmpty()) return true;
+        return false;
+    }
+
+    boolean showsTranslation() {
+        if (!lyricTransOn) return false;
+        for (String t : lyricTrans) if (t != null && !t.isEmpty()) return true;
+        return false;
+    }
+
+    boolean showsRomanization() {
+        if (!lyricRomaOn) return false;
+        for (String t : lyricRoma) if (t != null && !t.isEmpty()) return true;
+        return false;
+    }
+
+    int shownExtraCount() {
+        return (showsTranslation() ? 1 : 0) + (showsRomanization() ? 1 : 0);
+    }
+
+    boolean hasShownLyricExtras() {
+        return shownExtraCount() > 0;
     }
 
     boolean hasLyrics() {
@@ -418,8 +512,8 @@ final class UiState {
     void setLoop(boolean value) {
         loop = value;
         if (value) {
-            playMode = 2;   // 「列表循环」已删：循环开关 -> 单曲循环
-        } else if (playMode == 2) {
+            playMode = 3;
+        } else if (playMode == 3) {
             playMode = 0;
         }
     }
@@ -445,15 +539,17 @@ final class UiState {
                 return "随机";
             case 2:
                 return "单曲循环";
+            case 3:
+                return "列表循环";
             default:
                 return "顺序";
         }
     }
 
-    /** 轮转播放模式：顺序 → 随机 → 单曲循环 → 顺序（「列表循环」已删）。 */
+    /** 轮转播放模式：顺序 → 随机 → 单曲 → 列表循环 → 顺序。 */
     void cyclePlayMode() {
-        playMode = (playMode + 1) % 3;
-        loop = false;
+        playMode = (playMode + 1) % 4;
+        loop = playMode == 3;
     }
 
     /** 设置音量（夹到 0..100）。 */

@@ -8,6 +8,25 @@ final class Lang {
     static void setEnglish(boolean en) { sEn = en; }
     static boolean isEnglish() { return sEn; }
     private static final String[][] DICT = {
+        {"均衡：人声", "EQ: Vocal"},
+        {"均衡：流行", "EQ: Pop"},
+        {"均衡：低音", "EQ: Bass"},
+        {"均衡：现场", "EQ: Live"},
+        {"音效与混音", "Audio FX & mix"},
+        {"进入世界自动播放", "Auto-play on entering world"},
+        {"显示翻译", "Translation"},
+        {"显示罗马音", "Romanization"},
+        {"翻译", "Translation"},
+        {"罗马音", "Romanization"},
+        {"弹出：弹跳", "Pop: Bounce"},
+        {"弹出：放大", "Pop: Grow"},
+        {"弹出：上浮", "Pop: Float up"},
+        {"消失：炸散", "Exit: Scatter"},
+        {"消失：上浮", "Exit: Float up"},
+        {"消失：下坠", "Exit: Drop"},
+        {"消失：收缩", "Exit: Shrink"},
+        {"消失：淡出", "Exit: Fade"},
+        {"混音", "Mix"},
         {"已添加至", "Added to"},
         {"返回队列列表", "Back to queues"},
         {"从队列删除", "Remove from queue"},
@@ -71,22 +90,18 @@ final class Lang {
         {"扫码登录（酷狗概念）", "Scan to log in (Kugou Concept)"},
         {"屏幕悬浮歌词  开", "Screen lyrics  ON"},
         {"屏幕悬浮歌词  关", "Screen lyrics  OFF"},
-        {"上传听歌数据  开", "Upload listening data  ON"},
-        {"上传听歌数据  关", "Upload listening data  OFF"},
         {"3D歌词已恢复默认", "3D lyrics reset to defaults"},
         {"输入关键词搜索歌曲", "Type a keyword to search"},
         {"还没有播放中的歌曲", "Nothing playing yet"},
         {"软键盘接口未解析到", "Soft keyboard API not found"},
         {"冷却中, 稍后再发", "Cooling down, try again later"},
-        {"进入世界后自动播放", "Auto-play on entering world"},
         {"仅暂停页面显示面板", "Show panel only when paused"},
-        {"上传听歌数据已开启", "Listening upload enabled"},
-        {"上传听歌数据已关闭", "Listening upload disabled"},
         {"已开启3D歌词跟随", "3D follow enabled"},
         {"已关闭3D歌词跟随", "3D follow disabled"},
         {"已开启屏幕悬浮歌词", "Screen lyrics enabled"},
         {"已关闭屏幕悬浮歌词", "Screen lyrics disabled"},
         {"关闭中面板（精简）", "Disable mini panel (simple)"},
+        {"极简小面板（仅封面，点击展开）", "Minimal panel (cover only, tap to expand)"},
         {"世界内 3D 歌词", "In-world 3D lyrics"},
         {"扫码登录（网易云）", "Scan to log in (NetEase)"},
         {"关闭中面板  开", "Mini panel disabled  ON"},
@@ -114,7 +129,6 @@ final class Lang {
         {"正在获取二维码", "Fetching QR code"},
         {"正在刷新二维码", "Refreshing QR code"},
         {"请选择登录方式", "Choose a login method"},
-        {"收藏功能未就绪", "Favorites not ready"},
         {"字体接口不可用", "Font API unavailable"},
         {"键盘接口不可用", "Keyboard API unavailable"},
         {"排序: 按时间", "Sort: by time"},
@@ -126,7 +140,6 @@ final class Lang {
         {"界面: 已注销", "UI: logged out"},
         {"3D 歌词延迟", "3D lyric delay"},
         {"屏幕悬浮歌词", "Screen lyrics"},
-        {"上传听歌数据", "Upload listening data"},
         {"3D歌词延迟", "3D lyric delay"},
         {"3D歌词设置", "3D lyric settings"},
         {"歌词穿墙可见", "Lyrics visible through walls"},
@@ -152,7 +165,7 @@ final class Lang {
         {"账号与设置", "Account & settings"},
         {"显示进度条", "Show progress bar"},
         {"离准星高度", "Height above crosshair"},
-        {"自适应强度", "Adaptive strength"},
+        {"跑动后退强度", "Sprint retreat strength"},
         {"酷狗概念版", "Kugou Concept"},
         {"已开启抖动", "Wiggle enabled"},
         {"已关闭抖动", "Wiggle disabled"},
@@ -182,6 +195,13 @@ final class Lang {
         {"跟随时间", "Follow system"},
         {"多指误触", "Multi-touch rejected"},
         {"退出登录", "Log out"},
+        {"账号管理", "Accounts"},
+        {"管理全部音源账号", "Manage all music accounts"},
+        {"重新登录", "Log in again"},
+        {"签到领会员", "Check in for VIP"},
+        {"刷新账号资料", "Refresh account details"},
+        {"各音源账号独立保存，切换音源不会丢失登录。", "Each source keeps its own login; switching sources does not log you out."},
+        {"管理", "Manage"},
         {"确认退出", "Confirm logout"},
         {"文字大小", "Text size"},
         {"音乐音量", "Music volume"},
@@ -194,13 +214,12 @@ final class Lang {
         {"已发送 ", "Sent "},
         {"验证码 ", "Code "},
         {"手机号 ", "Phone "},
-        {"空间混响", "Spatial reverb"},
         {"跟随玩家", "Follow player"},
-        {"上下跟随", "Follow vertically"},
-        {"超出拉回", "Keep in view"},
+        {"视野拉回", "Keep in view"},
         {"逐词显示", "Word by word"},
         {"方向锁定", "Lock direction"},
         {"字体发光", "Font glow"},
+        {"照亮地面", "Light the ground"},
         {"发光亮度", "Glow brightness"},
         {"已登录：", "Logged in: "},
         {"单曲循环", "Repeat one"},
@@ -229,7 +248,7 @@ final class Lang {
         {"单行条", "Single bar"},
         {"主题 ", "Theme "},
         {"重发 ", "Resend "},
-        {"自适应", "Adaptive"},
+        {"跑动后退", "Sprint retreat"},
         {"播放中", "Playing"},
         {"已暂停", "Paused"},
         {"艺术家", "Artist"},
@@ -288,7 +307,6 @@ final class Lang {
         {" 格", " blocks"},
         {"音乐库", "Library"},
         {"发现", "Discover"},
-        {"播放列表", "Playlist"},
         {"播放队列", "Play queue"},
         {"队列", "Queue"},
         {"歌词与显示", "Lyrics & display"},
@@ -300,7 +318,6 @@ final class Lang {
         {"固定窗口", "Pin window"},
         {"展开播放机台", "Open player deck"},
         {"播放模式", "Play mode"},
-        {"自动播放", "Auto-play"},
         {"外观", "Appearance"},
         {"世界内显示", "In-world display"},
         {"位置与跟随", "Position & follow"},
@@ -320,15 +337,117 @@ final class Lang {
         {"默认粗体", "Default bold"},
         {"衬线", "Serif"},
         {"等宽", "Monospace"},
+        {"内置 霞鹜文楷（默认）", "Bundled LXGW WenKai (default)"},
         {"系统字体", "System font"},
         {"导入字体文件…", "Import font file…"},
         {"默认只加载内置字体；导入的字体需手动选择才会启用", "Built-in font only by default; imported fonts must be selected explicitly"},
         {"自定义字体来自「3D 歌词 → 字体」的导入列表；默认不加载自定义字体", "Custom fonts come from the 3D lyrics → Font import list; custom fonts are not loaded by default"},
+        // 6.5.2 中文覆盖补齐：胶囊/小面板/3D方案/短标签/单位。
+        {"展开小面板", "Expand mini panel"},
+        {"小胶囊透明度", "Capsule opacity"},
+        {"小胶囊提示", "Capsule notification"},
+        {"小胶囊", "Capsule"},
+        {"胶囊", "Capsule"},
+        {"小面板形态（二选一）", "Mini panel mode (choose one)"},
+        {"小面板长度", "Mini panel width"},
+        {"小面板高度", "Mini panel height"},
+        {"小面板", "Mini panel"},
+        {"自动收成小胶囊（0=关闭）", "Auto-collapse to capsule (0=off)"},
+        {"切歌时展开小胶囊提示歌名", "Show song name beside capsule on track change"},
+        {"切歌时延伸歌名条", "Show song name strip on track change"},
+        {"界面语言：中文", "Language: Chinese"},
+        {"界面语言：English", "Language: English"},
+        {"3D 歌词方案", "3D lyrics scheme"},
+        {"切歌提示停留", "Capsule title stay"},
+        {"3D歌词方案", "3D lyrics scheme"},
+        {"本项目方案（16 档）", "This project (16 bands)"},
+        {"上游方案（5 层柔光）", "Upstream (5-layer glow)"},
+        {"特效", "Effects"},
+        {"界面", "Interface"},
+        {"面板", "Panel"},
+        {"选择一个队列加入", "Choose a queue to add to"},
+        {"选择一首歌", "Select a song"},
+        {"隐藏面板", "Hide panel"},
+        {"恢复面板", "Restore panel"},
+        {"沉浸播放", "Immersive Music"},
+        {"琥珀", "Amber"},
+        {"海盐", "Sea Salt"},
+        {"苔绿", "Moss Green"},
+        {"暮紫", "Dusk Purple"},
+        {"珊瑚", "Coral"},
+        {"樱粉", "Sakura Pink"},
+        {"请先登录音源账号", "Log in to this music source first"},
+        {"中面板闲置自动收起", "Auto-collapse medium panel when idle"},
+        {"中面板自动收起时间", "Medium auto-collapse delay"},
+        {" 秒", " s"},
+        {" 行", " rows"},
+        {" 项", " items"},
+        // 原生命令层 Toast / 状态文案。
+        {"UI 挂载异常: ", "UI mount error: "},
+        {"二维码已过期", "QR code expired"},
+        {"仅酷狗概念版支持签到领会员", "VIP check-in is only available on Kugou Concept"},
+        {"初始化异常: ", "Init error: "},
+        {"加载失败: ", "Load failed: "},
+        {"动作异常: ", "Action error: "},
+        {"取地址失败: ", "Get stream URL failed: "},
+        {"字体文件不存在：", "Font file missing: "},
+        {"字体目录创建失败", "Failed to create font directory"},
+        {"导入字体失败: ", "Font import failed: "},
+        {"已刷新账号状态", "Account status refreshed"},
+        {"已导入字体：", "Imported font: "},
+        {"已添加到 Default 队列", "Added to Default queue"},
+        {"已添加至「", "Added to "},
+        {"已退出", "Logged out"},
+        {"当前没有可用的 Activity", "No active Activity"},
+        {"当前源不支持网页登录", "Web login is not supported for this source"},
+        {"当前源没有可打开的歌单", "No playlist to open for this source"},
+        {"搜索失败: ", "Search failed: "},
+        {"播放失败: ", "Playback failed: "},
+        {"播放异常: ", "Playback error: "},
+        {"收藏失败", "Favorite failed"},
+        {"无法打开文件选择器: ", "Cannot open file picker: "},
+        {"无法打开系统文件选择器: ", "Cannot open system file picker: "},
+        {"歌单为空", "Playlist is empty"},
+        {"歌单加载失败: ", "Playlist load failed: "},
+        {"歌单曲目失败: ", "Playlist tracks failed: "},
+        {"正在刷新账号资料", "Refreshing account profile"},
+        {"正在刷新账号资料…", "Refreshing account profile…"},
+        {"正在加载更多推荐…", "Loading more recommendations…"},
+        {"正在签到…", "Checking in…"},
+        {"没有搜索结果", "No search results"},
+        {"没有更多推荐了", "No more recommendations"},
+        {"没有选中歌曲", "No song selected"},
+        {"该推荐暂无内容", "No items in this recommendation"},
+        {"这首歌没有 id，收藏不了", "No track ID; cannot favorite"},
+        {"酷狗出码失败: ", "Kugou QR code failed: "},
+        {"酷狗登录成功", "Kugou login successful"},
+        {"酷狗设备已更新，请重新扫码登录", "Kugou device updated; scan to log in again"},
+        {"队列名称已存在", "Queue name already exists"},
     };
+    /** 长词优先，避免「歌词→Lyrics」把「悬浮歌词」先拆坏。 */
+    private static final String[][] SORTED = sortDict(DICT);
+    private static String[][] sortDict(String[][] src) {
+        final String[][] a = src.clone();
+        java.util.Arrays.sort(a, new java.util.Comparator<String[]>() {
+            @Override public int compare(String[] x, String[] y) {
+                return Integer.compare(y[0].length(), x[0].length());
+            }
+        });
+        return a;
+    }
+
     static String t(String zh) {
         if (!sEn || zh == null || zh.isEmpty()) return zh;
         if ("开".equals(zh)) return "On";
         if ("关".equals(zh)) return "Off";
+        // 短标签必须精确匹配：不能在「音乐/音量」「透明」等词里替换单字。
+        if ("待机".equals(zh)) return "Idle";
+        if ("歌源".equals(zh)) return "Source";
+        if ("词".equals(zh)) return "Lyrics";
+        if ("音".equals(zh)) return "Vol";
+        if ("透".equals(zh)) return "Alpha";
+        if ("收".equals(zh)) return "Close";
+        if ("中文".equals(zh)) return "Chinese";
         // "30 首" -> "30 tracks"（只对纯数字计数生效，不误伤歌名里的「首」）。
         if (zh.endsWith(" 首")) {
             final String head = zh.substring(0, zh.length() - 2);
@@ -339,7 +458,7 @@ final class Lang {
             if (digits) return head + " tracks";
         }
         String out = zh;
-        for (String[] kv : DICT) {
+        for (String[] kv : SORTED) {
             if (out.indexOf(kv[0]) >= 0) out = out.replace(kv[0], kv[1]);
         }
         return out;

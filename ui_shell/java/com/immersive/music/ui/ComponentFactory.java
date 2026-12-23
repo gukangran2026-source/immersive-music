@@ -1060,9 +1060,10 @@ final class ComponentFactory {
         private int barHeightPx;
         private SeekListener onSeek;
         private boolean scrubbing;
-        /** 按下但还没拖：条变粗提示「可以拖了」，但不改值（防误触）。 */
-        private boolean pressed;
+        private boolean pending;
+        private int downValue;
         private float downX;
+        private float downY;
 
         CanvasProgress(Context ctx, boolean indet, int initial) {
             super(ctx);
@@ -1119,51 +1120,84 @@ final class ComponentFactory {
             if (onSeek == null) {
                 return super.onTouchEvent(ev);
             }
+            final int slop = android.view.ViewConfiguration.get(getContext())
+                    .getScaledTouchSlop();
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
-                    // 只有按到拇指小圆圈（左右 22dp 内）才接管；其他位置不触发。
-                    if (showThumb) {
-                        final float inset0 = trackInset();
-                        final float span0 = Math.max(1f, getWidth() - inset0 * 2f);
-                        final float thumbX = inset0 + span0 * (value / 100f);
-                        if (Math.abs(ev.getX() - thumbX)
-                                > Tokens.dp(getContext(), 22f)) {
-                            return false;
-                        }
-                    }
-                    // 只进入「按下」态（条变粗），不改值：防误触。
-                    pressed = true;
+                    // 不立刻改值：先看这一手是横向拖条还是竖向翻页。
+                    pending = true;
                     scrubbing = false;
+                    downValue = value;
                     downX = ev.getX();
-                    invalidate();
-                    final android.view.ViewParent p = getParent();
-                    if (p != null) {
-                        p.requestDisallowInterceptTouchEvent(true);
+                    downY = ev.getY();
+                    final android.view.ViewParent p0 = getParent();
+                    if (p0 != null) {
+                        // 允许外层 ScrollView 在竖向越过后接管。
+                        p0.requestDisallowInterceptTouchEvent(false);
                     }
-                    return true;
-                case android.view.MotionEvent.ACTION_UP:
-                case android.view.MotionEvent.ACTION_CANCEL:
-                    pressed = false;
-                    if (scrubbing) {
-                        scrubbing = false;
-                        value = percentAt(ev.getX());
-                        invalidate();
-                        onSeek.onSeek(value, true);
-                        return true;
-                    }
-                    invalidate();
                     return true;
                 case android.view.MotionEvent.ACTION_MOVE:
-                    if (!scrubbing) {
-                        if (Math.abs(ev.getX() - downX)
-                                < Tokens.dp(getContext(), 6f)) {
-                            return true;   // 还没拖开：不改值
+                    if (pending) {
+                        final float dx = Math.abs(ev.getX() - downX);
+                        final float dy = Math.abs(ev.getY() - downY);
+                        if (dx > slop || dy > slop) {
+                            if (dx > dy * 1.15f) {
+                                // 横向拖：真正开始调值，锁住滑动。
+                                pending = false;
+                                scrubbing = true;
+                                final android.view.ViewParent p1 = getParent();
+                                if (p1 != null) {
+                                    p1.requestDisallowInterceptTouchEvent(true);
+                                }
+                                value = percentAt(ev.getX());
+                                invalidate();
+                                onSeek.onSeek(value, false);
+                            } else {
+                                // 竖向翻：不碰滑块，把事件交还给 ScrollView。
+                                pending = false;
+                                scrubbing = false;
+                                final android.view.ViewParent p2 = getParent();
+                                if (p2 != null) {
+                                    p2.requestDisallowInterceptTouchEvent(false);
+                                }
+                                return false;
+                            }
                         }
-                        scrubbing = true;
+                    }
+                    if (!scrubbing) {
+                        return true;
                     }
                     value = percentAt(ev.getX());
                     invalidate();
                     onSeek.onSeek(value, false);
+                    return true;
+                case android.view.MotionEvent.ACTION_UP:
+                    if (pending) {
+                        // 轻点：抬手时才落值，避免一碰就改。
+                        pending = false;
+                        value = percentAt(ev.getX());
+                        invalidate();
+                        onSeek.onSeek(value, false);
+                        onSeek.onSeek(value, true);
+                        return true;
+                    }
+                    if (scrubbing) {
+                        scrubbing = false;
+                        value = percentAt(ev.getX());
+                        invalidate();
+                        onSeek.onSeek(value, false);
+                        onSeek.onSeek(value, true);
+                        return true;
+                    }
+                    return true;
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    pending = false;
+                    if (scrubbing) {
+                        scrubbing = false;
+                        value = downValue;
+                        invalidate();
+                        onSeek.onSeek(value, false);
+                    }
                     return true;
                 default:
                     return super.onTouchEvent(ev);
@@ -1181,11 +1215,9 @@ final class ComponentFactory {
             // 为什么必须分开：进度条视觉上要细（4dp），但手指要有 48dp 的
             // 可点区才能拖准。直接让 View 只有 4dp 高会导致"拖不动"
             //（2026-12-15 用户反馈"进度条显示失败"，其中一半是点不中）。
-            final int barH0 = Math.max(2, Math.min(barHeightPx > 0 ? barHeightPx : fullH, fullH));
-            final int grow = (pressed || scrubbing)
-                    ? Math.round(Tokens.dp(getContext(), 4f)) : 0;
-            final int h = Math.min(fullH, barH0 + grow);
-            final int top = (fullH - h) / 2;
+            final int barH = Math.max(2, Math.min(barHeightPx > 0 ? barHeightPx : fullH, fullH));
+            final int top = (fullH - barH) / 2;
+            final int h = barH;
             canvas.save();
             canvas.translate(0f, (float) top);
             final float r = h / 2f;
@@ -1208,7 +1240,7 @@ final class ComponentFactory {
                 canvas.drawRoundRect(tmp, r, r, bar);
                 // 拇指圆点：只有一根细线时看不出「可以拖」，加个圆点做视觉提示。
                 if (showThumb) {
-                    final float tr = Tokens.dp(getContext(), (pressed || scrubbing) ? 8f : 6f);
+                    final float tr = Tokens.dp(getContext(), 6f);
                     canvas.drawCircle(fx, h / 2f, tr, bar);
                 }
             }
@@ -1316,7 +1348,6 @@ final class ComponentFactory {
         return new QrView(ctx);
     }
 
-    /** 小胶囊（圆）：封面填满圆 + 贴着内沿的环形进度 + 播放时慢转。 */
     static View circlePill(Context ctx) {
         return new CirclePillView(ctx);
     }
@@ -1452,12 +1483,13 @@ final class ComponentFactory {
                 canvas.drawBitmap(bmp, srcR, dstR, bmpPaint);
             } else {
                 canvas.drawCircle(0f, 0f, ri, bgPaint);
-                if (label.length() > 0) {
+                if (!playing || label.length() == 0) {
+                    // 与 CoverView 大面板同款占位图标/比例/颜色；未播放时不要显示歌名首字。
+                    LegacyLayout.drawIconOn(canvas, "music-note", 0f, 0f, ri * 0.88f, 0xFF9A9A9A);
+                } else {
                     glyph.setTextSize(ri * 0.95f);
                     final float baseline = -(glyph.descent() + glyph.ascent()) / 2f;
                     canvas.drawText(label, 0f, baseline, glyph);
-                } else {
-                    LegacyLayout.drawIconOn(canvas, "music-note", 0f, 0f, ri * 1.1f, 0xFF9A9A9A);
                 }
             }
             canvas.restore();
@@ -1488,6 +1520,17 @@ final class ComponentFactory {
         private final Paint rowStatusBg = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rowStatusText = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.RectF statusTmp = new android.graphics.RectF();
+        private boolean loading;
+        private final Paint skelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF skelTmp = new android.graphics.RectF();
+
+        void setLoading(boolean on) {
+            if (loading == on) return;
+            loading = on;
+            pressedRow = -1;
+            requestLayout();
+            invalidate();
+        }
 
         /** 与 items 对齐的音源缩写（空串 = 不画）；FormState 每轮 bind 都会同步。 */
         void setItemSources(String[] sources) {
@@ -1614,9 +1657,9 @@ final class ComponentFactory {
             onRowNext = listener;
             invalidate();
         }
-        /** 「＋」热区宽度（右侧这一条）：56dp→76dp（原来太小，且太靠边容易点到进度条）。 */
+        /** 「＋」热区：右移并收窄到 48dp，图标贴近右缘，不再留一大片空白可点区。 */
         private float nextZonePx() {
-            return Tokens.dp(getContext(), 76f);
+            return Tokens.dp(getContext(), 48f);
         }
 
         /** 「＋」专用画笔：比正文大 1.5 倍、主色、居中。 */
@@ -1632,7 +1675,7 @@ final class ComponentFactory {
             invalidate();
         }
         private float favZonePx() {
-            return Tokens.dp(getContext(), 56f);
+            return Tokens.dp(getContext(), 48f);
         }
         private final Paint rowFavPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint rowFavFill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1641,7 +1684,12 @@ final class ComponentFactory {
          *  现在默认灰描边（未收藏），点一下翻成填充红（已收藏），真正结果由 native 回推。 */
         private final java.util.HashMap<String, Boolean> favLocal = new java.util.HashMap<String, Boolean>();
         private boolean[] favStates;
-        void setFavStates(boolean[] arr) { favStates = arr; invalidate(); }
+        void setFavStates(boolean[] arr) {
+            favStates = arr;
+            // 服务端/后端回推后清除乐观状态，避免「实际取消成功但爱心仍亮」。
+            favLocal.clear();
+            invalidate();
+        }
         private static boolean isBackRow(String s) {
             return s != null && s.startsWith("← 返回");
         }
@@ -1723,30 +1771,6 @@ final class ComponentFactory {
          * 否则"暂无条目"会被测量成 0 高、一个字都看不见。
          */
         /** 单行放不下时用省略号截断（不移动文字）。 */
-        /** 行标题：放得下直接画；超宽就滚动（末尾隔 40dp 接开头）。 */
-        private void drawRowTitle(Canvas canvas, String text, float x, float y,
-                                  float maxW, Paint paint) {
-            if (text == null || text.length() == 0) return;
-            final float tw = paint.measureText(text);
-            if (tw <= maxW) {
-                canvas.drawText(text, x, y, paint);
-                return;
-            }
-            final float gap = Tokens.dp(getContext(), 40f);
-            final float speed = Tokens.dp(getContext(), 30f);
-            final float cycle = tw + gap;
-            if (getWindowVisibility() != VISIBLE || !isShown()) {
-                // 不可见时不滚（避免后台持续重绘）
-                drawFittedText(canvas, text, x, y, maxW, paint);
-                return;
-            }
-            final float off = ((android.os.SystemClock.uptimeMillis() - marqueeStartMs)
-                    / 1000f * speed) % cycle;
-            canvas.drawText(text, x - off, y, paint);
-            canvas.drawText(text, x - off + cycle, y, paint);
-            marqueeActive = true;
-        }
-
         private static void drawFittedText(Canvas canvas, String text, float x, float y,
                                            float maxW, Paint paint) {
             if (text == null || text.length() == 0) return;
@@ -1761,10 +1785,40 @@ final class ComponentFactory {
             canvas.drawText(cut + "…", x, y, paint);
         }
 
+        private void drawLoading(Canvas canvas, int rowH) {
+            final float left = Tokens.dp(getContext(), Tokens.SPACE_LG);
+            final long now = android.os.SystemClock.uptimeMillis();
+            final float phase = (now % 1200L) / 1200f;
+            final float pulse = 0.5f - 0.5f * (float) Math.cos(phase * Math.PI * 2.0);
+            skelPaint.setColor(LegacyLayout.C_TEXT_MUTED);
+            skelPaint.setAlpha(20 + Math.round(34f * pulse));
+            final float right = Math.max(left + Tokens.dp(getContext(), 80f),
+                    getWidth() - Tokens.dp(getContext(), Tokens.SPACE_LG));
+            final int loadingRows = Math.max(4, items.length);
+            for (int i = 0; i < loadingRows; i++) {
+                final float top = i * rowH;
+                final float cy = top + rowH / 2f;
+                final float titleH = Tokens.dp(getContext(), 8f);
+                final float subH = Tokens.dp(getContext(), 6f);
+                final float titleW = Math.min(right - left,
+                        (right - left) * 0.58f);
+                skelTmp.set(left, cy - titleH - Tokens.dp(getContext(), 3f),
+                        left + titleW, cy - Tokens.dp(getContext(), 3f));
+                canvas.drawRoundRect(skelTmp, titleH / 2f, titleH / 2f, skelPaint);
+                final float subW = Math.min(right - left,
+                        (right - left) * 0.36f);
+                skelTmp.set(left, cy + Tokens.dp(getContext(), 3f),
+                        left + subW, cy + Tokens.dp(getContext(), 3f) + subH);
+                canvas.drawRoundRect(skelTmp, subH / 2f, subH / 2f, skelPaint);
+                canvas.drawLine(0, top + rowH, getWidth(), top + rowH, divider);
+            }
+        }
+
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             final int rowH = Tokens.dp(getContext(), Tokens.LIST_ROW_HEIGHT);
-            final int rows = Math.max(1, items.length);
+            // 加载态保留原列表高度（至少 4 行），否则 ScrollView 会把滚动位置夹回顶部。
+            final int rows = loading ? Math.max(4, items.length) : Math.max(1, items.length);
             final int contentH = rows * rowH;
             final int w = resolveSize(getSuggestedMinimumWidth(), widthSpec);
             setMeasuredDimension(w, resolveSize(contentH, heightSpec));
@@ -1774,6 +1828,11 @@ final class ComponentFactory {
         protected void onDraw(Canvas canvas) {
             final int rowH = Tokens.dp(getContext(), Tokens.LIST_ROW_HEIGHT);
             if (rowH <= 0) {
+                return;
+            }
+            if (loading) {
+                drawLoading(canvas, rowH);
+                postInvalidateOnAnimation();
                 return;
             }
             // 全量绘制：视口裁剪由 ScrollView 的 clipChildren 完成，
@@ -1850,22 +1909,22 @@ final class ComponentFactory {
                     rowLeft += bw + Tokens.dp(getContext(), 6f);
                     rowAvail = Math.max(20f, rowAvail - (bw + Tokens.dp(getContext(), 6f)));
                 }
-                // 标题超宽就滚（跑马灯，与面板标题同参数：30dp/s、间隙 40dp）。
+                // 文字只在行内自己的宽度里画；不放跑马灯（持续运动抢注意力）。
                 canvas.save();
                 canvas.clipRect(rowLeft, top, rowLeft + rowAvail, top + rowH);
                 if (sub.length() > 0) {
                     final float tBase = top + rowH * 0.36f + tp.getTextSize() * 0.36f;
                     final float sBase = top + rowH * 0.70f + sp.getTextSize() * 0.36f;
-                    drawRowTitle(canvas, title, rowLeft, tBase, rowAvail, tp);
+                    drawFittedText(canvas, title, rowLeft, tBase, rowAvail, tp);
                     drawFittedText(canvas, sub, rowLeft, sBase, rowAvail, sp);
                 } else {
-                    drawRowTitle(canvas, title, rowLeft, singleBaseline, rowAvail, tp);
+                    drawFittedText(canvas, title, rowLeft, singleBaseline, rowAvail, tp);
                 }
                 canvas.restore();
                 if (onRowNext != null && !isBackRow(items[i])) {
                     // 「＋ 加至队列」：直接用用户图标集的 plus，不再用「＋」文本字形。
                     final float zone = nextZonePx();
-                    final float cx = getWidth() - zone / 2f - Tokens.dp(getContext(), 22f);
+                    final float cx = getWidth() - zone / 2f;
                     LegacyLayout.drawIconOn(canvas, "plus", cx, top + rowH / 2f,
                             rowText.getTextSize() * 1.15f, LegacyLayout.C_ACCENT);
                 }
@@ -1888,8 +1947,8 @@ final class ComponentFactory {
                         rowH / 2f + rowText.getTextSize() / 3f, rowText);
             }
             if (marqueeActive) {
-                // 有行在滚动：约 30fps 重绘（之前 60fps 开机瞬间会把主线程压出 ANR）。
-                postInvalidateDelayed(33L);
+                // 有行在滚动：让下一帧继续画（约 60fps）。
+                postInvalidateOnAnimation();
             }
         }
     }
@@ -2158,6 +2217,8 @@ final class ComponentFactory {
         private final Paint dimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint actPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint hiPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint trPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint roPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint timePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint selPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint selBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2209,6 +2270,14 @@ final class ComponentFactory {
             hiPaint.setFakeBoldText(true);
             hiPaint.setColor(LegacyLayout.C_ACCENT);
             hiPaint.clearShadowLayer();
+            trPaint.setTextAlign(Paint.Align.LEFT);
+            trPaint.setTextSize(Tokens.sp(ctx, 10.5f));
+            trPaint.setColor(LegacyLayout.C_TEXT_DIM);
+            trPaint.clearShadowLayer();
+            roPaint.setTextAlign(Paint.Align.LEFT);
+            roPaint.setTextSize(Tokens.sp(ctx, 9.5f));
+            roPaint.setColor(LegacyLayout.C_TEXT_MUTED);
+            roPaint.clearShadowLayer();
             timePaint.setTextAlign(Paint.Align.LEFT);
             timePaint.setTextSize(Tokens.sp(ctx, 10.5f));
             timePaint.setColor((LegacyLayout.C_TEXT_MUTED & 0x00FFFFFF) | 0x8C000000);
@@ -2227,7 +2296,18 @@ final class ComponentFactory {
             iconFgPaint.setColor(LegacyLayout.C_ACCENT_INK);
             scroller = new android.widget.Scroller(ctx);
         }
+        private float desiredRowHeight() {
+            // 按实际开启且存在的副行数加高：0 行 28、1 行 43、2 行 58；
+            // 关闭翻译/罗马音或平台没有数据时不会留下 60dp 的空行。
+            return Tokens.dp(getContext(), 28f + 15f * state.shownExtraCount());
+        }
+
         void onStateChanged() {
+            final float desired = desiredRowHeight();
+            if (Math.abs(rowH - desired) > 0.5f) {
+                rowH = desired;
+                lastVersion = -1;
+            }
             // 不在这里把 scroll 归零：重建/刷新后的第一帧由 onDraw 按 lyricVersion
             // 直接对齐到当前行（否则每次刷新都会从第一行快速下翻到当前行）。
             invalidate();
@@ -2500,6 +2580,9 @@ final class ComponentFactory {
                     ? timePaint.measureText("00:00") + Tokens.dp(getContext(), 6f) : 0f;
             final float lyricLeft = showStamps ? stampColumnW : 0f;
             final float lyricAreaW = Math.max(1f, contentW - lyricLeft);
+            final int extraCount = state.shownExtraCount();
+            final boolean hasExtras = extraCount > 0;
+            final float extraStep = Tokens.dp(getContext(), 15f);
             final int first = Math.max(0, (int) (scroll / rowH) - 1);
             final int last = Math.min(n - 1, (int) ((scroll + getHeight()) / rowH) + 1);
             if (seekMode) {
@@ -2509,6 +2592,14 @@ final class ComponentFactory {
             }
             for (int i = first; i <= last; ++i) {
                 final float cy = i * rowH - scroll + rowH / 2f;
+                final String tr = state.lyricTransOn && i < state.lyricTrans.length
+                        ? state.lyricTrans[i] : "";
+                final String ro = state.lyricRomaOn && i < state.lyricRoma.length
+                        ? state.lyricRoma[i] : "";
+                final boolean lineHasTr = tr != null && !tr.isEmpty();
+                final boolean lineHasRo = ro != null && !ro.isEmpty();
+                final int lineExtras = (lineHasTr ? 1 : 0) + (lineHasRo ? 1 : 0);
+                final float origCy = hasExtras ? cy - lineExtras * extraStep / 2f : cy;
                 String txt = state.lyricTexts[i];
                 if (txt == null) txt = "";
                 final boolean selected = seekMode && i == selectedLine;
@@ -2532,11 +2623,27 @@ final class ComponentFactory {
                     canvas.clipRect(lyricLeft, cy - rowH, contentW, cy + rowH);
                 }
                 if (selected) {
-                    canvas.drawText(txt, x, cy + selPaint.getTextSize() * 0.36f, selPaint);
+                    canvas.drawText(txt, x, origCy + selPaint.getTextSize() * 0.36f, selPaint);
                 } else if (activeLine) {
-                    drawActiveLine(canvas, txt, cy, i, posMs, x);
+                    drawActiveLine(canvas, txt, origCy, i, posMs, x);
                 } else {
-                    canvas.drawText(txt, x, cy + dimPaint.getTextSize() * 0.36f, dimPaint);
+                    canvas.drawText(txt, x, origCy + dimPaint.getTextSize() * 0.36f, dimPaint);
+                }
+                if (lineHasTr || lineHasRo) {
+                    float ey = origCy + extraStep;
+                    if (lineHasTr) {
+                        final float tw = trPaint.measureText(tr);
+                        final float tx = lyricLeft + Math.max(0f, (lyricAreaW - tw) / 2f);
+                        canvas.drawText(tr, tx,
+                                ey + trPaint.getTextSize() * 0.36f, trPaint);
+                        ey += extraStep;
+                    }
+                    if (lineHasRo) {
+                        final float rw = roPaint.measureText(ro);
+                        final float rx = lyricLeft + Math.max(0f, (lyricAreaW - rw) / 2f);
+                        canvas.drawText(ro, rx,
+                                ey + roPaint.getTextSize() * 0.36f, roPaint);
+                    }
                 }
                 if (showStamps) canvas.restore();
             }

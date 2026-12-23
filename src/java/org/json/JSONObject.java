@@ -1,5 +1,6 @@
 package org.json;
 public class JSONObject {
+  public static final Object NULL = new Object();
   public JSONObject() {}
   public JSONObject(String s) throws Exception {}
   public JSONObject optJSONObject(String k) { return null; }

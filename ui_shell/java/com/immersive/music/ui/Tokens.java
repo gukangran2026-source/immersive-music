@@ -103,6 +103,8 @@ final class Tokens {
     // ---- 形态尺寸（dp，对应 native `formGeometry`）----
     static final float BAR_W = 336f;
     static final float BAR_H = 52f;
+    /** 极简 mini 面板：只见封面，点击展开中面板。 */
+    static final float MINI_COVER = 48f;
     static final float MEDIUM_W = 680f;
     /**
      * 中面板高 192dp。**纵向预算（改内容前必须重算，规范 R2.2）**：
