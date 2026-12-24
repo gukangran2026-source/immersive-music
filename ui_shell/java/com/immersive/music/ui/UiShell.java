@@ -123,12 +123,10 @@ public final class UiShell {
     /** 形态切换期间的双快照交叉淡出（新快照在下、旧快照在上淡出）；只在 380ms 内存在。 */
     private static MorphContentView sMorphContent;
     private static android.graphics.Bitmap sMorphOldBmp, sMorphNewBmp;
-    private static android.widget.ImageView sColorFadeView;
-    private static android.graphics.Bitmap sColorFadeBmp;
     private static final int COLOR_FADE_MS = 260;
     private static final int LIST_FADE_MS = 190;
-    private static android.widget.ImageView sListFadeView;
-    private static android.graphics.Bitmap sListFadeBmp;
+    /** Shared snapshot transition owner; legacy fields remain as compatibility mirrors. */
+    private static final TransitionOverlay sTransitions = new TransitionOverlay();
     private static long sSuppressListFadeUntil;
     private static boolean sListFadePrimed;
     private static final int MORPH_SHOT_MAX_DIM = 1280;
@@ -164,12 +162,7 @@ public final class UiShell {
     /** 固定窗口：开启时暂停拖动（只影响 Bar/Medium；Large 本来固定居中）。 */
     private static boolean sPinned;
     /** 有面板内滑层时禁止拖动整个面板，避免在滑层上滑动变成拖窗。 */
-    private static boolean sheetOpenNow() {
-        return sState.settingsPageOpen || sState.worldPageOpen
-                || sState.sourcePickerOpen || sState.lyricPageOpen
-                || sState.queuePageOpen || sState.queueAddOpen || sState.floatPageOpen
-                || sState.accountsPageOpen || sState.audioPageOpen;
-    }
+    private static boolean sheetOpenNow() { return SheetRoutes.current(sState) != null; }
 
     private static Handler sMainHandler;
 
@@ -425,6 +418,18 @@ public final class UiShell {
     private static FrameLayout buildRoot(Context ctx) {
         FrameLayout root = new FrameLayout(ctx) {
             @Override
+            public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+                if (GamepadController.handleKey(event, sVisible)) return true;
+                return super.dispatchKeyEvent(event);
+            }
+
+            @Override
+            public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+                if (GamepadController.handleMotion(event, sVisible)) return true;
+                return super.dispatchGenericMotionEvent(event);
+            }
+
+            @Override
             public boolean onInterceptTouchEvent(MotionEvent event) {
                 // 整块面板可拖：DOWN 一律**先给子控件**（按钮要能点、列表要能滑），
                 // 只有当手指真的移动起来、越过斜率、且不是落在可滚动列表里时，
@@ -506,7 +511,7 @@ public final class UiShell {
         clearListFade();
         clearColorFade();
         clearMorphCrossfade();
-        LegacyLayout.resetSheetTracking();
+        SheetHost.resetSheetTracking();
         if (sFloatView != null) {
             try {
                 final android.view.ViewParent p = sFloatView.getParent();
@@ -695,8 +700,8 @@ public final class UiShell {
         final boolean canListFade = labelsChanged && sListFadePrimed && sRoot != null
                 && sPanel != null && sThemed != null && sForm == FormState.Form.Large
                 && !sState.queueView && !sState.minePageOpen && !sheetOpenNow()
-                && sMorphContent == null && sColorFadeView == null
-                && sListFadeView == null && sTabSlideOverlay == null
+                && sMorphContent == null && !sTransitions.hasColor()
+                && !sTransitions.hasList() && sTabSlideOverlay == null
                 && sRippleOverlay == null
                 && fadeNow >= sSuppressListFadeUntil;
         final android.graphics.Bitmap oldList = canListFade ? captureListContent() : null;
@@ -740,6 +745,14 @@ public final class UiShell {
      * 时间在前、文本在后，因为有时间就一定有时间（文本可能为空行，
      * 表示"这一句唱完了"——LRC 里空行有意义，不能丢）。
      */
+    public static void setUntimedLyrics(String[] lines) {
+        synchronized (sState) {
+            sState.setLyricLines(new long[lines.length], lines);
+            sState.untimedLyrics = true;
+        }
+        if (sRoot != null) bindState();
+    }
+
     public static boolean setLyrics(String[] lines) {
         final String[] safe = lines == null ? new String[0] : lines;
         final int n = safe.length;
@@ -1014,6 +1027,13 @@ public final class UiShell {
     }
 
     /** native→dex：当前歌源的子页签（每个源各不相同）+ 当前选中的下标。 */
+    static String favPosLabel = "我喜欢";
+
+    public static void setFavPosLabel(String label) {
+        favPosLabel = label;
+        if (sRoot != null && sCurTab == 3 && sForm == FormState.Form.Large) rebuildPanelContent(sForm);
+    }
+
     public static void setRecTabs(String[] names, int current) {
         final String[] arr = (names == null) ? new String[0] : names;
         boolean changed = (sState.recTabs == null || sState.recTabs.length != arr.length
@@ -1374,8 +1394,8 @@ public final class UiShell {
 
     private static void loadLayerPrefs(Context ctx) {
         try {
-            final android.content.SharedPreferences p =
-                    ctx.getSharedPreferences(PREFS_LAYERS, Context.MODE_PRIVATE);
+            final ModData p =
+                    ModData.open(ctx, PREFS_LAYERS);
             sContentAlphaPct = Math.max(35, Math.min(100, p.getInt("content", 100)));
             sSheetAlphaPct = Math.max(35, Math.min(100, p.getInt("sheet", 100)));
         } catch (Throwable t) {
@@ -1387,7 +1407,7 @@ public final class UiShell {
     private static void saveLayerPrefs() {
         if (sActivity == null) return;
         try {
-            sActivity.getSharedPreferences(PREFS_LAYERS, Context.MODE_PRIVATE)
+            ModData.open(sActivity, PREFS_LAYERS)
                     .edit().putInt("content", sContentAlphaPct)
                     .putInt("sheet", sSheetAlphaPct).apply();
         } catch (Throwable ignored) {}
@@ -1395,8 +1415,8 @@ public final class UiShell {
 
     private static void loadPillPrefs(Context ctx) {
         try {
-            final android.content.SharedPreferences p =
-                    ctx.getSharedPreferences(PREFS_PILL, Context.MODE_PRIVATE);
+            final ModData p =
+                    ModData.open(ctx, PREFS_PILL);
             sBarWdp = Math.max(240, Math.min(560, p.getInt("bw", 336)));
             sBarHdp = Math.max(48, Math.min(96, p.getInt("bh", 52)));
             sPillAlphaPct = Math.max(0, Math.min(100, p.getInt("alpha", 50)));
@@ -1430,7 +1450,7 @@ public final class UiShell {
     private static void savePillPrefs() {
         if (sActivity == null) return;
         try {
-            sActivity.getSharedPreferences(PREFS_PILL, Context.MODE_PRIVATE)
+            ModData.open(sActivity, PREFS_PILL)
                     .edit().putInt("bw", sBarWdp).putInt("bh", sBarHdp)
                     .putInt("alpha", sPillAlphaPct).putInt("collapse", sPillCollapseSec)
                     .putBoolean("notify", sPillNotifyOn)
@@ -1643,8 +1663,8 @@ public final class UiShell {
 
     private static void loadLyricPrefs(Context ctx) {
         try {
-            final android.content.SharedPreferences p =
-                    ctx.getSharedPreferences(PREFS_LYRIC, Context.MODE_PRIVATE);
+            final ModData p =
+                    ModData.open(ctx, PREFS_LYRIC);
             sState.lyricTransOn = p.getBoolean("trans", true);
             sState.lyricRomaOn = p.getBoolean("roma", true);
         } catch (Throwable ignored) {
@@ -1656,7 +1676,7 @@ public final class UiShell {
     private static void saveLyricPrefs() {
         if (sActivity == null) return;
         try {
-            sActivity.getSharedPreferences(PREFS_LYRIC, Context.MODE_PRIVATE)
+            ModData.open(sActivity, PREFS_LYRIC)
                     .edit().putBoolean("trans", sState.lyricTransOn)
                     .putBoolean("roma", sState.lyricRomaOn).apply();
         } catch (Throwable ignored) {}
@@ -1664,8 +1684,8 @@ public final class UiShell {
 
     private static void loadFloatPrefs(Context ctx) {
         try {
-            final android.content.SharedPreferences p =
-                    ctx.getSharedPreferences(PREFS_FLOAT, Context.MODE_PRIVATE);
+            final ModData p =
+                    ModData.open(ctx, PREFS_FLOAT);
             sFloatLyricOn = p.getBoolean("on", false);
             sFloatXFrac = Math.max(0.06f, Math.min(0.94f, p.getFloat("x", 0.5f)));
             sFloatYFrac = Math.max(0.06f, Math.min(0.94f, p.getFloat("y", 0.14f)));
@@ -1684,7 +1704,7 @@ public final class UiShell {
     private static void saveFloatPrefs() {
         if (sActivity == null) return;
         try {
-            sActivity.getSharedPreferences(PREFS_FLOAT, Context.MODE_PRIVATE)
+            ModData.open(sActivity, PREFS_FLOAT)
                     .edit().putBoolean("on", sFloatLyricOn)
                     .putFloat("x", sFloatXFrac).putFloat("y", sFloatYFrac)
                     .putFloat("size", sFloatFontSizeSp)
@@ -1796,23 +1816,7 @@ public final class UiShell {
     }
 
     private static void clearListFade() {
-        final android.widget.ImageView v = sListFadeView;
-        final android.graphics.Bitmap b = sListFadeBmp;
-        sListFadeView = null;
-        sListFadeBmp = null;
-        if (v != null) {
-            try { v.animate().cancel(); } catch (Throwable ignored) {}
-            try {
-                final android.view.ViewParent p = v.getParent();
-                if (p instanceof android.view.ViewGroup) {
-                    ((android.view.ViewGroup) p).removeView(v);
-                }
-            } catch (Throwable ignored) {}
-            try { v.setImageBitmap(null); } catch (Throwable ignored) {}
-        }
-        if (b != null && !b.isRecycled()) {
-            try { b.recycle(); } catch (Throwable ignored) {}
-        }
+        sTransitions.clearList();
     }
 
     private static android.graphics.Bitmap captureListContent() {
@@ -1836,50 +1840,19 @@ public final class UiShell {
         try {
             final DragController.Rect pr = panelRect();
             final int[] cr = LegacyLayout.libraryContentRectPx(sThemed, pr.w, pr.h);
-            final android.widget.ImageView iv = new android.widget.ImageView(sThemed);
-            iv.setImageBitmap(old);
-            iv.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
-            iv.setClickable(false);
-            iv.setFocusable(false);
-            final FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    Math.max(1, Math.round(cr[2])), Math.max(1, Math.round(cr[3])));
-            lp.leftMargin = pr.x + Math.round(cr[0]);
-            lp.topMargin = pr.y + Math.round(cr[1]);
-            lp.gravity = Gravity.TOP | Gravity.START;
-            sRoot.addView(iv, lp);
-            sListFadeView = iv;
-            sListFadeBmp = old;
-            iv.animate().alpha(0f).setDuration(LIST_FADE_MS)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
-                    .withEndAction(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (sListFadeView == iv) clearListFade();
-                        }
-                    }).start();
-        } catch (Throwable t) {
+            sTransitions.fadeList(sRoot, sThemed, old,
+                    pr.x + Math.round(cr[0]), pr.y + Math.round(cr[1]),
+                    Math.max(1, Math.round(cr[2])), Math.max(1, Math.round(cr[3])),
+                    LIST_FADE_MS, null);
+            return;
+        } catch (Throwable ignored) {
             if (!old.isRecycled()) old.recycle();
+            return;
         }
     }
 
     private static void clearColorFade() {
-        final android.widget.ImageView v = sColorFadeView;
-        final android.graphics.Bitmap b = sColorFadeBmp;
-        sColorFadeView = null;
-        sColorFadeBmp = null;
-        if (v != null) {
-            try { v.animate().cancel(); } catch (Throwable ignored) {}
-            try {
-                final android.view.ViewParent p = v.getParent();
-                if (p instanceof android.view.ViewGroup) {
-                    ((android.view.ViewGroup) p).removeView(v);
-                }
-            } catch (Throwable ignored) {}
-            try { v.setImageBitmap(null); } catch (Throwable ignored) {}
-        }
-        if (b != null && !b.isRecycled()) {
-            try { b.recycle(); } catch (Throwable ignored) {}
-        }
+        sTransitions.clearColor();
     }
 
     /** 主题色变化前拍下整面板（含根背景），用于一次颜色 crossfade。 */
@@ -1892,31 +1865,15 @@ public final class UiShell {
                 Tokens.dp(sThemed, FormState.radiusFor(sForm)));
     }
 
-    private static void addColorFade(android.graphics.Bitmap bmp) {
+    private static void addColorFade(final android.graphics.Bitmap bmp) {
         if (bmp == null) return;
         if (sRoot == null || sPanel == null) {
             if (!bmp.isRecycled()) bmp.recycle();
             return;
         }
         clearColorFade();
-        final android.widget.ImageView iv = new android.widget.ImageView(
-                sThemed != null ? sThemed : sPanel.getContext());
-        iv.setImageBitmap(bmp);
-        iv.setScaleType(android.widget.ImageView.ScaleType.FIT_XY);
-        iv.setClickable(false);
-        iv.setFocusable(false);
-        sPanel.addView(iv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        sColorFadeView = iv;
-        sColorFadeBmp = bmp;
-        iv.animate().alpha(0f).setDuration(COLOR_FADE_MS)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.4f))
-                .withEndAction(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (sColorFadeView == iv) clearColorFade();
-                    }
-                }).start();
+        sTransitions.fadeColor(sPanel, sThemed != null ? sThemed : sPanel.getContext(), bmp,
+                COLOR_FADE_MS, null);
     }
 
     /** 先拍旧主题，再换色并重建，最后让旧主题整面板淡出。 */
@@ -1951,9 +1908,9 @@ public final class UiShell {
                 final int n = panel.getChildCount();
                 for (int i = 0; i < n; i++) {
                     final View c = panel.getChildAt(i);
-                    if (c == sColorFadeView) continue;
-                    if (LegacyLayout.isSheetOverlay(c)) {
-                        LegacyLayout.applySheetAlpha(c, sa);
+                    if (c == sTransitions.colorView()) continue;
+                    if (SheetHost.isSheetOverlay(c)) {
+                        SheetHost.applySheetAlpha(c, sa);
                     } else if (sPillAnim && sPillFadeContent) {
                         c.setAlpha(ca * sPillContentA);
                     } else {
@@ -2026,29 +1983,28 @@ public final class UiShell {
 
     /** native→dex：当前歌曲封面文件路径（空串 = 没有封面，回退首字占位）。 */
     public static void setCover(String path) {
-        final String p = path == null ? "" : path;
-        if (p.equals(sState.coverPath)) {
-            return;
-        }
-        sState.coverPath = p;
-        if (sRoot != null) {
-            bindState();
-        }
-        if (MonetPalette.mode() == MonetPalette.MODE_MONET) {
-            if (p.length() > 0) requestCoverSeed(p, false);
-            else sCoverSeedSeq++; // 清空封面：取消在途提取，保留上次的 Monet 种子
-        }
+        final String source = path == null ? "" : path;
+        if (source.equals(sState.coverPath)) return;
+        sState.coverPath = source;
+        sState.coverBitmap = null;
+        sCoverSeedSeq++;
+        if (sRoot != null) bindState();
+        if (source.isEmpty() || sActivity == null) return;
+        CoverArt.load(sActivity, source, false, image -> {
+            if (!source.equals(sState.coverPath) || image == null) return;
+            sState.coverBitmap = image;
+            if (sRoot != null) bindState();
+            if (MonetPalette.mode() == MonetPalette.MODE_MONET) requestCoverSeed(source, false);
+        });
     }
 
-    // ------------------------------------------------------------------
-    // 封面 → 莫奈取色种子（后台小图解码；只取有饱和度的像素做色相圆均值）
-    // ------------------------------------------------------------------
     private static void requestCoverSeed(final String path, final boolean forceRebuild) {
         final int seq = ++sCoverSeedSeq;
-        if (path == null || path.length() == 0) return;
+        final android.graphics.Bitmap image = sState.coverBitmap;
+        if (image == null || !sState.coverPath.equals(path)) return;
         new Thread(new Runnable() {
             @Override public void run() {
-                final int seed = extractCoverSeed(path);
+                final int seed = extractCoverSeed(image);
                 if (seed == 0) return;
                 mainHandler().post(new Runnable() {
                     @Override public void run() {
@@ -2081,20 +2037,8 @@ public final class UiShell {
                 + Math.abs((a & 0xFF) - (b & 0xFF));
     }
 
-    private static int extractCoverSeed(String path) {
+    private static int extractCoverSeed(android.graphics.Bitmap bmp) {
         try {
-            final android.graphics.BitmapFactory.Options bounds =
-                    new android.graphics.BitmapFactory.Options();
-            bounds.inJustDecodeBounds = true;
-            android.graphics.BitmapFactory.decodeFile(path, bounds);
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return 0;
-            int sample = 1;
-            while (Math.max(bounds.outWidth, bounds.outHeight) / sample > 72) sample <<= 1;
-            final android.graphics.BitmapFactory.Options opts =
-                    new android.graphics.BitmapFactory.Options();
-            opts.inSampleSize = sample;
-            final android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(path, opts);
-            if (bmp == null) return 0;
             double cosSum = 0, sinSum = 0, wSum = 0, satSum = 0, valSum = 0;
             final float[] hsv = new float[3];
             final int w = bmp.getWidth(), h = bmp.getHeight();
@@ -2114,7 +2058,6 @@ public final class UiShell {
                     wSum += weight;
                 }
             }
-            bmp.recycle();
             if (wSum < 0.01) return 0;
             double hue = Math.toDegrees(Math.atan2(sinSum, cosSum));
             if (hue < 0) hue += 360.0;
@@ -2144,6 +2087,12 @@ public final class UiShell {
 
     /** native→dex：全部音源账号状态（数组按音源下标 0..4，长度不足按未登录处理）。 */
     public static void setAccounts(String[] labels, String[] msgs, int[] logged) {
+        setAccounts(labels, msgs, logged, new String[0]);
+    }
+
+    public static void setAccounts(String[] labels, String[] msgs, int[] logged, String[] warnings) {
+        boolean warningChanged = !java.util.Arrays.equals(sState.accountWarnings, warnings);
+        sState.accountWarnings = warnings;
         final String[] ls = labels == null ? new String[0] : labels;
         final String[] ms = msgs == null ? new String[0] : msgs;
         final boolean[] lgs = new boolean[5];
@@ -2172,7 +2121,7 @@ public final class UiShell {
         sState.accountLabels = ls;
         sState.accountMsgs = ms;
         sState.accountLogged = lgs;
-        if (changed && sRoot != null && sState.accountsPageOpen) {
+        if (sRoot != null && ((changed && sState.accountsPageOpen) || (warningChanged && sForm == FormState.Form.Large))) {
             rebuildPanelContent(sForm);
         }
     }
@@ -2210,6 +2159,116 @@ public final class UiShell {
         return true;
     }
 
+    static void toggleGamepadPanel() {
+        if (sVisible) {
+            setVisible(false);
+            return;
+        }
+        setVisible(true);
+        requestForm(sSmallCapsuleMode ? FormState.Form.Circle : FormState.Form.Bar);
+    }
+
+    private static int gamepadRowCount() {
+        if (sState.showingPlaylists()) return sState.playlists == null ? 0 : sState.playlists.length;
+        final int subKind = sState.searchSubKind;
+        if (subKind == 1 || subKind == 2) {
+            return (sState.searchSubNames == null ? 0 : sState.searchSubNames.length) + 2;
+        }
+        final int length = sState.visibleQueue().length;
+        return (sState.favInPlaylist || subKind == 3 || subKind == 4) ? length + 2 : length;
+    }
+
+    static void gamepadMove(int delta) {
+        final int count = gamepadRowCount();
+        if (count <= 0) return;
+        int current = sState.gamepadActive ? sState.gamepadSelection : (delta > 0 ? -1 : count);
+        current = Math.max(0, Math.min(count - 1, current + delta));
+        sState.gamepadActive = true;
+        sState.gamepadSelection = current;
+        bindState();
+    }
+
+    static void gamepadConfirm() {
+        final int count = gamepadRowCount();
+        if (count <= 0) {
+            dispatchAction("play");
+            return;
+        }
+        if (!sState.gamepadActive || sState.gamepadSelection < 0) {
+            gamepadMove(1);
+            return;
+        }
+        final int index = Math.min(count - 1, sState.gamepadSelection);
+        final int subKind = sState.searchSubKind;
+        if (subKind == 1 || subKind == 2) {
+            if (index == 0 || index == count - 1) backSearchSub();
+            else searchSubItemOpen(index - 1);
+            return;
+        }
+        if (sState.favInPlaylist || subKind == 3 || subKind == 4) {
+            if (index == 0 || index == count - 1) {
+                if (sState.favInPlaylist) backFromPlaylist(); else backSearchSub();
+            } else selectQueueRow(index - 1);
+            return;
+        }
+        selectQueueRow(index);
+    }
+
+    static void gamepadBack() {
+        final String sheet = SheetRoutes.current(sState);
+        if (sState.queueAddOpen) { dispatchAction("qlist.add.close"); return; }
+        if (sState.queuePageOpen) { dispatchAction("qlist.close"); return; }
+        if (sState.accountsPageOpen) { dispatchAction("accountpage.close"); return; }
+        if (sState.worldPageOpen) { dispatchAction("worldpage.close"); return; }
+        if (sState.floatPageOpen) { dispatchAction("floatpage.close"); return; }
+        if (sState.audioPageOpen) { dispatchAction("audiopage.close"); return; }
+        if (sState.lyricPageOpen) { dispatchAction("lyric"); return; }
+        if (sState.sourcePickerOpen) { dispatchAction("source.open"); return; }
+        if (sState.settingsPageOpen) {
+            dispatchAction("settings".equals(sheet) ? "settings.close" : "page.back");
+            return;
+        }
+        if (sState.favInPlaylist) { backFromPlaylist(); return; }
+        if (sState.searchSubKind != 0) { backSearchSub(); return; }
+        if (sState.queueView) { dispatchAction("queue"); return; }
+        if (sState.minePageOpen) { dispatchAction("tab=1"); return; }
+        if (sVisible) setVisible(false);
+    }
+
+    static void gamepadTab(int delta) {
+        final int[] tabs = {0, 1, 3};
+        int current = 1;
+        for (int index = 0; index < tabs.length; index++) if (tabs[index] == sCurTab) current = index;
+        int next = (current + delta + tabs.length) % tabs.length;
+        sState.gamepadActive = false;
+        sState.gamepadSelection = -1;
+        dispatchAction("tab=" + tabs[next]);
+    }
+
+    static void gamepadSource(int delta) {
+        int next = (sState.sourceIndex + delta + SOURCE_COUNT) % SOURCE_COUNT;
+        sState.gamepadActive = false;
+        sState.gamepadSelection = -1;
+        dispatchAction("source.select=" + next);
+    }
+
+    static void gamepadSubtab(int delta) {
+        if (sState.recTabs == null || sState.recTabs.length == 0) return;
+        int next = (sState.recTab + delta + sState.recTabs.length) % sState.recTabs.length;
+        dispatchAction("subtab=" + next);
+    }
+
+    static void gamepadVolume(int delta) {
+        int next = Math.max(0, Math.min(100, sState.volume + delta));
+        dispatchAction("volume=" + next);
+    }
+
+    static void gamepadSeek(int seconds) {
+        if (sState.durationSeconds <= 0) return;
+        int next = Math.max(0, Math.min(sState.durationSeconds, sState.positionSeconds + seconds));
+        onSeek(Math.round(next * 100f / sState.durationSeconds), true);
+    }
+
     /**
      * 切换形态（anim=true 时走 300ms 容器变换）。
      *
@@ -2231,16 +2290,15 @@ public final class UiShell {
     static String sLargeReturnPage = "player";
 
         // ── 位置记忆持久化（退出游戏前小面板/中面板在哪，下次回来还在哪） ──
-    private static android.content.SharedPreferences posPrefs() {
+    private static ModData posPrefs() {
         if (sActivity == null) {
             return null;
         }
-        return sActivity.getSharedPreferences("nightdeck_ui_pos",
-                android.content.Context.MODE_PRIVATE);
+        return ModData.open(sActivity, "nightdeck_ui_pos");
     }
 
     private static void savePositions() {
-        android.content.SharedPreferences p = posPrefs();
+        ModData p = posPrefs();
         if (p == null) {
             return;
         }
@@ -2275,7 +2333,7 @@ public final class UiShell {
         if (sBarX >= 0 || sMedX >= 0) {
             return;
         }
-        android.content.SharedPreferences p = posPrefs();
+        ModData p = posPrefs();
         if (p == null) {
             return;
         }
@@ -2555,6 +2613,10 @@ public static boolean setForm(String form, boolean animated) {
         Native.log("UiShell.dispatch: " + action);
         // 先在本地把状态改掉并重绘（乐观更新：点击的视觉反馈必须在**本帧**出现，
         // 不能等 native 一个跨 JNI + post 的来回，那会明显发钝）。
+        if (action != null && (action.startsWith("page.open=") || action.equals("page.back"))) {
+            if (SheetRoutes.navigate(action, sState)) rebuildPanelContent(sForm);
+            return;
+        }
         final String report = applyLocalAction(action);
         if (report == null) {
             // 状态没变，但仍要告诉 native 用户点了什么。
@@ -2763,6 +2825,7 @@ public static boolean setForm(String form, boolean animated) {
         }
         if ("settings.open".equals(action) || "settings.close".equals(action)) {
             final boolean open = "settings.open".equals(action);
+            SheetRoutes.clear();
             sState.settingsPageOpen = open;
             if (open) {
                 sState.minePageOpen = false;
@@ -2992,6 +3055,7 @@ public static boolean setForm(String form, boolean animated) {
             if (idx < 0 || idx >= n) {
                 return null;
             }
+            if (sState.sourceIndex == 3) return "subtab=" + idx;
             sState.recTab = idx;
             rebuildPanelContent(sForm);
             return "subtab=" + idx;
@@ -3054,7 +3118,7 @@ public static boolean setForm(String form, boolean animated) {
         if (action.startsWith("medcollapse.toggle=")) {
             medCollapseOnChanged("1".equals(
                     action.substring("medcollapse.toggle=".length())));
-            LegacyLayout.updateSmallModeVisibility(sPanel, sSmallCapsuleMode);
+            SettingsRows.updateSmallModeVisibility(sPanel, sSmallCapsuleMode);
             return action;
         }
         if ("alpha.cycle".equals(action)) {
@@ -3109,7 +3173,7 @@ public static boolean setForm(String form, boolean animated) {
         if (action.startsWith("smallmode=")) {
             final boolean capsule = "1".equals(action.substring("smallmode=".length()));
             smallModeChanged(capsule);
-            LegacyLayout.updateSmallModeVisibility(sPanel, capsule);
+            SettingsRows.updateSmallModeVisibility(sPanel, capsule);
             return action;
         }
         if ("mine.open".equals(action)) {
@@ -3291,7 +3355,6 @@ public static boolean setForm(String form, boolean animated) {
         sActions++;
         if (sRowTitles == null || index < 0 || index >= sRowTitles.length) return;
         Native.log("UiShell: 收藏到音源 第 " + index + " 行");
-        // 行爱心由 CanvasList 先做乐观翻转；实际状态由后端写音源后回推。
         UiShell.dispatchAction("favtrack=" + index);
     }
     static void addRowToNext(int index) {
@@ -3375,10 +3438,16 @@ public static boolean setForm(String form, boolean animated) {
     }
     static void selectQueueRow(int index) {
         sActions++;
+        sState.gamepadActive = false;
+        sState.gamepadSelection = -1;
         // 收藏页第一层显示的是云端歌单名：点的是歌单，不是曲目。
         if (sState.showingPlaylists()) {
             Native.log("UiShell: 打开歌单第 " + index + " 项");
             NativeSink.safeAction("playlist.open=" + index);
+            return;
+        }
+        if (index >= 0 && index < sState.rowSources.length && "DIR".equals(sState.rowSources[index])) {
+            NativeSink.safeAction("queue.select=" + index);
             return;
         }
         if (sState.select(index)) {
@@ -3806,7 +3875,7 @@ public static boolean setForm(String form, boolean animated) {
             c.translate(-x, -y);
             // 形态切换的内容层不属于"当前真实内容"；快照时临时隐藏。
             final android.view.View mv = sMorphContent;
-            final android.view.View cf = sColorFadeView;
+            final android.view.View cf = sTransitions.colorView();
             boolean hidM = false, hidC = false;
             if (mv != null && mv.getParent() == sPanel) {
                 mv.setVisibility(android.view.View.INVISIBLE);
@@ -4503,16 +4572,10 @@ public static boolean setForm(String form, boolean animated) {
             // buildRoot 里 onInterceptTouchEvent 的说明）。这里只做计数。
             if (!sPanelRectContains(x, y)) {
                 sTouchPassThrough++;
-                // 面板外任意空白：面板还能收小时，拦截这次点击；已经是最小形态时
-                // 不消费，避免挡住游戏点击。
-                if (canCollapseOutside()) {
-                    sBlankTap = true;
-                    sBlankMoved = false;
-                    sBlankDownX = x;
-                    sBlankDownY = y;
-                    return true;
-                }
-                return false; // 面板外：让游戏拿到这个事件
+                // 先在 DOWN 阶段收起，再把同一个 DOWN 返回给游戏；不能等待 UP，
+                // 因为 overlay 若消费 DOWN，后续整场手势都会被它截走。
+                if (canCollapseOutside()) collapseFromOutsideTap();
+                return false;
             }
             sTouchInPanel++;
             return FormState.isDraggable(sForm) && !sheetOpenNow();
@@ -4573,11 +4636,8 @@ public static boolean setForm(String form, boolean animated) {
         }
         if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
                 && sBlankTap) {
-            final boolean tap = action == MotionEvent.ACTION_UP && !sBlankMoved;
-            sBlankTap = false;
-            sBlankMoved = false;
-            if (tap) collapseFromOutsideTap();
-            return true;
+            sBlankTap = false; sBlankMoved = false;
+            return false;
         }
         return false;
     }
@@ -4590,6 +4650,7 @@ public static boolean setForm(String form, boolean animated) {
 
     /** 面板外空白点击：关闭滑层，直接收紧到当前方案的最小形态。 */
     private static void collapseFromOutsideTap() {
+        SheetRoutes.clear();
         sState.settingsPageOpen = false;
         sState.worldPageOpen = false;
         sState.sourcePickerOpen = false;

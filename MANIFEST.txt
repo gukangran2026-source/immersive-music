@@ -1,0 +1,9 @@
+沉浸播放 6.6.4
+公开版：此前版本均为内部构建
+命令: sh tools/release_ui.sh
+源码包: sh source-package.sh（校验哈希由脚本输出，不嵌入本清单，避免自引用）
+验收: 逆向笔记/NOTE-6.6.4.md
+dist/沉浸播放-6.6.4.levipack 13511738 bytes SHA256 302ccaed643729071391714f55f5c6e5749bc966901c198cfd25bfa329b4c2a5
+dist/classes.dex 328000 bytes SHA256 d54250b15a62d10aa96d5488507b51febd0ddb602f995a33163e27f4cfab4a83
+dist/libmusicmod.so 632976 bytes SHA256 3747620bb8dd8d471cadd6cdd12412b2ec1cb70f10de23381eba42a009b6fa0d
+assets/ui.dex 401388 bytes SHA256 02a0a026a66dd67f16948b871b9040b833eead7e5eac7cf7e51dd8f241bf7ed6

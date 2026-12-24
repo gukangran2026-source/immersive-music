@@ -19,9 +19,9 @@ package com.immersive.music.ui;
  *
  * <h2>曲线与时长</h2>
  *
- * `MotionClass::Morph`：300ms，ease-in-out（`cubic-bezier(0.77, 0, 0.175, 1)`）。
- * 依据见 `src/ui/motion.hpp` 的注释与 `docs/DESIGN.md §4.2`：屏幕内移动/变形
- * 用 ease-in-out（起点终点都在视野内，两端都该稳），300ms 是"下拉/选择器
+ * `MotionClass::Morph`：当前模板令牌为 380ms，ease-in-out（`cubic-bezier(0.77, 0, 0.175, 1)`）。
+ * 依据见 `docs/UI-TEMPLATE-GUIDE.md` 与设计令牌：屏幕内移动/变形
+ * 用 ease-in-out（起点终点都在视野内，两端都该稳），380ms 是当前形态过渡令牌，
  * 150–250ms"上界的放宽——迷你条→面板同时改尺寸与位置，比单纯下拉复杂。
  *
  * <h2>可被打断</h2>

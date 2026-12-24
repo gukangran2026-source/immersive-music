@@ -25,3 +25,6 @@ build_stamp.txt
 *.swp
 .DS_Store
 Thumbs.db
+
+# Required preloader runtime dependency
+!deps/preloader/lib/libpreloader-1.5.16.so

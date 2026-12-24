@@ -1,8 +1,11 @@
 package com.immersive.rewrite;
 
 import android.app.Activity;
-import android.content.Context;
-import android.content.SharedPreferences;
+import com.immersive.music.ui.ModData;
+import android.content.Intent;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -11,7 +14,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
-import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -34,25 +36,22 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import static com.immersive.rewrite.MusicHttp.*;
+import static com.immersive.rewrite.MusicSource.code;
+import static com.immersive.rewrite.MusicSource.name;
 import java.lang.reflect.Method;
-import java.math.BigInteger;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.zip.Inflater;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** 6.1 纯本地后端：驱动原 MD3 UiShell；原 UI 设计/动画完全复用。 */
 public final class Backend {
     private static Activity sActivity;
     private static Handler sMain;
@@ -119,17 +118,29 @@ public final class Backend {
     private static int sQueueViewIdx = -1;
     private static boolean sQueueResolving;
     private static QTrack sQueueAddPending;
-    private static String sDataDir = "";
+    private static final String sDataDir = ModData.ROOT;
     private static String sModRoot = "";
     private static int sWorldFontMode = 0; // 0 内置 / 2 系统 / 3 导入字体；默认不加载自定义字体
     private static String sWorldFontFile = "";
-    private static final Map<String, String> sCoverUrls = new ConcurrentHashMap<>();
+    private static final android.util.LruCache<String,String> sCoverUrls = new android.util.LruCache<>(4096);
     /** 曲目状态：VIP / 付费 / 无版权；无条目 = 未识别/免费。 */
     private static final Map<String, String> sStatus = new ConcurrentHashMap<>();
     /** 服务器收藏集合缓存：key = src + ":" + id；切歌时按当前曲目回查。 */
     private static final java.util.HashSet<String> sFavIds = new java.util.HashSet<>();
     private static String sFavQueriedKey = "";
-    private static SharedPreferences sPrefs;
+    private static int sFavSeq;
+    private static final HashMap<Integer,Long> sFavSetAt = new HashMap<>();
+    private static final Map<String,String> sFavTarget = new HashMap<>();
+    private static final Map<String,String> sFavTargetName = new HashMap<>();
+    private static String favTarget(int src) { String v=sFavTarget.get(String.valueOf(src)); return v==null?"":v; }
+    private static String favTargetName(int src) { String v=sFavTargetName.get(String.valueOf(src)); return v==null||v.isEmpty()?"我喜欢":v; }
+    /** 本地音源目录树 URI；SAF 授权后可跨重启扫描 Android 11+ 受限存储。 */
+    private static volatile int localScanId;
+    private static final Map<String,String> folderAliases = new HashMap<>();
+    private static final ArrayList<String> sLocalFolders = new ArrayList<>();
+    private static String sLocalViewFolder = "";
+    private static final int REQ_LOCAL_TREE = 4101;
+    private static ModData sPrefs;
     private static long[] sLyrT = new long[0];
     private static String[] sLyrS = new String[0];
     private static long[][] sLyrCS = new long[0][];
@@ -138,28 +149,30 @@ public final class Backend {
     private static String[] sLyrRo = new String[0];
     private static boolean sWorldTextDirty;
     private static int sLyrIdx = -1;
-    private static String sQQCookie = "";
-    private static String sNECookie = "";
-    /** 多账号中心：按音源下标保存昵称/状态消息；与当前浏览音源解耦。 */
-    private static final String[] sAccountNick = new String[]{"", "", "", "", ""};
-    private static final String[] sAccountMsg = new String[]{"", "", "", "", ""};
+    private static volatile AccountData accounts = new AccountData(java.util.Collections.emptyMap());
+    private static AccountStore accountStore;
+    private static final AccountStatus accountStatus = new AccountStatus();
+    private static volatile boolean qqNeedsLogin;
+    private static boolean importing;
+    private static long nextExpiryCheck;
+    private static int refreshGeneration;
     /** 扫码/网页登录时要落到哪个音源，-1 表示沿用旧行为（当前音源）。 */
     private static int sLoginSrc = -1;
     private static boolean sAccountRefreshing;
-    private static FrameLayout sLoginRoot;
+    private static volatile FrameLayout sLoginRoot;
     private static WebView sLoginWeb;
     private static Runnable sLoginPoll;
     private static String sLoginProvider = "";
     private static String sLoginDomain = "";
     private static boolean sLoginExchanging;
-    private static String sKGTokenC = "", sKGUseridC = "";
-    private static String sKGTokenK = "", sKGUseridK = "";
-    private static String sKGMid = "", sKGDev = "", sKGGuid = "";
-    private static boolean sKGRelogin;
-
+    private static boolean storageWarned;
     private static final Runnable sTick = new Runnable() {
         @Override public void run() {
             if (sMain == null) return;
+            if (!storageWarned && ModData.failed()) {
+                storageWarned = true;
+                toast("沉浸播放数据目录读写或解密失败，检查 Android/media 下的沉浸播放/data");
+            }
             if (sPlayer != null && sPrepared) {
                 try {
                     sPos = sPlayer.getCurrentPosition();
@@ -170,6 +183,10 @@ public final class Backend {
             update3dLyric();
             pollWorldPresence();
             long now = SystemClock.uptimeMillis();
+            if (now >= nextExpiryCheck) {
+                nextExpiryCheck = now + 15000L;
+                if (accountStatus.expiryChanged(accounts)) pushAccounts();
+            }
             try { UiShell.tickTheme(now); } catch (Throwable ignored) {}
             try { UiShell.tickGuiGate(now); } catch (Throwable ignored) {}
             sMain.postDelayed(this, 100);
@@ -178,35 +195,20 @@ public final class Backend {
 
     public static boolean start(final Activity activity, final String modRoot, final String dataDir) {
         sActivity = activity;
-        sDataDir = dataDir == null ? "" : dataDir;
+        ModData.log("startup", "backend start");
         sModRoot = modRoot == null ? "" : modRoot;
         sMain = new Handler(Looper.getMainLooper());
         try {
-            sPrefs = activity.getSharedPreferences("musicmod6", Context.MODE_PRIVATE);
-            sQQCookie = sPrefs.getString("qq_cookie", "");
-            sNECookie = sPrefs.getString("ne_cookie", "");
-            sKGTokenC = sPrefs.getString("kg_c_token", "");
-            sKGUseridC = sPrefs.getString("kg_c_userid", "");
-            sKGTokenK = sPrefs.getString("kg_k_token", "");
-            sKGUseridK = sPrefs.getString("kg_k_userid", "");
-            sKGMid = sPrefs.getString("kg_mid", "");
-            sKGDev = sPrefs.getString("kg_dev", "");
-            sKGGuid = sPrefs.getString("kg_guid", "");
-            if (sKGMid.isEmpty() || sKGDev.isEmpty()) {
-                String guid = UUID.randomUUID().toString();
-                sKGGuid = guid;
-                sKGMid = new BigInteger(md5Hex(guid), 16).toString();
-                sKGDev = md5Hex(guid + System.nanoTime()).substring(0, 24);
-                sPrefs.edit().putString("kg_mid", sKGMid).putString("kg_dev", sKGDev)
-                        .putString("kg_guid", sKGGuid).apply();
-                if (!sKGTokenC.isEmpty() || !sKGTokenK.isEmpty()) {
-                    sKGTokenC = ""; sKGUseridC = ""; sKGTokenK = ""; sKGUseridK = "";
-                    sPrefs.edit().remove("kg_c_token").remove("kg_c_userid")
-                            .remove("kg_k_token").remove("kg_k_userid").apply();
-                    sKGRelogin = true;
-                }
-            }
-        } catch (Throwable ignored) {}
+            sPrefs = ModData.open(activity, "musicmod6");
+            accountStore = new AccountStore(sPrefs);
+            accounts = accountStore.load();
+            accountStatus.clear();
+            importing = false;
+            qqNeedsLogin = false;
+        } catch (RuntimeException error) {
+            ModData.log("accounts", "load error=" + error.getClass().getSimpleName());
+            return false;
+        }
         loadUiConfig();
         try {
             UiShell.setMiniCover(sMiniCover);
@@ -230,6 +232,10 @@ public final class Backend {
     }
 
     public static void stop() {
+        localScanId++;
+        refreshGeneration++;
+        sAccountRefreshing = false;
+        for (int src : AccountData.ONLINE) resetFav(src);
         if (sMain != null && sLoginPoll != null) {
             sMain.removeCallbacks(sLoginPoll);
             sLoginPoll = null;
@@ -291,6 +297,21 @@ public final class Backend {
             sWorldFontMode = sPrefs.getInt("ui_3d_font_mode", 0);
             if (sWorldFontMode != 0 && sWorldFontMode != 2 && sWorldFontMode != 3) sWorldFontMode = 0;
             sWorldFontFile = sPrefs.getString("ui_3d_font_file", "");
+            sLocalFolders.clear();
+            folderAliases.clear();
+            for (int src : new int[]{0,1,2,4}) { sFavTarget.put(String.valueOf(src), sPrefs.getString("fav_target_"+src, "")); sFavTargetName.put(String.valueOf(src), sPrefs.getString("fav_target_name_"+src, "")); }
+            JSONArray folders = new JSONArray(sPrefs.getString("local_folders", "[]"));
+            for (int index = 0; index < folders.length(); index++) {
+                String uri = folders.optString(index);
+                if (uri.isEmpty() || sLocalFolders.contains(uri)) continue;
+                sLocalFolders.add(uri);
+                String alias = sPrefs.getString("folder_" + md5Hex(uri), "");
+                if (!alias.isEmpty()) folderAliases.put(uri, alias);
+            }
+            if (sLocalFolders.isEmpty()) {
+                String previous = sPrefs.getString("local_tree_uri", "");
+                if (!previous.isEmpty()) sLocalFolders.add(previous);
+            }
             sDist = clampPct(sPrefs.getInt("ui_world_dist", sDist));
             sLift = clampPct(sPrefs.getInt("ui_world_lift", sLift));
             sPx = clampPct(sPrefs.getInt("ui_world_px", sPx));
@@ -329,6 +350,10 @@ public final class Backend {
                     .putInt("ui_world_mask", sWorldMask)
                     .putInt("ui_3d_font_mode", sWorldFontMode)
                     .putString("ui_3d_font_file", sWorldFontFile)
+                    .remove("local_tree_uri")
+                    .putString("fav_target_0", favTarget(0)).putString("fav_target_1", favTarget(1)).putString("fav_target_2", favTarget(2)).putString("fav_target_4", favTarget(4))
+                    .putString("fav_target_name_0", favTargetName(0)).putString("fav_target_name_1", favTargetName(1)).putString("fav_target_name_2", favTargetName(2)).putString("fav_target_name_4", favTargetName(4))
+                    .putString("local_folders", new JSONArray(sLocalFolders).toString())
                     .putInt("ui_world_dist", sDist)
                     .putInt("ui_world_lift", sLift)
                     .putInt("ui_world_px", sPx)
@@ -449,8 +474,8 @@ public final class Backend {
             setSource(sSource);
             pushQueueData();
             sMain.postDelayed(sTick, 250);
-            if (sKGRelogin) {
-                sKGRelogin = false;
+            if (accountStore.deviceReset) {
+                accountStore.deviceReset = false;
                 toast("酷狗设备已更新，请重新扫码登录");
             }
         } catch (Throwable t) {
@@ -468,78 +493,70 @@ public final class Backend {
         });
     }
 
-    private static String code(int src) {
-        switch (src) {
-            case 0: return "KC";
-            case 1: return "KG";
-            case 2: return "NE";
-            case 4: return "QQ";
-            default: return "LC";
-        }
-    }
-    private static String name(int src) {
-        switch (src) {
-            case 0: return "酷狗概念版";
-            case 1: return "酷狗";
-            case 2: return "网易云";
-            case 4: return "QQ 音乐";
-            default: return "本地";
-        }
-    }
-    private static String account(int src) {
-        if (src == 3) return "本地音乐无需登录";
-        if (src == 4) return sQQCookie.isEmpty() ? "QQ 音乐" : "QQ 音乐已登录";
-        if (src == 2) return sNECookie.isEmpty() ? "网易云音乐" : "网易云已登录";
-        if (src == 0) return sKGTokenC.isEmpty() ? "酷狗概念版" : "酷狗概念版已登录";
-        return sKGTokenK.isEmpty() ? "酷狗" : "酷狗已登录";
-    }
-
-    private static boolean loggedIn(int src) {
-        if (src == 4) return !sQQCookie.isEmpty();
-        if (src == 2) return !sNECookie.isEmpty();
-        if (src == 0) return !sKGTokenC.isEmpty();
-        if (src == 1) return !sKGTokenK.isEmpty();
-        return false;
-    }
-
-    private static String uidTail(String uid) {
-        if (uid == null || uid.length() < 4) return "";
-        return uid.substring(uid.length() - 4);
-    }
-
-    /** 账号中心显示的状态：昵称优先，没有昵称时只露 UID 尾号。 */
-    private static String accountSheetLabel(int src) {
-        if (src == 3) return "本地音乐无需登录";
-        if (!loggedIn(src)) return "未登录";
-        final String nick = sAccountNick[src] == null ? "" : sAccountNick[src];
-        if (!nick.isEmpty()) return "已登录 · " + nick;
-        if (src == 0 || src == 1) {
-            final String tail = uidTail(src == 0 ? sKGUseridC : sKGUseridK);
-            if (!tail.isEmpty()) return "已登录 · UID 尾号 " + tail;
-        } else if (src == 4) {
-            final String tail = uidTail(ckGet(sQQCookie, "uin").replaceFirst("^[oO]", ""));
-            if (!tail.isEmpty()) return "已登录 · QQ 尾号 " + tail;
-        }
-        return "已登录";
-    }
+    private static boolean loggedIn(int src) { return accounts.has(src); }
 
     private static void pushAccounts() {
-        final String[] labels = new String[5];
-        final String[] msgs = new String[5];
-        final int[] logged = new int[5];
-        for (int src = 0; src < 5; ++src) {
-            labels[src] = accountSheetLabel(src);
-            msgs[src] = sAccountMsg[src] == null ? "" : sAccountMsg[src];
-            logged[src] = loggedIn(src) ? 1 : 0;
-        }
-        UiShell.setAccounts(labels, msgs, logged);
-        // 保留旧的「当前音源账号」接口，避免旧面板逻辑失效。
-        UiShell.setAccount(loggedIn(sSource) ? 1 : 0, account(sSource),
-                sAccountMsg[sSource] == null ? "" : sAccountMsg[sSource]);
+        accountStatus.publish(accounts, sSource);
     }
 
-    private static final class Page {
+    private static final AccountDocuments.Host documents = new AccountDocuments.Host() {
+        @Override public AccountData current() { return accounts; }
+        @Override public void restore(AccountData incoming, java.util.Set<Integer> selected) {
+            if (importing || !sLoginProvider.isEmpty() || !favWriting.isEmpty()) {
+                toast("请先完成登录或收藏操作");
+                return;
+            }
+            final AccountData next;
+            try { next = accounts.merge(incoming, selected); }
+            catch (IllegalArgumentException invalid) { toast(invalid.getMessage()); return; }
+            importing = true;
+            final AccountStore store = accountStore;
+            final ModData.Editor edit = store.edit(next);
+            for (int source : selected) {
+                if (!sameIdentity(source, next)) edit.remove("fav_target_" + source).remove("fav_target_name_" + source);
+            }
+            edit.commitAsync(saved -> {
+                if (store != accountStore || !sStarted) return;
+                importing = false;
+                if (!saved) { toast("保存失败，原账号未变更"); return; }
+                for (int source : selected) resetAccount(source, !sameIdentity(source, next));
+                accounts = next;
+                if (selected.contains(sSource)) setSource(sSource); else pushAccounts();
+                refreshAccountsAsync(false);
+                ModData.log("accounts", "import count=" + selected.size());
+                toast("已导入 " + selected.size() + " 个音源账号");
+            });
+        }
+    };
+
+    private static boolean sameIdentity(int source, AccountData next) {
+        if (source == AccountData.QQ) return accounts.qq.uin.equals(next.qq.uin);
+        if (source == AccountData.NETEASE) return AccountData.cookieValue(accounts.netease, "MUSIC_U")
+                .equals(AccountData.cookieValue(next.netease, "MUSIC_U"));
+        return accounts.user(source).equals(next.user(source));
+    }
+
+    private static void resetAccount(int source, boolean clearTarget) {
+        refreshGeneration++;
+        sAccountRefreshing = false;
+        accountStatus.clear(source);
+        if (source == AccountData.QQ) qqNeedsLogin = false;
+        if (clearTarget) {
+            sFavTarget.remove(String.valueOf(source));
+            sFavTargetName.remove(String.valueOf(source));
+        }
+        resetFav(source);
+    }
+
+    static final class Page {
         final ArrayList<String> t = new ArrayList<>();
+        final int source;
+        Page() { this(3); }
+        Page(int src) { source = src; }
+        void add(String title, String artist, String album, String id, String cover) {
+            t.add(title == null ? "" : title); a.add(artist == null ? "" : artist);
+            b.add(album == null ? "" : album); p.add(id == null ? "" : id);
+        }
         final ArrayList<String> a = new ArrayList<>();
         final ArrayList<String> b = new ArrayList<>();
         final ArrayList<String> p = new ArrayList<>();
@@ -575,7 +592,7 @@ public final class Backend {
             this.locator = locator == null ? "" : locator;
             this.src = Math.max(0, Math.min(4, src));
             this.status = status == null ? "" : status;
-            this.cover = cover == null ? "" : cover;
+            this.cover = src == 3 || cover == null ? "" : cover;
         }
     }
 
@@ -585,105 +602,19 @@ public final class Backend {
         NamedQueue(String name) { this.name = name == null ? "" : name; }
     }
 
-    private static String ua() {
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-    }
-    private static String kua() {
-        return "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-    }
-    private static String qqH() {
-        String h = "User-Agent: " + ua() + "\\nReferer: https://y.qq.com/";
-        if (!sQQCookie.isEmpty()) h += "\\nCookie: " + sQQCookie;
-        return h;
-    }
-    private static String neH() {
-        String ck = sNECookie.isEmpty() ? "os=pc; appver=8.9.70; osver=Microsoft-Windows-10; deviceId=musicmod" : sNECookie;
-        return "User-Agent: " + ua() + "\\nReferer: https://music.163.com/\\nCookie: " + ck;
-    }
-    private static String neHAnon() {
-        return "User-Agent: " + ua() + "\\nReferer: https://music.163.com/\\nCookie: os=pc; appver=8.9.70; osver=Microsoft-Windows-10; deviceId=musicmod";
-    }
-    private static String kgH() {
-        return "User-Agent: " + kua() + "\\nReferer: https://m.kugou.com/";
-    }
-    private static String esc(String s) {
-        if (s == null) return "";
-        return s.replace("\\\\", "\\\\\\\\").replace("\"", "\\\\\"");
-    }
-    private static String read(InputStream in) throws Exception {
-        if (in == null) return "";
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        byte[] buf = new byte[16384];
-        int n;
-        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
-        in.close();
-        return new String(b.toByteArray(), "UTF-8");
-    }
-    private static String val(JSONObject o, String k) {
-        String v = o.optString(k);
-        return v == null || "null".equals(v) ? "" : v;
-    }
-    private static String http(String method, String url, String headers, String body) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(15000);
-        c.setRequestMethod(method);
-        c.setInstanceFollowRedirects(true);
-        if (headers != null) {
-            for (String line : headers.split("\\\\n")) {
-                int k = line.indexOf(':');
-                if (k > 0) c.setRequestProperty(line.substring(0, k).trim(), line.substring(k + 1).trim());
-            }
-        }
-        if (body != null && body.length() > 0) {
-            c.setDoOutput(true);
-            OutputStream os = c.getOutputStream();
-            os.write(body.getBytes("UTF-8"));
-            os.close();
-        }
-        int st = c.getResponseCode();
-        InputStream in = st >= 400 ? c.getErrorStream() : c.getInputStream();
-        String out = read(in);
-        c.disconnect();
-        if (st < 200 || st >= 300) throw new Exception("HTTP " + st);
-        return out;
-    }
-    private static String httpSetCookie(String url, String headers) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(15000);
-        c.setInstanceFollowRedirects(false);
-        if (headers != null) {
-            for (String line : headers.split("\n")) {
-                int k = line.indexOf(':');
-                if (k > 0) c.setRequestProperty(line.substring(0, k).trim(), line.substring(k + 1).trim());
-            }
-        }
-        int st = c.getResponseCode();
-        StringBuilder sc = new StringBuilder();
-        for (Map.Entry<String, java.util.List<String>> e : c.getHeaderFields().entrySet()) {
-            if (e.getKey() != null && e.getKey().equalsIgnoreCase("Set-Cookie")) {
-                for (String v : e.getValue()) {
-                    if (sc.length() > 0) sc.append("; ");
-                    sc.append(v);
-                }
-            }
-        }
-        c.disconnect();
-        Log.i("ImmerseLogin", "exchange HTTP " + st + " setcookie_len=" + sc.length());
-        return sc.toString();
-    }
+    private static String qqH() { return qqHeaders(accounts.qq.cookie); }
+    private static String neH() { return neHeaders(accounts.netease); }
 
     private static String qqExchange(String ck) {
         try {
-            String p = ckGet(ck, "p_skey");
+            String p = AccountData.cookieValue(ck, "p_skey");
             if (p.isEmpty()) return "";
-            String u = ckGet(ck, "p_uin");
-            if (u.isEmpty()) u = ckGet(ck, "uin");
+            String u = AccountData.cookieValue(ck, "p_uin");
+            if (u.isEmpty()) u = AccountData.cookieValue(ck, "uin");
             if (u.startsWith("o") || u.startsWith("O")) u = u.substring(1);
             if (u.isEmpty()) return "";
-            String sk = ckGet(ck, "skey");
-            String pt = ckGet(ck, "pt4_token");
+            String sk = AccountData.cookieValue(ck, "skey");
+            String pt = AccountData.cookieValue(ck, "pt4_token");
             String cookie = "uin=o" + u + "; p_uin=o" + u + "; p_skey=" + p
                     + "; skey=" + sk + "; pt4_token=" + pt;
             String[] urls = {
@@ -702,19 +633,11 @@ public final class Backend {
                 }
             }
         } catch (Throwable t) {
-            Log.i("ImmerseLogin", "qq exchange failed " + t);
+            ModData.log("login", "qq exchange failed " + t.getClass().getSimpleName());
         }
         return "";
     }
 
-    private static String ckGet(String ck, String name) {
-        if (ck == null) return "";
-        for (String part : ck.split(";")) {
-            int k = part.indexOf('=');
-            if (k > 0 && part.substring(0, k).trim().equals(name)) return part.substring(k + 1).trim();
-        }
-        return "";
-    }
     private static String artistOf(JSONObject s) {
         JSONArray ar = s.optJSONArray("singer");
         if (ar == null) ar = s.optJSONArray("ar");
@@ -755,18 +678,7 @@ public final class Backend {
         }
         return p;
     }
-    private static String qqMusicKey() {
-        String k = ckGet(sQQCookie, "qm_keyst");
-        if (k.isEmpty()) k = ckGet(sQQCookie, "qqmusic_key");
-        if (k.isEmpty()) k = ckGet(sQQCookie, "music_key");
-        return k;
-    }
-
-    private static boolean qqLogged() {
-        String uin = ckGet(sQQCookie, "uin");
-        if (uin.startsWith("o") || uin.startsWith("O")) uin = uin.substring(1);
-        return !uin.isEmpty() && !qqMusicKey().isEmpty();
-    }
+    private static boolean qqLogged() { return accounts.qq.valid(); }
 
     private static int qqGtk(String s) {
         long h = 5381;
@@ -780,9 +692,9 @@ public final class Backend {
 
     private static JSONObject qqAuthComm() {
         JSONObject c = new JSONObject();
-        String uin = ckGet(sQQCookie, "uin");
-        if (uin.startsWith("o") || uin.startsWith("O")) uin = uin.substring(1);
-        final String key = qqMusicKey();
+        MusicSession session = accounts.qq;
+        String uin = session.uin;
+        final String key = session.key;
         final int gtk = qqGtk(key);
         try {
             c.put("uin", uin);
@@ -952,7 +864,7 @@ public final class Backend {
     }
 
     private static String qqStream(String id) throws Exception {
-        String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
+        String uin = accounts.qq.uin;
         if (uin.isEmpty()) uin = "0";
         String payload = "{\"req\":{\"module\":\"vkey.GetVkeyServer\",\"method\":\"CgiGetVkey\",\"param\":{\"guid\":\"10000\",\"songmid\":[\"" + esc(id) + "\"],\"songtype\":[0],\"uin\":\"" + uin + "\",\"loginflag\":1,\"platform\":\"20\"}},\"comm\":{\"uin\":\"" + uin + "\",\"format\":\"json\",\"ct\":24,\"cv\":0}}";
         String body = http("GET", "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=" + java.net.URLEncoder.encode(payload, "UTF-8"), qqH(), null);
@@ -1076,10 +988,10 @@ public final class Backend {
                     String url = first == null ? "" : val(first, "url");
                     if (url.startsWith("http://") || url.startsWith("https://")) return url;
                 } catch (Throwable ignored) {}
-                if (sNECookie.isEmpty()) break;
+                if (accounts.netease.isEmpty()) break;
             }
         }
-        throw new Exception(sNECookie.isEmpty() ? "需要登录网易云或该曲无版权" : "该曲需要会员/无版权");
+        throw new Exception(accounts.netease.isEmpty() ? "需要登录网易云或该曲无版权" : "该曲需要会员/无版权");
     }
     private static Page kgRank(int src) throws Exception {
         JSONObject j = new JSONObject(http("GET", "https://mobiles.kugou.com/api/v3/rank/song?rankid=23784&page=1&pagesize=50&plat=0&version=8000", kgH(), null));
@@ -1222,7 +1134,7 @@ public final class Backend {
             JSONObject body = new JSONObject();
             body.put("appid", appid);
             body.put("clienttime", nowMs);
-            body.put("mid", sKGMid.isEmpty() ? "-" : sKGMid);
+            body.put("mid", accounts.get("kg_mid").isEmpty() ? "-" : accounts.get("kg_mid"));
             body.put("action", "play");
             body.put("recommend_source_locked", 0);
             body.put("song_pool_id", 0);
@@ -1266,10 +1178,8 @@ public final class Backend {
         return page;
     }
 
-    private static String kgTokenFor(int src) { return src == 0 ? sKGTokenC : sKGTokenK; }
-    private static String kgUidFor(int src) { return src == 0 ? sKGUseridC : sKGUseridK; }
-    private static String kgToken() { return kgTokenFor(sSource); }
-    private static String kgUid() { return kgUidFor(sSource); }
+    private static String kgTokenFor(int src) { return accounts.token(src); }
+    private static String kgUidFor(int src) { return accounts.user(src); }
     private static String regexUrl(String body) {
         if (body == null) return "";
         String b = body.replace("\\/", "/");
@@ -1313,15 +1223,15 @@ public final class Backend {
                     : "463467626,350369493,788954147");
             p.put("cdnBackup", "1");
             p.put("module", "");
-            p.put("dfid", sKGDev.isEmpty() ? "-" : sKGDev);
-            p.put("mid", sKGMid.isEmpty() ? "-" : sKGMid);
+            p.put("dfid", accounts.get("kg_dev").isEmpty() ? "-" : accounts.get("kg_dev"));
+            p.put("mid", accounts.get("kg_mid").isEmpty() ? "-" : accounts.get("kg_mid"));
             p.put("uuid", "-");
             p.put("appid", appid);
             p.put("clientver", "11430");
             p.put("clienttime", String.valueOf(System.currentTimeMillis() / 1000));
             p.put("token", token);
             p.put("userid", uid);
-            p.put("key", md5Hex(hash + signSalt + appid + (sKGMid.isEmpty() ? "-" : sKGMid) + uid));
+            p.put("key", md5Hex(hash + signSalt + appid + (accounts.get("kg_mid").isEmpty() ? "-" : accounts.get("kg_mid")) + uid));
             StringBuilder joined = new StringBuilder();
             for (Map.Entry<String, String> e : p.entrySet()) joined.append(e.getKey()).append('=').append(e.getValue());
             p.put("signature", md5Hex(andSalt + joined + andSalt));
@@ -1343,10 +1253,10 @@ public final class Backend {
                 String url = regexUrl(body);
                 if (!url.isEmpty()) return url;
                 err = "v5 status=" + new JSONObject(body).optInt("status", -1);
-                Log.i("ImmerseKg", "v5 no-url src=" + src + " " + err + " body=" + body.substring(0, Math.min(300, body.length())));
+                ModData.log("play", "no-url src=" + src);
             } catch (Throwable t) {
                 err = t.getMessage();
-                Log.i("ImmerseKg", "v5 HTTP/src=" + src + " err=" + err);
+                ModData.log("play", "http src=" + src);
             }
             try {
                 JSONObject info = new JSONObject(http("GET",
@@ -1376,7 +1286,7 @@ public final class Backend {
     }
 
     private static String[] recTabsForSource(int src) {
-        if (src == 3) return new String[]{"本地"};
+        if (src == 3) return new String[]{sLocalViewFolder.isEmpty() ? "本地" : "← 返回", "添加目录", "刷新", "管理"};
         // 0 概念 / 1 酷狗 / 2 网易云 / 4 QQ 都接入了每日推荐、猜你喜欢、热歌榜。
         return new String[]{"每日推荐", "猜你喜欢", "热歌榜"};
     }
@@ -1421,9 +1331,11 @@ public final class Backend {
         try { UiShell.setListLoading(false); } catch (Throwable ignored) {}
     }
 
+    private static String localFolderName(String p) { try { Uri u=Uri.parse(p); String d=DocumentsContract.getTreeDocumentId(u); int x=d.lastIndexOf(':'); return x>=0?d.substring(x+1):d; } catch(Throwable t) { return new File(p).getName(); } }
+
     private static void loadRecTabAsync(final int src, final int tab) {
         final int seq = ++sLoadSeq;
-        if (src == 3) return;
+        if (src == 3) { scanLocal(); return; }
         final int loadingToken = sTab == 1 ? beginListLoading() : -1;
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1590,6 +1502,7 @@ public final class Backend {
     private static void setSource(int src) {
         // 切源不断播：只切换"音乐库浏览源"，当前播放器、队列 T/A/B/P、sIndex、
         // 歌词/封面与来源 tag 全部保留（播放按 sPlaySrc 独立取流）。
+        localScanId++;
         sSource = Math.max(0, Math.min(4, src));
         cancelListLoading();
         sKeyword = "";
@@ -1612,13 +1525,12 @@ public final class Backend {
         if (recTab < 0 || recTab >= recTabs.length) recTab = defaultRecTab(sSource);
         sRecTabBySrc[sSource] = recTab;
         UiShell.setRecTabs(recTabs, recTab);
+        UiShell.setFavPosLabel(favTargetName(sSource));
         pushAccounts();
         ALL_T.clear(); ALL_A.clear(); ALL_B.clear(); ALL_P.clear();
         if (sSource == 3) {
             scanLocal();
-            sRankPage = currentPage();
-            if (sTab == 1) setDisplay(sRankPage);
-            else if (sTab == 3) loadPlaylistsAsync(sSource);
+            if (sTab == 3) loadPlaylistsAsync(sSource);
             updateControls();
             applyState();
         } else {
@@ -1627,40 +1539,243 @@ public final class Backend {
         saveUiConfig();
     }
 
-    private static void scanLocal() {
-        // 用户要求：本地音源改为公共 Music 目录；不存在时由模组自己创建，
-        // 避免依赖外部文件管理器先建目录导致权限/路径不可见。
-        File root = new File("/storage/emulated/0/Music");
-        if (!root.exists()) {
-            try { root.mkdirs(); } catch (Throwable ignored) {}
+    private static String folderTitle(String uri) {
+        return folderAliases.getOrDefault(uri, localFolderName(uri));
+    }
+
+    private static void manageFolders() {
+        if (sLocalFolders.isEmpty()) { startLocalTreePicker(); return; }
+        String[] labels = new String[sLocalFolders.size()];
+        for (int index = 0; index < labels.length; index++) labels[index] = folderTitle(sLocalFolders.get(index));
+        new android.app.AlertDialog.Builder(sActivity).setTitle("管理目录")
+            .setItems(labels, (dialog, index) -> editFolder(sLocalFolders.get(index)))
+            .setPositiveButton("添加目录", (dialog, which) -> startLocalTreePicker())
+            .setNegativeButton("返回", null).show();
+    }
+
+    private static void editFolder(final String folder) {
+        android.widget.EditText alias = new android.widget.EditText(sActivity);
+        alias.setSingleLine(true);
+        alias.setHint(localFolderName(folder));
+        alias.setText(folderAliases.getOrDefault(folder, ""));
+        new android.app.AlertDialog.Builder(sActivity).setTitle("目录别名 · " + localFolderName(folder))
+            .setView(alias).setPositiveButton("保存", (dialog, which) -> {
+                String value = alias.getText().toString().trim();
+                if (value.isEmpty()) folderAliases.remove(folder); else folderAliases.put(folder, value);
+                sPrefs.edit().putString("folder_" + md5Hex(folder), value).apply();
+                if (sLocalViewFolder.isEmpty()) scanLocal();
+            }).setNeutralButton("置顶", (dialog, which) -> {
+                if (!sLocalFolders.remove(folder)) return;
+                sLocalFolders.add(0, folder);
+                saveUiConfig();
+                if (sLocalViewFolder.isEmpty()) scanLocal();
+            }).setNegativeButton("移除", (dialog, which) -> {
+                new android.app.AlertDialog.Builder(sActivity).setTitle("移除「" + folderTitle(folder) + "」？")
+                    .setMessage("只移除曲库入口，不删除音乐文件。")
+                    .setNegativeButton("取消", null).setPositiveButton("移除", (confirm, choice) -> {
+                        sLocalFolders.remove(folder);
+                        folderAliases.remove(folder);
+                        sPrefs.edit().remove("folder_" + md5Hex(folder)).apply();
+                        if (folder.equals(sLocalViewFolder)) sLocalViewFolder = "";
+                        saveUiConfig();
+                        if (sLocalViewFolder.isEmpty()) scanLocal();
+                    }).show();
+            }).show();
+    }
+
+    private static void publishLocal(Page page, boolean directory) {
+        sRankPage = page;
+        ALL_T.clear(); ALL_A.clear(); ALL_B.clear(); ALL_P.clear();
+        if (!directory) {
+            ALL_T.addAll(page.t); ALL_A.addAll(page.a); ALL_B.addAll(page.b); ALL_P.addAll(page.p);
         }
-        ArrayList<File> dirs = new ArrayList<>();
-        dirs.add(root);
-        int count = 0;
-        while (!dirs.isEmpty() && count < 1000) {
-            File d = dirs.remove(0);
-            File[] fs = d.listFiles();
+        sSearchPage = null;
+        if (sTab == 1) setDisplay(page);
+        else if (sTab == 0) filterAll();
+    }
+
+    private static void scanLocal() {
+        final int scan = ++localScanId;
+        final String folder = sLocalViewFolder;
+        UiShell.setRecTabs(recTabsForSource(3), 0);
+        cancelListLoading();
+        if (folder.isEmpty()) {
+            Page directories = new Page();
+            for (String uri : sLocalFolders) directories.add(folderTitle(uri), "本地文件夹", "", "folder:" + uri, "");
+            publishLocal(directories, true);
+            return;
+        }
+        publishLocal(new Page(), false);
+        final int loading = beginListLoading();
+        new Thread(() -> {
+            Page tracks = new Page();
+            try {
+                if (folder.startsWith("content://")) {
+                    Uri tree = Uri.parse(folder);
+                    scanLocalTreeChildren(tree, DocumentsContract.getTreeDocumentId(tree), 0, tracks, scan);
+                } else scanLocalFiles(new File(folder), tracks, scan);
+            } catch (Exception error) {
+                ModData.log("local", "scan error=" + error.getClass().getSimpleName());
+                sMain.post(() -> {
+                    if (scan != localScanId) return;
+                    endListLoading(loading);
+                    toast("读取目录失败，请返回后重新授权");
+                });
+                return;
+            }
+            sMain.post(() -> {
+                if (scan != localScanId || sSource != 3) return;
+                endListLoading(loading);
+                publishLocal(tracks, false);
+                ModData.log("local", "scan tracks=" + tracks.p.size());
+                if (tracks.p.isEmpty()) toast("目录中没有可读取的音乐");
+            });
+        }, "music-local-scan").start();
+    }
+
+    private static void scanLocalFiles(File root, Page tracks, int scan) {
+        if (root == null) return;
+        ArrayList<File> dirs = new ArrayList<>(); dirs.add(root); int count = 0;
+        while (scan == localScanId && !dirs.isEmpty() && count < 1000) {
+            File d = dirs.remove(0); File[] fs;
+            try { fs = d.listFiles(); } catch (Throwable t) { continue; }
             if (fs == null) continue;
             for (File f : fs) {
-                if (count >= 1000) break;
-                if (f.isDirectory()) {
-                    if (!f.getName().startsWith(".")) dirs.add(f);
-                } else if (f.isFile() && audio(f.getName())) {
-                    String n = f.getName();
-                    int dot = n.lastIndexOf('.');
-                    String title = dot > 0 ? n.substring(0, dot) : n;
-                    ALL_T.add(title); ALL_A.add(""); ALL_B.add(""); ALL_P.add(f.getAbsolutePath());
-                    count++;
+                if (scan != localScanId || count >= 1000) break;
+                if (f.isDirectory()) { if (!f.getName().startsWith(".")) dirs.add(f); }
+                else if (f.isFile() && audio(f.getName())) {
+                    addLocalTrack(tracks, f.getName(), f.getAbsolutePath()); count++;
                 }
             }
         }
-        DT.clear(); DA.clear(); DB.clear(); DP.clear();
-        DT.addAll(ALL_T); DA.addAll(ALL_A); DB.addAll(ALL_B); DP.addAll(ALL_P);
+    }
+
+    private static void scanLocalTreeChildren(Uri tree, String parent, int depth, Page tracks, int scan) {
+        if (scan != localScanId || depth > 6 || tracks.p.size() >= 1000) return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+        Cursor c = null;
+        try {
+            c = sActivity.getContentResolver().query(children,
+                    new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+            if (c == null) throw new IllegalStateException("query");
+            while (scan == localScanId && c.moveToNext() && tracks.p.size() < 1000) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                if (name == null || name.startsWith(".")) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) scanLocalTreeChildren(tree, id, depth + 1, tracks, scan);
+                else if (audio(name)) addLocalTrack(tracks, name,
+                        DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
+            }
+        } finally { if (c != null) try { c.close(); } catch (Throwable ignored) {} }
+    }
+
+    private static TagMetadata readTags(String locator) {
+        try (InputStream stream = locator.startsWith("content://")
+                ? sActivity.getContentResolver().openInputStream(Uri.parse(locator))
+                : new java.io.FileInputStream(locator)) {
+            return TagMetadata.read(stream);
+        } catch (Exception error) {
+            ModData.log("local", "tags error=" + error.getClass().getSimpleName());
+            return new TagMetadata();
+        }
+    }
+
+    private static void addLocalTrack(Page tracks, String name, String locator) {
+        TagMetadata tags = readTags(locator);
+        if (tags.title.isEmpty() || tags.artist.isEmpty() || tags.album.isEmpty()) {
+            android.media.MediaMetadataRetriever metadata = new android.media.MediaMetadataRetriever();
+            try {
+                if (locator.startsWith("content://")) metadata.setDataSource(sActivity, Uri.parse(locator));
+                else metadata.setDataSource(locator);
+                if (tags.title.isEmpty()) tags.title = TagMetadata.clean(metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE));
+                if (tags.artist.isEmpty()) tags.artist = TagMetadata.clean(metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST));
+                if (tags.album.isEmpty()) tags.album = TagMetadata.clean(metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ALBUM));
+            } catch (Exception error) {
+                ModData.log("local", "retriever error=" + error.getClass().getSimpleName());
+            } finally { try { metadata.release(); } catch (Exception ignored) {} }
+        }
+        if (tags.title.isEmpty()) {
+            int dot = name.lastIndexOf('.');
+            tags.title = dot > 0 ? name.substring(0, dot) : name;
+            int split = tags.title.indexOf(" - ");
+            if (split > 0 && tags.artist.isEmpty()) {
+                tags.artist = tags.title.substring(0, split);
+                tags.title = tags.title.substring(split + 3);
+            }
+        }
+        tracks.add(tags.title, tags.artist, tags.album, locator, "");
+    }
+
+    private static void clearOldArt() {
+        if (sActivity == null) return;
+        new android.app.AlertDialog.Builder(sActivity).setTitle("清理旧封面缓存？")
+                .setMessage("仅删除沉浸播放 data/covers 下旧版生成的缓存图，不影响歌曲及其原始封面。")
+                .setNegativeButton("取消", null).setPositiveButton("清理", (dialog, choice) -> new Thread(() -> {
+                    File folder = new File(sDataDir, "covers");
+                    int count = 0;
+                    try {
+                        if (!folder.getCanonicalFile().equals(folder)) throw new java.io.IOException();
+                        File[] entries = folder.listFiles();
+                        if (entries != null) for (File entry : entries) {
+                            if (entry.isFile() && entry.getName().matches("[0-9a-f]{32}[.]jpg")
+                                    && entry.getCanonicalFile().equals(entry) && entry.delete()) count++;
+                        }
+                        toast("已清理 " + count + " 张旧封面");
+                    } catch (Exception error) { toast("无法清理旧封面缓存"); }
+                }, "music-clean-art").start()).show();
+    }
+
+    private static void startLocalTreePicker() {
+        if (sActivity == null) { toast("当前没有可用的 Activity"); return; }
+        try {
+            final android.app.FragmentManager fm = sActivity.getFragmentManager();
+            final android.app.Fragment old = fm.findFragmentByTag("dsh_local_tree_pick");
+            if (old != null) fm.beginTransaction().remove(old).commitAllowingStateLoss();
+            fm.beginTransaction().add(new LocalTreePickerFragment(), "dsh_local_tree_pick")
+                    .commitAllowingStateLoss();
+        } catch (Throwable t) { toast("无法打开目录选择器: " + t); }
+    }
+
+    public static final class LocalTreePickerFragment extends android.app.Fragment {
+        @Override public void onCreate(android.os.Bundle b) {
+            super.onCreate(b);
+            if (b != null) return;
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                startActivityForResult(i, REQ_LOCAL_TREE);
+            } catch (Throwable t) { toast("无法打开目录选择器: " + t); dismissSelf(); }
+        }
+        @Override public void onActivityResult(int requestCode, int resultCode, Intent data) {
+            super.onActivityResult(requestCode, resultCode, data);
+            Backend.onActivityResult(requestCode, resultCode, data);
+            dismissSelf();
+        }
+        private void dismissSelf() {
+            try { if (getFragmentManager() != null) getFragmentManager().beginTransaction()
+                    .remove(this).commitAllowingStateLoss(); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQ_LOCAL_TREE || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            Uri uri = data.getData();
+            String picked = uri.toString();
+            sActivity.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (!sLocalFolders.contains(picked)) sLocalFolders.add(picked);
+            sLocalViewFolder = picked;
+            saveUiConfig();
+            if (sSource == 3) scanLocal();
+            toast("本地目录已切换");
+        } catch (Throwable t) { toast("保存本地目录失败: " + t); }
     }
     private static boolean audio(String n) {
-        n = n.toLowerCase();
+        n = n.toLowerCase(Locale.US);
         return n.endsWith(".mp3") || n.endsWith(".flac") || n.endsWith(".m4a")
-                || n.endsWith(".aac") || n.endsWith(".ogg") || n.endsWith(".opus") || n.endsWith(".wav");
+                || n.endsWith(".aac") || n.endsWith(".ogg") || n.endsWith(".opus")
+                || n.endsWith(".wav") || n.endsWith(".mp4") || n.endsWith(".3gp");
     }
 
     /** 某行音源缩写：token x<src>:id 优先，否则用列表默认源。 */
@@ -1673,6 +1788,7 @@ public final class Backend {
     }
 
     private static void pushList() {
+        refreshFavSetAsync(sQueueView ? sQueueSource : sSource);
         ArrayList<String> t = sQueueView ? T : DT;
         ArrayList<String> a = sQueueView ? A : DA;
         ArrayList<String> b = sQueueView ? B : DB;
@@ -1682,7 +1798,7 @@ public final class Backend {
         final String[] statuses = new String[t.size()];
         for (int i = 0; i < srcCodes.length; i++) {
             final String tok = i < ps.size() ? ps.get(i) : "";
-            srcCodes[i] = rowSourceCode(tok, fallback);
+            srcCodes[i] = tok.startsWith("folder:") ? "DIR" : rowSourceCode(tok, fallback);
             statuses[i] = rowStatus(tok, fallback);
         }
         UiShell.setTrackList(t.toArray(new String[0]), a.toArray(new String[0]), b.toArray(new String[0]));
@@ -1697,7 +1813,7 @@ public final class Backend {
                 final int ts = fid.charAt(1) - '0';
                 if (ts >= 0 && ts <= 4) { fsrc = ts; fid = fid.substring(3); }
             }
-            favs.append(sFavIds.contains(fsrc + ":" + fid) ? '1' : '0');
+            favs.append(sFavIds.contains(favKey(fsrc, fid)) ? '1' : '0');
         }
         UiShell.setRowFavs(favs.toString());
     }
@@ -1725,8 +1841,9 @@ public final class Backend {
     private static void playIndex(int idx) {
         if (idx < 0 || idx >= P.size()) return;
         final String token = P.get(idx);
+        if (token == null || token.startsWith("folder:") || token.startsWith("x3:folder:")) return;
         // 命名队列的条目编码为 x<src>:<原始 id>；按条目自己的源取流。
-        if (token != null && token.length() > 3 && token.charAt(0) == 'x'
+        if (token.length() > 3 && token.charAt(0) == 'x'
                 && token.charAt(2) == ':') {
             final int src = token.charAt(1) - '0';
             if (src == 3) {
@@ -1774,7 +1891,8 @@ public final class Backend {
             final MediaPlayer mp = new MediaPlayer();
             sPlayer = mp;
             mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
-            mp.setDataSource(path);
+            if (path.startsWith("content://")) mp.setDataSource(sActivity, Uri.parse(path));
+            else mp.setDataSource(path);
             mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override public void onPrepared(MediaPlayer p) {
                     sPrepared = true;
@@ -1795,6 +1913,7 @@ public final class Backend {
                 @Override public boolean onError(MediaPlayer p, int what, int extra) {
                     sPlaying = false;
                     sPrepared = false;
+                    ModData.log("play", "src=" + sPlaySrc + " what=" + what + " extra=" + extra);
                     toast("播放失败: " + what + "/" + extra);
                     applyState();
                     return true;
@@ -1821,11 +1940,10 @@ public final class Backend {
                 loc = loc.substring(3);
             }
         }
-        if (loc == null || loc.isEmpty()) return null;
+        if (loc == null || loc.isEmpty() || loc.startsWith("folder:")) return null;
         final String qst = rowStatus(idx < DP.size() ? DP.get(idx) : "", src);
         String qcv = sCoverUrls.get(src + "|" + loc);
         if (qcv == null) qcv = "";
-        if (src == 3) qcv = localCoverFile(loc);
         return new QTrack(DT.get(idx), idx < DA.size() ? DA.get(idx) : "",
                 idx < DB.size() ? DB.get(idx) : "", loc, src, qst, qcv);
     }
@@ -1838,7 +1956,7 @@ public final class Backend {
     }
 
     private static boolean queueTrackNeedsResolve(QTrack t) {
-        if (t == null) return false;
+        if (t == null || t.src == 3) return false;
         if (t.resolved) return false;
         if (t.title.isEmpty() || t.cover.isEmpty()) return true;
         return t.title.contains(" - ");
@@ -1846,9 +1964,7 @@ public final class Backend {
 
     private static void resolveQueueTrack(QTrack t) {
         if (t == null) return;
-        if (t.cover.isEmpty() && t.src == 3) {
-            t.cover = localCoverFile(t.locator);
-        } else if (t.src == 0 || t.src == 1) {
+        if (t.src == 0 || t.src == 1) {
             try {
                 JSONObject info = new JSONObject(http("GET",
                         "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash="
@@ -1944,19 +2060,19 @@ public final class Backend {
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception error) { favLog("neFavListId error=" + error.getClass().getSimpleName()); }
         return "";
     }
 
-    private static boolean neIsFav(String id) {
-        final String fav = neFavListId();
-        if (fav.isEmpty() || id == null || id.isEmpty()) return false;
+    private static Boolean neIsFav(String id, String target) {
+        final String fav = target.isEmpty() ? neFavListId() : target;
+        if (fav.isEmpty() || id == null || id.isEmpty()) return null;
         try {
             final JSONObject j = new JSONObject(http("GET",
                     "https://music.163.com/api/v6/playlist/detail?id=" + fav + "&n=1000&s=0",
                     neH(), null));
             final JSONObject pl = j.optJSONObject("playlist");
-            if (pl == null) return false;
+            if (pl == null) return null;
             final JSONArray ids = pl.optJSONArray("trackIds");
             if (ids != null) {
                 for (int i = 0; i < ids.length(); i++) {
@@ -1971,25 +2087,28 @@ public final class Backend {
                     if (o != null && id.equals(String.valueOf(o.optLong("id")))) return true;
                 }
             }
-        } catch (Throwable ignored) {}
-        return false;
+            if (ids != null || tr != null) return false;
+        } catch (Exception error) { favLog("ne query error=" + error.getClass().getSimpleName()); }
+        return null;
     }
 
-    private static boolean neSetFav(String id, boolean like) {
+    private static boolean neSetFav(String id, boolean like, String target) {
         // /api/radio/like 会触发网络环境风控（-460），改用已验证的
         // 我喜欢歌单 manipulate/tracks（add/del，带 CSRF）。
         try {
-            final String pid = neFavListId();
-            if (pid.isEmpty()) return false;
-            final String csrf = ckGet(sNECookie, "__csrf");
+            final String pid = target.isEmpty() ? neFavListId() : target;
+            if (pid.isEmpty() || "0".equals(pid)) { favLog("netease target missing"); return false; }
+            final String csrf = AccountData.cookieValue(accounts.netease, "__csrf");
             final String body = "op=" + (like ? "add" : "del") + "&pid=" + pid
                     + "&trackIds=" + java.net.URLEncoder.encode("[" + id + "]", "UTF-8")
                     + "&csrf_token=" + java.net.URLEncoder.encode(csrf, "UTF-8");
             final JSONObject j = new JSONObject(http("POST",
                     "https://music.163.com/api/playlist/manipulate/tracks",
                     neH() + "\\nContent-Type: application/x-www-form-urlencoded", body));
-            return j.optInt("code", -1) == 200;
-        } catch (Throwable ignored) {}
+            int status = j.optInt("code", -1);
+            favLog("netease code=" + status);
+            return status == 200;
+        } catch (Exception error) { favLog("neSetFav error=" + error.getClass().getSimpleName()); }
         return false;
     }
 
@@ -2025,7 +2144,7 @@ public final class Backend {
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Exception error) { favLog("kgFavListId error=" + error.getClass().getSimpleName()); }
         return "";
     }
 
@@ -2039,22 +2158,39 @@ public final class Backend {
             p.put("token", token);
             p.put("userid", uid);
             p.put("plat", "1");
-            final JSONObject body = new JSONObject();
-            body.put("listid", parseInt(listId));
-            body.put("userid", parseInt(uid));
-            body.put("type", 0);
-            body.put("page", 1);
-            body.put("pagesize", 300);
-            body.put("area_code", 1);
-            body.put("allplatform", 1);
-            body.put("show_cover", 1);
-            body.put("token", token);
-            final JSONObject j = new JSONObject(kgRequest(src, "POST",
-                    "/v4/get_list_all_file_v3", p, body.toString(),
-                    "cloudlist.service.kugou.com"));
-            final JSONObject data = j.optJSONObject("data");
-            return firstArray(data, "info", "songs", "list");
-        } catch (Throwable ignored) {}
+            // 6.5.23：以前 parseInt(listId) 把 "collection_3_..." 变成 0（读的不是我喜欢的歌单），
+            // 且只拉第 1 页 300 首 → 超出的行爱心永远不亮。现在字符串 id + 翻页（最多 5 页）。
+            JSONArray all = null;
+            for (int page = 1; page <= 5; page++) {
+                final JSONObject body = new JSONObject();
+                body.put("listid", listId);
+                body.put("userid", parseLong(uid));
+                body.put("type", 0);
+                body.put("page", page);
+                body.put("pagesize", 300);
+                body.put("area_code", 1);
+                body.put("allplatform", 1);
+                body.put("show_cover", 1);
+                body.put("token", token);
+                p.remove("signature");
+                final JSONObject j = new JSONObject(kgRequest(src, "POST",
+                        "/v4/get_list_all_file_v3", p, body.toString(),
+                        "cloudlist.service.kugou.com"));
+                final JSONObject data = j.optJSONObject("data");
+                final JSONArray arr = firstArray(data, "info", "songs", "list");
+                if (arr == null) return null;
+                if (arr.length() == 0) return all == null ? arr : all;
+                if (all == null) all = arr;
+                else {
+                    for (int i = 0; i < arr.length(); i++) {
+                        final Object o = arr.opt(i);
+                        if (o != null) all.put(o);
+                    }
+                }
+                if (arr.length() < 300) break;
+            }
+            return all;
+        } catch (Exception error) { favLog("kgFavTracks error=" + error.getClass().getSimpleName()); }
         return null;
     }
 
@@ -2065,7 +2201,7 @@ public final class Backend {
             for (int i = 0; i < list.length(); i++) {
                 final JSONObject s = list.optJSONObject(i);
                 if (s == null) continue;
-                final String h = val(s, "hash").toLowerCase();
+                final String h = favHash(s);
                 if (h.equalsIgnoreCase(hash)) {
                     String fid = val(s, "fileid");
                     if (fid.isEmpty()) fid = val(s, "file_id");
@@ -2076,10 +2212,10 @@ public final class Backend {
         return "";
     }
 
-    private static boolean kgSetFav(int src, String hash, boolean like) {
+    private static boolean kgSetFav(int src, String hash, boolean like, String target) {
         try {
-            final String listId = kgFavListId(src);
-            if (listId.isEmpty() || hash == null || hash.isEmpty()) return false;
+            final String listId = target.isEmpty() ? kgFavListId(src) : target;
+            if (listId.isEmpty() || hash == null || hash.isEmpty()) { favLog("kugou list or track missing"); return false; }
             final String token = kgTokenFor(src);
             final String uid = kgUidFor(src);
             final TreeMap<String, String> p = kgParams(src == 0 ? 3116 : 1005,
@@ -2117,7 +2253,7 @@ public final class Backend {
                 final JSONArray data = new JSONArray();
                 data.put(item);
                 final JSONObject body = new JSONObject();
-                body.put("userid", parseInt(uid));
+                body.put("userid", parseLong(uid));
                 body.put("token", token);
                 body.put("listid", listId);
                 body.put("list_ver", 0);
@@ -2136,11 +2272,11 @@ public final class Backend {
                 final String fileId = kgFavFileId(src, listId, hash);
                 if (fileId.isEmpty()) return false;
                 final JSONObject item = new JSONObject();
-                item.put("fileid", parseInt(fileId));
+                item.put("fileid", parseLong(fileId));
                 final JSONArray data = new JSONArray();
                 data.put(item);
                 final JSONObject body = new JSONObject();
-                body.put("userid", parseInt(uid));
+                body.put("userid", parseLong(uid));
                 body.put("token", token);
                 body.put("listid", listId);
                 body.put("list_ver", 0);
@@ -2155,21 +2291,22 @@ public final class Backend {
                     if (d != null) st = d.optInt("status", st);
                 }
             }
+            favLog("kugou status=" + st);
             return st == 1;
-        } catch (Throwable ignored) {}
+        } catch (Exception error) { favLog("kgSetFav error=" + error.getClass().getSimpleName()); }
         return false;
     }
 
-    private static boolean kgIsFav(int src, String hash) {
-        if (hash == null || hash.isEmpty()) return false;
-        final String listId = kgFavListId(src);
-        if (listId.isEmpty()) return false;
+    private static Boolean kgIsFav(int src, String hash, String target) {
+        if (hash == null || hash.isEmpty()) return null;
+        final String listId = target.isEmpty() ? kgFavListId(src) : target;
+        if (listId.isEmpty()) return null;
         final JSONArray list = kgFavTracks(src, listId);
-        if (list == null) return false;
+        if (list == null) return null;
         for (int i = 0; i < list.length(); i++) {
             final JSONObject s = list.optJSONObject(i);
             if (s == null) continue;
-            final String h = val(s, "hash");
+            final String h = favHash(s);
             if (h.equalsIgnoreCase(hash)) return true;
         }
         return false;
@@ -2177,28 +2314,14 @@ public final class Backend {
 
     private static final int[] QQ_SIGN_SCRAMBLE = {89, 39, 179, 150, 218, 82, 58, 252, 177, 52,
             186, 123, 120, 64, 242, 133, 143, 161, 121, 179};
-    private static final int[] QQ_SIGN_P1 = {6, 7, 2, 3, 12, 13, 34, 35};
-    private static final int[] QQ_SIGN_P2 = {32, 33, 24, 25, 16, 17, 10, 11};
+    private static final int[] QQ_SIGN_P1 = {23, 14, 6, 36, 16, 7, 19};
+    private static final int[] QQ_SIGN_P2 = {16, 1, 32, 12, 19, 27, 8, 5};
     private static final byte[] QQ_AG_REQ_KEY = {(byte) 0xbd, 0x30, 0x5f, 0x10, (byte) 0xd0,
             (byte) 0xff, 0x74, (byte) 0xb6, (byte) 0xef, 0x54, (byte) 0xda, (byte) 0xb8,
             0x35, (byte) 0xb5, (byte) 0xe1, (byte) 0xcf};
     private static final byte[] QQ_AG_RESP_KEY = {0x7a, 0x3f, (byte) 0x8c, 0x1d, 0x5e,
             (byte) 0x9b, 0x2f, 0x0a, 0x6c, 0x4d, 0x7e, (byte) 0x8b, 0x1f, 0x3a,
             0x5c, (byte) 0x9d, 0x0e, 0x2b, 0x6f, 0x4a, (byte) 0x81};
-
-    private static String qqKey() {
-        String k = ckGet(sQQCookie, "qqmusic_key");
-        if (k.isEmpty()) k = ckGet(sQQCookie, "qm_keyst");
-        if (k.isEmpty()) k = ckGet(sQQCookie, "music_key");
-        return k;
-    }
-
-    private static long qqGtk() {
-        long h = 5381;
-        final String s = qqKey();
-        for (int i = 0; i < s.length(); i++) h = (h * 33 + s.charAt(i)) & 0xFFFFFFFFL;
-        return h & 0x7FFFFFFFL;
-    }
 
     private static String qqSign(String payload) {
         try {
@@ -2243,37 +2366,23 @@ public final class Backend {
         }
     }
 
-    private static int qqSongId(String mid) {
-        try {
-            final JSONObject j = new JSONObject(http("GET",
-                    "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=" + mid
-                            + "&format=json&platform=yqq&inCharset=utf8&outCharset=utf-8",
-                    qqH(), null));
-            final JSONArray d = j.optJSONArray("data");
-            if (d != null && d.length() > 0) {
-                final JSONObject o = d.optJSONObject(0);
-                if (o != null) return (int) o.optLong("id", 0);
-            }
-        } catch (Throwable ignored) {}
-        return 0;
+    private static JSONObject qqSongInfo(String mid) throws Exception {
+        JSONObject response = new JSONObject(http("GET",
+                "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=" + java.net.URLEncoder.encode(mid, "UTF-8")
+                        + "&format=json&platform=yqq&inCharset=utf8&outCharset=utf-8", qqH(), null));
+        JSONArray songs = response.optJSONArray("data");
+        JSONObject song = songs == null ? null : songs.optJSONObject(0);
+        if (song == null) return null;
+        String resolved = song.optString("mid", song.optString("songmid", ""));
+        if (!resolved.isEmpty() && !resolved.equals(mid)) return null;
+        long id = song.optLong("id", song.optLong("songid", 0));
+        if (id <= 0) return null;
+        return new JSONObject().put("songType", song.optInt("type", song.optInt("songtype", 0))).put("songId", id);
     }
 
-    private static boolean qqIsFav(String mid) {
+    private static Boolean qqIsFav(String mid) {
         try {
-            final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
-            final long gtk = qqGtk();
-            final JSONObject comm = new JSONObject();
-            comm.put("cv", 4747474);
-            comm.put("ct", 24);
-            comm.put("format", "json");
-            comm.put("inCharset", "utf-8");
-            comm.put("outCharset", "utf-8");
-            comm.put("notice", 0);
-            comm.put("platform", "yqq.json");
-            comm.put("needNewCode", 1);
-            comm.put("uin", uin.isEmpty() ? "0" : uin);
-            comm.put("g_tk_new_20200303", gtk);
-            comm.put("g_tk", gtk);
+            final JSONObject comm = qqAuthComm();
             final JSONObject param = new JSONObject();
             final JSONArray mids = new JSONArray();
             mids.put(mid);
@@ -2292,36 +2401,68 @@ public final class Backend {
             final JSONObject r1 = resp.optJSONObject("req_1");
             final JSONObject data = r1 == null ? null : r1.optJSONObject("data");
             final JSONObject fan = data == null ? null : data.optJSONObject("m_fan");
-            return fan != null && fan.optBoolean(mid, false);
-        } catch (Throwable t) {
-            return false;
+            if (resp.optInt("code", -1) == 0 && r1 != null && r1.optInt("code", -1) == 0 && fan != null && fan.has(mid)) {
+                return fan.optBoolean(mid, false) || fan.optInt(mid, 0) == 1;
+            }
+        } catch (Exception error) {
+            favLog("qq query error=" + error.getClass().getSimpleName());
+        }
+        HashSet<String> songs = qqFavSongs();
+        if (songs == null || (songs.size() >= 1000 && !songs.contains(mid))) return null;
+        return songs.contains(mid);
+    }
+
+    /** 兜底：IsSongFanByMid 拿不到结果时，查「我喜欢」(dirid 201) 歌单里有没有这首。 */
+    private static HashSet<String> qqFavSongs() {
+        try {
+            final JSONObject comm = qqAuthComm();
+            final JSONObject param = new JSONObject();
+            param.put("disstid", 0);
+            param.put("dirid", 201);
+            param.put("tag", true);
+            param.put("song_begin", 0);
+            param.put("song_num", 1000);
+            param.put("userinfo", true);
+            param.put("orderlist", true);
+            final JSONObject req0 = new JSONObject();
+            req0.put("module", "music.srfDissInfo.DissInfo");
+            req0.put("method", "CgiGetDiss");
+            req0.put("param", param);
+            final JSONObject root = new JSONObject();
+            root.put("comm", comm);
+            root.put("req_0", req0);
+            final JSONObject resp = new JSONObject(http("POST",
+                    "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                    qqH() + "\nContent-Type: application/json;charset=utf-8",
+                    root.toString()));
+            final JSONObject r0 = resp.optJSONObject("req_0");
+            final JSONObject d0 = r0 == null ? null : r0.optJSONObject("data");
+            final JSONArray list = d0 == null ? null : d0.optJSONArray("songlist");
+            if (list == null || resp.optInt("code", -1) != 0 || r0.optInt("code", -1) != 0) return null;
+            HashSet<String> songs = new HashSet<>();
+            for (int index = 0; index < list.length(); index++) {
+                JSONObject song = list.optJSONObject(index);
+                if (song == null) continue;
+                String mid = val(song, "mid");
+                if (mid.isEmpty()) mid = val(song, "songmid");
+                if (!mid.isEmpty()) songs.add(mid);
+            }
+            return songs;
+        } catch (Exception error) {
+            favLog("qq list error=" + error.getClass().getSimpleName());
+            return null;
         }
     }
 
     private static boolean qqSetFav(String mid, boolean like) {
         try {
-            final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
-            if (uin.isEmpty() || qqKey().isEmpty()) return false;
-            final int sid = qqSongId(mid);
-            if (sid <= 0) return false;
-            final long gtk = qqGtk();
-            final JSONObject comm = new JSONObject();
-            comm.put("cv", 4747474);
-            comm.put("ct", 24);
-            comm.put("format", "json");
-            comm.put("inCharset", "utf-8");
-            comm.put("outCharset", "utf-8");
-            comm.put("notice", 0);
-            comm.put("platform", "yqq.json");
-            comm.put("needNewCode", 1);
-            comm.put("uin", uin);
-            comm.put("qq", uin);
-            comm.put("authst", qqKey());
-            comm.put("g_tk_new_20200303", gtk);
-            comm.put("g_tk", gtk);
-            final JSONObject info = new JSONObject();
-            info.put("songType", 0);
-            info.put("songId", sid);
+            final String cookie = accounts.qq.cookie;
+            final MusicSession session = new MusicSession(cookie);
+            if (!session.valid()) { qqNeedsLogin = true; return false; }
+            final JSONObject info = qqSongInfo(mid);
+            if (info == null || !cookie.equals(accounts.qq.cookie)) { favLog("qq song or session changed"); return false; }
+            final JSONObject comm = qqAuthComm();
+            comm.put("qq", session.uin);
             final JSONArray arr = new JSONArray();
             arr.put(info);
             final JSONObject param = new JSONObject();
@@ -2342,7 +2483,7 @@ public final class Backend {
             final String hdr = "Accept: application/octet-stream\\nContent-Type: text/plain"
                     + "\\nOrigin: https://y.qq.com\\nReferer: https://y.qq.com/"
                     + "\\nUser-Agent: " + ua()
-                    + (sQQCookie.isEmpty() ? "" : "\\nCookie: " + sQQCookie);
+                    + "\\nCookie: " + cookie;
             final byte[] raw = httpBytes("POST", url, hdr, body);
             final byte[] out = new byte[raw.length];
             for (int i = 0; i < raw.length; i++) {
@@ -2351,86 +2492,222 @@ public final class Backend {
             final JSONObject resp = new JSONObject(new String(out, "UTF-8"));
             final JSONObject r1 = resp.optJSONObject("req_0");
             final int code = r1 == null ? -1 : r1.optInt("code", -1);
-            int ret = 0;
-            final JSONObject r1data = r1 == null ? null : r1.optJSONObject("data");
-            if (r1data != null && r1data.has("retCode")) ret = r1data.optInt("retCode", 0);
-            return code == 0 && ret == 0;
-        } catch (Throwable t) {
+            final int outer = resp.optInt("code", -1);
+            final JSONObject detail = r1 == null ? null : r1.optJSONObject("data");
+            final int ret = detail == null ? -1 : detail.optInt("retCode", -1);
+            if (!cookie.equals(accounts.qq.cookie)) return false;
+            qqNeedsLogin = MusicSession.authError(outer) || MusicSession.authError(code) || MusicSession.authError(ret);
+            favLog("qq outer=" + outer + " code=" + code + " ret=" + ret + " auth=" + qqNeedsLogin);
+            return MusicSession.accepted(outer, code, ret);
+        } catch (Exception error) {
+            favLog("qqSetFav error=" + error.getClass().getSimpleName());
             return false;
         }
     }
 
-    private static void queryFavAsync(final int src, final String id) {
-        if (id == null || id.isEmpty()) return;
-        new Thread(new Runnable() {
-            @Override public void run() {
-                boolean fav = false;
-                try {
-                    if (src == 2) fav = neIsFav(id);
-                    else if (src == 0 || src == 1) fav = kgIsFav(src, id);
-                    else if (src == 4) fav = qqIsFav(id);
-                } catch (Throwable ignored) {}
-                final boolean f = fav;
-                sMain.post(new Runnable() { @Override public void run() {
-                    final String k = src + ":" + id;
-                    if (f) sFavIds.add(k); else sFavIds.remove(k);
-                    if (id.equals(sPlayId)) UiShell.setFavorited(f);
-                }});
-            }
+    private static final int[] favGeneration = new int[5];
+    private static final HashMap<String,Long> sFavLocalAt = new HashMap<>();
+    private static final HashSet<Integer> favWriting = new HashSet<>();
+
+    private static void favLog(String message) { ModData.log("fav", message); }
+
+    private static String favHash(JSONObject song) {
+        String hash = val(song, "filehash");
+        if (hash.isEmpty()) hash = val(song, "hash");
+        return hash.isEmpty() ? val(song, "file_hash") : hash;
+    }
+
+    private static String favKey(int src, String id) {
+        return src + ":" + (src == 0 || src == 1 ? id.toLowerCase(Locale.ROOT) : id);
+    }
+
+    private static void resetFav(int src) {
+        favGeneration[src]++;
+        sFavSetAt.remove(src);
+        sFavIds.removeIf(key -> key.startsWith(src + ":"));
+        sFavLocalAt.keySet().removeIf(key -> key.startsWith(src + ":"));
+        sFavQueriedKey = "";
+        if (sPlaySrc == src) UiShell.setFavorited(false);
+    }
+
+    private static void setFavTarget(int src, String id, String label) {
+        sFavTarget.put(String.valueOf(src), id);
+        sFavTargetName.put(String.valueOf(src), label);
+        resetFav(src);
+        saveUiConfig();
+        if (src == sSource) UiShell.setFavPosLabel(label);
+    }
+
+    private static void pickFavTarget(final int src) {
+        if (src == 3 || src == 4 || !loggedIn(src)) { toast("请先登录可选歌单的音源"); return; }
+        final int generation = favGeneration[src];
+        new Thread(() -> {
+            ArrayList<String> names = new ArrayList<>(), ids = new ArrayList<>();
+            names.add("我喜欢"); ids.add("");
+            try {
+                for (String[] row : src == 2 ? nePlaylists(true) : kgPlaylists(src)) {
+                    if (!row[1].isEmpty() && !ids.contains(row[1])) { names.add(row[0]); ids.add(row[1]); }
+                }
+            } catch (Exception error) { favLog("target src=" + src + " error=" + error.getClass().getSimpleName()); }
+            sMain.post(() -> {
+                if (src != sSource || generation != favGeneration[src] || sActivity == null) return;
+                new android.app.AlertDialog.Builder(sActivity).setTitle("收藏位置")
+                    .setSingleChoiceItems(names.toArray(new String[0]), ids.indexOf(favTarget(src)), (dialog, index) -> {
+                        dialog.dismiss();
+                        if (src != sSource || generation != favGeneration[src] || favWriting.contains(src)) return;
+                        setFavTarget(src, ids.get(index), names.get(index));
+                        pushList();
+                        favQueryIfChanged();
+                    }).show();
+            });
         }).start();
     }
 
-    private static void toggleFavAsync(final int src, final String id, final String title) {
-        if (id == null || id.isEmpty()) { toast("这首歌没有 id，收藏不了"); return; }
-        if (!loggedIn(src)) { toast("请先登录音源账号"); return; }
-        new Thread(new Runnable() {
-            @Override public void run() {
-                boolean ok = false;
-                boolean nowFav = false;
-                try {
-                    if (src == 2) {
-                        final boolean cur = neIsFav(id);
-                        ok = neSetFav(id, !cur);
-                        nowFav = !cur;
-                    } else if (src == 0 || src == 1) {
-                        final boolean cur = kgIsFav(src, id);
-                        ok = kgSetFav(src, id, !cur);
-                        nowFav = !cur;
-                    } else if (src == 4) {
-                        final boolean cur = qqIsFav(id);
-                        ok = qqSetFav(id, !cur);
-                        nowFav = !cur;
+    private static boolean recentFav(String key) {
+        Long time = sFavLocalAt.get(key);
+        return time != null && SystemClock.uptimeMillis() - time < 120000L;
+    }
+
+    private static void refreshFavSetAsync(final int src) {
+        if (src < 0 || src > 4 || !loggedIn(src)) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - sFavSetAt.getOrDefault(src, -30000L) < 30000L) return;
+        sFavSetAt.put(src, now);
+        final int generation = favGeneration[src];
+        final String target = favTarget(src);
+        new Thread(() -> {
+            final HashSet<String> set = new HashSet<>();
+            try {
+                if (src == 2) {
+                    String playlist = target.isEmpty() ? neFavListId() : target;
+                    if (playlist.isEmpty()) return;
+                    JSONObject response = new JSONObject(http("GET",
+                            "https://music.163.com/api/v6/playlist/detail?id=" + playlist + "&n=1000&s=0", neH(), null));
+                    JSONObject detail = response.optJSONObject("playlist");
+                    JSONArray ids = detail == null ? null : detail.optJSONArray("trackIds");
+                    if (ids == null) return;
+                    for (int index = 0; index < ids.length(); index++) {
+                        JSONObject song = ids.optJSONObject(index);
+                        if (song != null) set.add(String.valueOf(song.optLong("id")));
                     }
-                } catch (Throwable ignored) {}
-                final boolean fok = ok;
-                final boolean ffav = nowFav;
-                sMain.post(new Runnable() { @Override public void run() {
-                    if (fok) {
-                        final String k = src + ":" + id;
-                        if (ffav) sFavIds.add(k); else sFavIds.remove(k);
-                        if (id.equals(sPlayId)) UiShell.setFavorited(ffav);
-                        pushList();
-                        toast(ffav ? "已收藏" : "已取消收藏");
-                    } else {
-                        final String k = src + ":" + id;
-                        if (id.equals(sPlayId)) UiShell.setFavorited(sFavIds.contains(k));
-                        pushList();
-                        toast("收藏失败");
+                } else if (src == 0 || src == 1) {
+                    String playlist = target.isEmpty() ? kgFavListId(src) : target;
+                    JSONArray songs = kgFavTracks(src, playlist);
+                    if (songs == null) return;
+                    for (int index = 0; index < songs.length(); index++) {
+                        JSONObject song = songs.optJSONObject(index);
+                        if (song == null) continue;
+                        String hash = favHash(song);
+                        if (!hash.isEmpty()) set.add(hash.toLowerCase(Locale.ROOT));
                     }
-                }});
+                } else if (src == 4) {
+                    HashSet<String> songs = qqFavSongs();
+                    if (songs == null) return;
+                    set.addAll(songs);
+                }
+            } catch (Exception error) {
+                favLog("batch src=" + src + " error=" + error.getClass().getSimpleName());
+                return;
             }
+            sMain.post(() -> {
+                if (generation != favGeneration[src]) return;
+                sFavLocalAt.keySet().removeIf(key -> !recentFav(key));
+                sFavIds.removeIf(key -> key.startsWith(src + ":") && !recentFav(key));
+                for (String id : set) {
+                    String key = favKey(src, id);
+                    if (!recentFav(key)) sFavIds.add(key);
+                }
+                favLog("batch src=" + src + " count=" + set.size());
+                syncFavUi();
+            });
+        }).start();
+    }
+
+    private static void syncFavUi() {
+        UiShell.setFavorited(sPlayId != null && sFavIds.contains(favKey(sPlaySrc, sPlayId)));
+        pushList();
+    }
+
+    private static Boolean readFav(int src, String id, String target) {
+        return src == 2 ? neIsFav(id, target) : src == 4 ? qqIsFav(id) : kgIsFav(src, id, target);
+    }
+
+    private static boolean favWrite(int src, String id, boolean like, String target) {
+        return src == 2 ? neSetFav(id, like, target) : src == 4 ? qqSetFav(id, like) : kgSetFav(src, id, like, target);
+    }
+
+    private static void toggleFavAsync(final int src, final String id) {
+        if (importing) { syncFavUi(); toast("正在导入账号"); return; }
+        if (id == null || id.isEmpty() || !loggedIn(src)) {
+            syncFavUi();
+            toast(src == 3 ? "本地歌曲可加入播放队列" : "请先登录音源账号");
+            return;
+        }
+        if (!favWriting.add(src)) { syncFavUi(); toast("正在同步该音源的收藏"); return; }
+        final String key = favKey(src, id), target = favTarget(src);
+        final int generation = favGeneration[src];
+        final boolean recent = recentFav(key), cached = sFavIds.contains(key);
+        new Thread(() -> {
+            Boolean before = recent ? Boolean.valueOf(cached) : readFav(src, id, target);
+            boolean like = !Boolean.TRUE.equals(before);
+            boolean accepted = before != null && favWrite(src, id, like, target);
+            boolean fallback = before != null && !accepted && !target.isEmpty() && like && src != 4
+                    && favWrite(src, id, true, "");
+            boolean confirmed = false;
+            if (accepted || fallback) {
+                for (int attempt = 0; attempt < 2 && !confirmed; attempt++) {
+                    if (attempt > 0) SystemClock.sleep(750);
+                    Boolean after = readFav(src, id, fallback ? "" : target);
+                    confirmed = after != null && after.booleanValue() == like;
+                }
+            }
+            final boolean synced = confirmed;
+            favLog("toggle src=" + src + " before=" + before + " like=" + like + " accepted=" + accepted
+                    + " fallback=" + fallback + " confirmed=" + synced);
+            sMain.post(() -> {
+                favWriting.remove(src);
+                if (generation != favGeneration[src]) return;
+                if (synced) {
+                    if (fallback) setFavTarget(src, "", "我喜欢");
+                    sFavLocalAt.put(key, SystemClock.uptimeMillis());
+                    if (like) sFavIds.add(key); else sFavIds.remove(key);
+                    toast(fallback ? "已改为收藏到我喜欢" : like ? "已同步收藏" : "已同步取消收藏");
+                } else if (src == 4 && qqNeedsLogin) {
+                    accountStatus.reject(4, "收藏授权失效，请重新登录 QQ 音乐");
+                    pushAccounts();
+                    toast("收藏授权失效，请重新登录 QQ 音乐");
+                } else if (accepted || fallback) {
+                    sFavSetAt.remove(src);
+                    sFavLocalAt.remove(key);
+                    sFavQueriedKey = "";
+                    toast("已提交，尚未从账号确认，请稍后刷新");
+                } else toast(before == null ? "暂时无法读取收藏状态，未修改账号" : "收藏失败，请检查登录状态和歌单权限");
+                syncFavUi();
+            });
         }).start();
     }
 
     private static void favQueryIfChanged() {
-        final String key = sPlaySrc + ":" + (sPlayId == null ? "" : sPlayId);
+        final int src = sPlaySrc;
+        final String id = sPlayId == null ? "" : sPlayId;
+        final String key = favKey(src, id);
         if (key.equals(sFavQueriedKey)) return;
         sFavQueriedKey = key;
-        if (sPlaySrc == 3 || sPlayId == null || sPlayId.isEmpty()) {
-            UiShell.setFavorited(false);
-            return;
-        }
-        queryFavAsync(sPlaySrc, sPlayId);
+        final int request = ++sFavSeq;
+        UiShell.setFavorited(sFavIds.contains(key));
+        if (id.isEmpty() || !loggedIn(src)) return;
+        refreshFavSetAsync(src);
+        final String target = favTarget(src);
+        final int generation = favGeneration[src];
+        new Thread(() -> {
+            Boolean liked = readFav(src, id, target);
+            if (liked == null) return;
+            sMain.post(() -> {
+                if (generation != favGeneration[src] || request != sFavSeq || recentFav(key) || favWriting.contains(src)) return;
+                if (liked) sFavIds.add(key); else sFavIds.remove(key);
+                syncFavUi();
+            });
+        }).start();
     }
 
     private static void resolveQueueTracksAsync() {
@@ -2487,7 +2764,7 @@ public final class Backend {
                 if (t.status.length() > 0) sb.append(" · ").append(t.status);
                 songs[i] = sb.toString();
                 srcs[i] = code(t.src);
-                covers[i] = t.cover == null ? "" : t.cover;
+                covers[i] = t.src == 3 ? "local:" + t.locator : t.cover;
             }
         }
         try { UiShell.setQueueData(names, sQueueViewIdx, songs, srcs, covers); } catch (Throwable ignored) {}
@@ -2618,6 +2895,14 @@ public final class Backend {
 
     private static void playDisplay(int idx) {
         if (idx < 0 || idx >= DP.size()) return;
+        if (DP.get(idx).startsWith("folder:")) {
+            String folder = DP.get(idx).substring(7);
+            if (sSource == 3 && sLocalFolders.contains(folder)) {
+                sLocalViewFolder = folder;
+                scanLocal();
+            }
+            return;
+        }
         T.clear(); A.clear(); B.clear(); P.clear();
         T.addAll(DT); A.addAll(DA); B.addAll(DB); P.addAll(DP);
         sQueueSource = sSource;
@@ -2861,7 +3146,7 @@ public final class Backend {
         return a == null ? 0 : a.optLong("id");
     }
 
-    private static String[][] nePlaylists() throws Exception {
+    private static String[][] nePlaylists(boolean ownOnly) throws Exception {
         long uid = 0;
         try { uid = neUid(); } catch (Throwable ignored) {}
         JSONObject j = new JSONObject(http("GET",
@@ -2872,6 +3157,7 @@ public final class Backend {
         for (int i = 0; i < list.length(); i++) {
             JSONObject p = list.optJSONObject(i);
             if (p == null) continue;
+            if (ownOnly && (p.optBoolean("subscribed", false) || p.optInt("subscribed", 0) == 1)) continue;
             String id = String.valueOf(p.optLong("id"));
             String name = val(p, "name");
             if (!id.isEmpty() && !name.isEmpty()) out.add(new String[]{name, id});
@@ -2902,9 +3188,8 @@ public final class Backend {
     }
 
     private static String[][] qqPlaylists() throws Exception {
-        if (sQQCookie.isEmpty()) return new String[0][];
-        String uin = ckGet(sQQCookie, "uin");
-        if (uin.startsWith("o") || uin.startsWith("O")) uin = uin.substring(1);
+        if (accounts.qq.cookie.isEmpty()) return new String[0][];
+        String uin = accounts.qq.uin;
         if (uin.isEmpty()) return new String[0][];
         java.util.ArrayList<String[]> out = new java.util.ArrayList<>();
         java.util.HashSet<String> seen = new java.util.HashSet<>();
@@ -2950,11 +3235,9 @@ public final class Backend {
 
     private static Page qqPlaylistTracks(String id) throws Exception {
         Page p = new Page();
-        if (sQQCookie.isEmpty()) return p;
-        String uin = ckGet(sQQCookie, "uin");
-        if (uin.startsWith("o") || uin.startsWith("O")) uin = uin.substring(1);
-        String key = ckGet(sQQCookie, "qm_keyst");
-        if (key.isEmpty()) key = ckGet(sQQCookie, "qqmusic_key");
+        if (accounts.qq.cookie.isEmpty()) return p;
+        String uin = accounts.qq.uin;
+        String key = accounts.qq.key;
         boolean likes = "201".equals(id) || "0".equals(id);
         boolean num = !id.isEmpty();
         for (int i = 0; i < id.length(); i++) if (!Character.isDigit(id.charAt(i))) num = false;
@@ -2987,11 +3270,6 @@ public final class Backend {
             if (!am.isEmpty()) rememberCover(4, mid, "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + am + ".jpg");
         }
         return p;
-    }
-
-    private static String kgRequest(String method, String path, TreeMap<String, String> p,
-                                    String body, String router) throws Exception {
-        return kgRequest(sSource, method, path, p, body, router);
     }
 
     private static String kgRequest(int src, String method, String path, TreeMap<String, String> p,
@@ -3028,17 +3306,17 @@ public final class Backend {
         return null;
     }
 
-    private static String[][] kgPlaylists() throws Exception {
-        String token = kgToken();
-        String uid = kgUid();
+    private static String[][] kgPlaylists(int src) throws Exception {
+        String token = kgTokenFor(src);
+        String uid = kgUidFor(src);
         if (token.isEmpty()) return new String[0][];
-        TreeMap<String, String> p = kgParams(sSource == 0 ? 3116 : 1005, sSource == 0 ? 11440 : 20489);
+        TreeMap<String, String> p = kgParams(src == 0 ? 3116 : 1005, src == 0 ? 11440 : 20489);
         p.put("token", token);
         p.put("userid", uid);
         p.put("plat", "1");
         String body = "{\"userid\":" + (uid.isEmpty() ? "0" : uid) + ",\"token\":\"" + esc(token)
                 + "\",\"total_ver\":979,\"type\":2,\"page\":1,\"pagesize\":30}";
-        JSONObject j = new JSONObject(kgRequest("POST", "/v7/get_all_list", p, body,
+        JSONObject j = new JSONObject(kgRequest(src, "POST", "/v7/get_all_list", p, body,
                 "cloudlist.service.kugou.com"));
         JSONObject data = j.optJSONObject("data");
         JSONArray list = firstArray(data, "info", "list", "cloud_list");
@@ -3113,8 +3391,12 @@ public final class Backend {
     }
 
     private static void loadPlaylistsAsync(final int src) {
-        boolean ok = (src == 2 && !sNECookie.isEmpty()) || (src == 4 && !sQQCookie.isEmpty())
-                || ((src == 0 || src == 1) && !(src == 0 ? sKGTokenC : sKGTokenK).isEmpty());
+        if (src == 3) {
+            sPlaylists.clear(); sPlaylistIds.clear();
+            UiShell.setPlaylists(new String[0], 0);
+            return;
+        }
+        boolean ok = loggedIn(src);
         if (!ok) {
             sPlaylists.clear(); sPlaylistIds.clear();
             UiShell.setPlaylists(new String[0], 0);
@@ -3124,8 +3406,8 @@ public final class Backend {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    final String[][] pls = src == 2 ? nePlaylists() : src == 4 ? qqPlaylists()
-                            : (src == 0 || src == 1) ? kgPlaylists() : new String[0][];
+                    final String[][] pls = src == 2 ? nePlaylists(false) : src == 4 ? qqPlaylists()
+                            : (src == 0 || src == 1) ? kgPlaylists(src) : new String[0][];
                     sMain.post(new Runnable() {
                         @Override public void run() {
                             if (loadingToken >= 0) endListLoading(loadingToken);
@@ -3223,6 +3505,7 @@ public final class Backend {
             if (other == null || other.t.isEmpty()) return false;
             page = other;
         }
+        if (page.p.isEmpty() || page.p.get(0).startsWith("folder:")) return false;
         T.clear(); A.clear(); B.clear(); P.clear();
         T.addAll(page.t); A.addAll(page.a); B.addAll(page.b); P.addAll(page.p);
         sQueueSource = sSource;
@@ -3406,66 +3689,6 @@ public final class Backend {
         DT.addAll(t2); DA.addAll(a2); DB.addAll(b2); DP.addAll(p2);
     }
 
-    private static byte[] httpBytes(String method, String url, String headers, String body)
-            throws Exception {
-        final java.net.HttpURLConnection c =
-                (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(15000);
-        c.setRequestMethod(method);
-        c.setInstanceFollowRedirects(true);
-        if (headers != null) {
-            // 头串使用字面量 "\n" 分隔（与 http() 一致）；这里必须按字面量切，
-            // 否则 Cookie/Referer 整串被当成 Accept 一个头，QQ 写收藏会因未带登录态失败。
-            for (String line : headers.split("\\\\n")) {
-                final int k = line.indexOf(':');
-                if (k > 0) c.setRequestProperty(line.substring(0, k).trim(), line.substring(k + 1).trim());
-            }
-        }
-        if (body != null && body.length() > 0) {
-            c.setDoOutput(true);
-            final java.io.OutputStream os = c.getOutputStream();
-            os.write(body.getBytes("UTF-8"));
-            os.close();
-        }
-        final int st = c.getResponseCode();
-        final java.io.InputStream in = st >= 400 ? c.getErrorStream() : c.getInputStream();
-        final java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-        if (in != null) {
-            final byte[] buf = new byte[16384];
-            int n;
-            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-            in.close();
-        }
-        c.disconnect();
-        if (st < 200 || st >= 300) throw new Exception("HTTP " + st);
-        return bo.toByteArray();
-    }
-
-    private static byte[] httpBytes(String url, String headers) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(12000);
-        c.setReadTimeout(15000);
-        c.setInstanceFollowRedirects(true);
-        if (headers != null) {
-            for (String line : headers.split("\\\\n")) {
-                int k = line.indexOf(':');
-                if (k > 0) c.setRequestProperty(line.substring(0, k).trim(), line.substring(k + 1).trim());
-            }
-        }
-        int st = c.getResponseCode();
-        InputStream in = st >= 400 ? c.getErrorStream() : c.getInputStream();
-        if (in == null) { c.disconnect(); throw new Exception("HTTP " + st); }
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        byte[] buf = new byte[16384];
-        int n;
-        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
-        in.close();
-        c.disconnect();
-        if (st < 200 || st >= 300) throw new Exception("HTTP " + st);
-        return b.toByteArray();
-    }
-
     private static void rememberCover(int src, String id, String url) {
         if (id == null || id.isEmpty() || url == null || url.isEmpty()) return;
         String u = url.replace("{size}", "300");
@@ -3544,13 +3767,7 @@ public final class Backend {
 
     private static void loadCoverAsync(final int src, final String id) {
         if (src == 3) {
-            final String path = localCoverFile(id);
-            sMain.post(new Runnable() {
-                @Override public void run() {
-                    if (sPlaySrc == src && id.equals(sPlayId))
-                        UiShell.setCover(path);
-                }
-            });
+            UiShell.setCover("local:" + id);
             return;
         }
         final String url = sCoverUrls.get(src + "|" + id);
@@ -3595,43 +3812,7 @@ public final class Backend {
             });
             return;
         }
-        final String referer = src == 4 ? "https://y.qq.com/" : src == 2 ? "https://music.163.com/" : "https://www.kugou.com/";
-        new Thread(new Runnable() {
-            @Override public void run() {
-                String path = "";
-                try {
-                    byte[] data = httpBytes(url, "User-Agent: " + ua() + "\\nReferer: " + referer);
-                    if (data.length > 512) {
-                        File dir = new File(sDataDir, "covers");
-                        if (!dir.isDirectory()) dir.mkdirs();
-                        File out = new File(dir, md5Hex(url) + ".jpg");
-                        FileOutputStream fo = new FileOutputStream(out);
-                        fo.write(data);
-                        fo.close();
-                        path = out.getAbsolutePath();
-                    }
-                } catch (Throwable ignored) {}
-                final String p = path;
-                sMain.post(new Runnable() {
-                    @Override public void run() {
-                        if (sPlaySrc == src && id.equals(sPlayId))
-                            UiShell.setCover(p);
-                    }
-                });
-            }
-        }).start();
-    }
-
-    private static String localCoverFile(String path) {
-        if (path == null || path.isEmpty()) return "";
-        int dot = path.lastIndexOf('.');
-        String base = dot > 0 ? path.substring(0, dot) : path;
-        String[] exts = {".jpg", ".jpeg", ".png", ".webp"};
-        for (String e : exts) {
-            File f = new File(base + e);
-            if (f.isFile() && f.length() > 512) return f.getAbsolutePath();
-        }
-        return "";
+        if (src == sPlaySrc && id.equals(sPlayId)) UiShell.setCover(url);
     }
 
     private static void clearLyrics() {
@@ -3725,33 +3906,11 @@ public final class Backend {
     }
 
     private static void applyLrc(String raw, String transRaw, String romaRaw) {
-        if (raw != null && raw.indexOf("]<") >= 0) { applyEnhanced(raw, transRaw, romaRaw); return; }
+        if (LyricText.enhanced(raw)) { applyEnhanced(raw, transRaw, romaRaw); return; }
         String[] lines = new String[0];
         long[] times = new long[0];
         if (raw != null && !raw.isEmpty()) {
-            TreeMap<Long, String> map = new TreeMap<>();
-            for (String line : raw.split("\\n")) {
-                long t = -1;
-                int pos = 0;
-                while (pos < line.length() && line.charAt(pos) == '[') {
-                    int end = line.indexOf(']', pos);
-                    if (end < 0) break;
-                    String tag = line.substring(pos + 1, end).trim();
-                    int colon = tag.indexOf(':');
-                    if (colon > 0 && colon + 1 < tag.length()
-                            && Character.isDigit(tag.charAt(colon + 1))) {
-                        try {
-                            String[] mm = tag.split(":");
-                            long ms = Long.parseLong(mm[0].trim()) * 60000L;
-                            ms += Math.round(Double.parseDouble(mm[1].trim()) * 1000.0);
-                            t = ms;
-                        } catch (Throwable ignored) {}
-                    }
-                    pos = end + 1;
-                }
-                String text = pos < line.length() ? line.substring(pos).trim() : "";
-                if (t >= 0 && !text.isEmpty()) map.put(t, text);
-            }
+            TreeMap<Long, String> map = LyricText.timed(raw);
             times = new long[map.size()];
             lines = new String[map.size()];
             int i = 0;
@@ -3769,39 +3928,10 @@ public final class Backend {
         applyLyricExtras(transRaw, romaRaw);
     }
 
-    private static TreeMap<Long, String> parseLrcMap(String raw) {
-        final TreeMap<Long, String> map = new TreeMap<>();
-        if (raw == null || raw.isEmpty()) return map;
-        for (String line : raw.split("\\n")) {
-            if (line.startsWith("\ufeff")) line = line.substring(1);
-            long t = -1;
-            int pos = 0;
-            while (pos < line.length() && line.charAt(pos) == '[') {
-                int end = line.indexOf(']', pos);
-                if (end < 0) break;
-                String tag = line.substring(pos + 1, end).trim();
-                int colon = tag.indexOf(':');
-                if (colon > 0 && colon + 1 < tag.length()
-                        && Character.isDigit(tag.charAt(colon + 1))) {
-                    try {
-                        String[] mm = tag.split(":");
-                        long ms = Long.parseLong(mm[0].trim()) * 60000L;
-                        ms += Math.round(Double.parseDouble(mm[1].trim()) * 1000.0);
-                        t = ms;
-                    } catch (Throwable ignored) {}
-                }
-                pos = end + 1;
-            }
-            String text = pos < line.length() ? line.substring(pos).trim() : "";
-            if (t >= 0 && !text.isEmpty()) map.put(t, text);
-        }
-        return map;
-    }
-
     private static String[] alignLyricExtra(String raw, int n) {
         final String[] out = new String[n];
         for (int i = 0; i < n; i++) out[i] = "";
-        final TreeMap<Long, String> map = parseLrcMap(raw);
+        final TreeMap<Long, String> map = LyricText.timed(raw);
         if (map.isEmpty()) return out;
         for (int i = 0; i < n; i++) {
             final long t = sLyrT[i];
@@ -3833,6 +3963,10 @@ public final class Backend {
 
     private static String localLrc(String path) {
         try {
+            String lyrics = readTags(path).lyrics;
+            ModData.log("local", "embedded=" + !lyrics.isEmpty());
+            if (!lyrics.isEmpty()) return lyrics;
+            if (path.startsWith("content://")) return "";
             int dot = path.lastIndexOf('.');
             String lrc = (dot > 0 ? path.substring(0, dot) : path) + ".lrc";
             File f = new File(lrc);
@@ -4029,7 +4163,7 @@ public final class Backend {
                 String trans = "";
                 String roma = "";
                 try {
-                    if (src == 3) raw = localLrc(id);
+                    if (src == 3) raw = LyricText.normalize(localLrc(id));
                     else {
                         LyricData d = lyricFor(src, id, title, artist);
                         raw = d.main; trans = d.trans; roma = d.roma;
@@ -4040,7 +4174,12 @@ public final class Backend {
                 final String ro = roma;
                 sMain.post(new Runnable() {
                     @Override public void run() {
-                        if (sPlaySrc == src && sIndex == index && id.equals(sPlayId)) applyLrc(text, tr, ro);
+                        if (sPlaySrc != src || sIndex != index || !id.equals(sPlayId)) return;
+                        applyLrc(text, tr, ro);
+                        if (src == 3 && sLyrT.length == 0 && !text.isEmpty()) {
+                            String plain = LyricText.plain(text);
+                            if (!plain.isEmpty()) UiShell.setUntimedLyrics(plain.split("\\n"));
+                        }
                     }
                 });
             }
@@ -4115,20 +4254,10 @@ public final class Backend {
         try { World.setWorldPos(pos3d); } catch (Throwable ignored) {}
     }
 
-    private static String md5Hex(String text) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            byte[] d = md.digest(text.getBytes("UTF-8"));
-            StringBuilder b = new StringBuilder();
-            for (byte x : d) b.append(String.format("%02x", x & 0xff));
-            return b.toString();
-        } catch (Throwable t) { return ""; }
-    }
-
     private static TreeMap<String, String> kgParams(int appid, int clientver) {
         TreeMap<String, String> p = new TreeMap<>();
-        p.put("dfid", sKGDev.isEmpty() ? "-" : sKGDev);
-        p.put("mid", sKGMid.isEmpty() ? "-" : sKGMid);
+        p.put("dfid", accounts.get("kg_dev").isEmpty() ? "-" : accounts.get("kg_dev"));
+        p.put("mid", accounts.get("kg_mid").isEmpty() ? "-" : accounts.get("kg_mid"));
         p.put("uuid", "-");
         p.put("appid", String.valueOf(appid));
         p.put("clientver", String.valueOf(clientver));
@@ -4186,7 +4315,8 @@ public final class Backend {
         String token = d == null ? "" : val(d, "token");
         String userid = d == null ? "" : val(d, "userid");
         if (userid.isEmpty() && d != null) userid = val(d, "user_id");
-        return new String[]{String.valueOf(status), token, userid};
+        long deadline = d == null ? 0 : AccountExpiry.epoch(d.optString("token_expires_at", ""));
+        return new String[]{String.valueOf(status), token, userid, String.valueOf(deadline)};
     }
 
     private static void closeLoginOverlay() {
@@ -4199,17 +4329,21 @@ public final class Backend {
         }
     }
 
-    private static void afterAccountLogin(int src) {
-        if (src == sSource) {
-            setSource(sSource);
-        } else {
-            pushAccounts();
-        }
-        refreshAccountsAsync(false);
+    private static void changeAccount(int source, AccountData next) {
+        boolean changed = !sameIdentity(source, next);
+        resetAccount(source, changed);
+        accounts = next;
+        ModData.Editor edit = accountStore.edit(next);
+        if (changed) edit.remove("fav_target_" + source).remove("fav_target_name_" + source);
+        edit.apply();
+        if (source == sSource) setSource(sSource); else pushAccounts();
+        if (next.has(source)) refreshAccountsAsync(false);
     }
 
     private static void startLoginForSource(int src) {
+        if (importing) { toast("正在导入账号"); return; }
         if (sLoginRoot != null || !sLoginProvider.isEmpty()) return;
+        if (favWriting.contains(src)) { toast("请等待收藏同步完成"); return; }
         if (src < 0 || src > 4) return;
         if (src == 3) { toast("本地音乐无需登录"); return; }
         sLoginSrc = src;
@@ -4225,117 +4359,36 @@ public final class Backend {
     }
 
     private static void logoutSource(int src) {
-        if (src < 0 || src > 4 || src == 3) return;
-        try {
-            if (src == 4) {
-                sQQCookie = "";
-                if (sPrefs != null) sPrefs.edit().remove("qq_cookie").apply();
-            } else if (src == 2) {
-                sNECookie = "";
-                if (sPrefs != null) sPrefs.edit().remove("ne_cookie").apply();
-            } else if (src == 0) {
-                sKGTokenC = ""; sKGUseridC = "";
-                if (sPrefs != null) sPrefs.edit().remove("kg_c_token")
-                        .remove("kg_c_userid").apply();
-            } else if (src == 1) {
-                sKGTokenK = ""; sKGUseridK = "";
-                if (sPrefs != null) sPrefs.edit().remove("kg_k_token")
-                        .remove("kg_k_userid").apply();
-            }
-        } catch (Throwable ignored) {}
-        sAccountNick[src] = "";
-        sAccountMsg[src] = "";
-        if (src == sSource) {
-            setSource(sSource);
-        } else {
-            pushAccounts();
-        }
+        if (!AccountData.ONLINE.contains(src)) return;
+        if (importing || favWriting.contains(src)) { toast("请等待同步完成"); return; }
+        changeAccount(src, accounts.login(src, "", "", 0));
         toast("已退出" + name(src));
     }
 
-    private static String fetchQQNickname() throws Exception {
-        final String cookie = sQQCookie;
-        if (cookie.isEmpty()) return "";
-        String uin = ckGet(cookie, "uin").replaceFirst("^[oO]", "");
-        if (uin.isEmpty()) throw new Exception("QQ Cookie 缺少 uin");
-        final String payload = "{\"comm\":{\"uin\":\"" + esc(uin)
-                + "\",\"format\":\"json\",\"ct\":24,\"cv\":0},"
-                + "\"req_0\":{\"module\":\"music.UserInfo.userInfoServer\","
-                + "\"method\":\"GetLoginUserInfo\",\"param\":{}}}";
-        final String raw = http("POST", "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                qqH() + "\\nContent-Type: application/json;charset=utf-8", payload);
-        final JSONObject root = new JSONObject(raw);
-        final JSONObject req = root.optJSONObject("req_0");
-        if (req == null) throw new Exception("QQ 资料解析失败");
-        if (req.optInt("code", -1) != 0) throw new Exception("QQ 登录可能已失效");
-        final JSONObject data = req.optJSONObject("data");
-        final JSONObject info = data == null ? null : data.optJSONObject("info");
-        return info == null ? "" : val(info, "nick");
-    }
-
-    private static String fetchNENickname() throws Exception {
-        if (sNECookie.isEmpty()) return "";
-        final String raw = http("GET", "https://music.163.com/api/nuser/account/get",
-                neH(), null);
-        final JSONObject root = new JSONObject(raw);
-        final JSONObject profile = root.optJSONObject("profile");
-        if (profile == null) throw new Exception("网易云登录可能已失效");
-        return val(profile, "nickname");
-    }
-
-    private static void refreshAccountsAsync(final boolean manual) {
-        if (sAccountRefreshing) {
-            if (manual) toast("正在刷新账号资料");
+    private static void refreshAccountsAsync(boolean manual) {
+        if (sAccountRefreshing || importing) {
+            if (manual) toast("正在更新账号");
             return;
         }
         if (!loggedIn(4) && !loggedIn(2)) {
+            pushAccounts();
             if (manual) toast("已刷新账号状态");
             return;
         }
         sAccountRefreshing = true;
         if (manual) toast("正在刷新账号资料…");
-        final String qqCookie = sQQCookie;
-        final String neCookie = sNECookie;
-        new Thread(new Runnable() {
-            @Override public void run() {
-                boolean failed = false;
-                String qqNick = null, neNick = null, qqErr = null, neErr = null;
-                if (!qqCookie.isEmpty()) {
-                    try { qqNick = fetchQQNickname(); }
-                    catch (Throwable t) { failed = true; qqErr = t.getMessage(); }
-                }
-                if (!neCookie.isEmpty()) {
-                    try { neNick = fetchNENickname(); }
-                    catch (Throwable t) { failed = true; neErr = t.getMessage(); }
-                }
-                final boolean fail = failed;
-                final String fq = qqNick, fn = neNick, eq = qqErr, en = neErr;
-                if (sMain == null) { sAccountRefreshing = false; return; }
-                sMain.post(new Runnable() {
-                    @Override public void run() {
-                        if (!sQQCookie.isEmpty() && sQQCookie.equals(qqCookie)) {
-                            if (fq != null) {
-                                sAccountNick[4] = fq;
-                                sAccountMsg[4] = "";
-                            } else if (eq != null) {
-                                sAccountMsg[4] = "QQ 资料刷新失败";
-                            }
-                        }
-                        if (!sNECookie.isEmpty() && sNECookie.equals(neCookie)) {
-                            if (fn != null) {
-                                sAccountNick[2] = fn;
-                                sAccountMsg[2] = "";
-                            } else if (en != null) {
-                                sAccountMsg[2] = "网易云资料刷新失败";
-                            }
-                        }
-                        sAccountRefreshing = false;
-                        pushAccounts();
-                        if (manual) toast(fail ? "账号资料刷新未完成" : "账号资料已刷新");
-                    }
-                });
-            }
-        }).start();
+        int generation = ++refreshGeneration;
+        AccountData snapshot = accounts;
+        new Thread(() -> {
+            AccountProfiles profiles = AccountProfiles.fetch(snapshot);
+            sMain.post(() -> {
+                if (generation != refreshGeneration || snapshot != accounts) return;
+                sAccountRefreshing = false;
+                accountStatus.update(profiles);
+                pushAccounts();
+                if (manual) toast(profiles.complete() ? "账号资料已刷新" : "部分账号未能确认，请查看各音源状态");
+            });
+        }, "music-account-status").start();
     }
 
     /** 酷狗概念版每日听歌奖励；直接请求官方网关，不需要本地服务库。 */
@@ -4377,9 +4430,9 @@ public final class Backend {
             return;
         }
         if (!loggedIn(0)) {
-            sAccountMsg[0] = "请先登录酷狗概念版";
+            accountStatus.message[0] = "请先登录酷狗概念版";
             pushAccounts();
-            toast(sAccountMsg[0]);
+            toast(accountStatus.message[0]);
             return;
         }
         toast("正在签到…");
@@ -4390,7 +4443,7 @@ public final class Backend {
                 sMain.post(new Runnable() {
                     @Override public void run() {
                         if (!loggedIn(0)) return;
-                        sAccountMsg[0] = result;
+                        accountStatus.message[0] = result;
                         pushAccounts();
                         toast(result);
                     }
@@ -4399,34 +4452,19 @@ public final class Backend {
         }).start();
     }
 
-    private static void finishKugouLogin(int linkAppid, boolean ok, String token, String userid) {
+    private static void finishKugouLogin(int linkAppid, boolean ok, String token, String userid, long expires) {
         closeLoginOverlay();
         final int target = (linkAppid == 3116) ? 0 : 1;
         sLoginProvider = "";
         sLoginSrc = -1;
-        if (ok && token != null && !token.isEmpty()) {
-            if (linkAppid == 3116) {
-                sKGTokenC = token; sKGUseridC = userid;
-            } else {
-                sKGTokenK = token; sKGUseridK = userid;
-            }
-            try {
-                if (sPrefs != null) {
-                    sPrefs.edit()
-                            .putString(linkAppid == 3116 ? "kg_c_token" : "kg_k_token", token)
-                            .putString(linkAppid == 3116 ? "kg_c_userid" : "kg_k_userid", userid)
-                            .apply();
-                }
-            } catch (Throwable ignored) {}
-            sAccountNick[target] = "";
-            sAccountMsg[target] = "";
+        if (ok && token != null && !token.isEmpty() && !userid.isEmpty()) {
             UiShell.setQr(null, 0, "登录成功");
-            afterAccountLogin(target);
+            changeAccount(target, accounts.login(target, token, userid, expires));
             toast("酷狗登录成功");
         } else {
             UiShell.setQr(null, 0, "登录已取消");
         }
-        Log.i("ImmerseLogin", "kugou finish linkAppid=" + linkAppid + " ok=" + ok);
+        ModData.log("login", "kugou finish linkAppid=" + linkAppid + " ok=" + ok);
     }
 
     private static void openKugouLogin(final int appid, final int clientver, final int linkAppid) {
@@ -4434,7 +4472,7 @@ public final class Backend {
         if (!sLoginProvider.isEmpty()) return;
         if (sLoginSrc < 0) sLoginSrc = (linkAppid == 3116) ? 0 : 1;
         sLoginProvider = "kugou";
-        Log.i("ImmerseLogin", "kugou open appid=" + appid + " link=" + linkAppid);
+        ModData.log("login", "kugou open appid=" + appid + " link=" + linkAppid);
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -4459,20 +4497,31 @@ public final class Backend {
         if (sLoginRoot != null) return;
         final FrameLayout root = new FrameLayout(sActivity);
         root.setBackgroundColor(Color.argb(245, 0, 0, 0));
-        final WebView web = new WebView(sActivity);
-        web.setBackgroundColor(Color.WHITE);
-        WebSettings st = web.getSettings();
-        st.setJavaScriptEnabled(true);
-        st.setUserAgentString(ua());
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        android.graphics.Bitmap bitmap;
+        try {
+            byte[] png = Base64.decode(img.substring(img.indexOf(',') + 1), Base64.DEFAULT);
+            bitmap = android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length);
+            if (bitmap == null) throw new IllegalArgumentException();
+        } catch (RuntimeException error) {
+            sLoginProvider = "";
+            sLoginSrc = -1;
+            toast("酷狗二维码解码失败");
+            return;
+        }
+        android.widget.ImageView qr = new android.widget.ImageView(sActivity);
+        qr.setImageBitmap(bitmap);
+        qr.setBackgroundColor(Color.WHITE);
+        qr.setPadding(16, 16, 16, 16);
+        int size = (int) (Math.min(sActivity.getResources().getDisplayMetrics().widthPixels,
+                sActivity.getResources().getDisplayMetrics().heightPixels) * 0.68f);
+        root.addView(qr, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
         TextView close = new TextView(sActivity);
         close.setText("取消");
         close.setTextColor(Color.WHITE);
         close.setBackgroundColor(Color.argb(200, 30, 30, 30));
         close.setPadding(28, 14, 28, 14);
         close.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { finishKugouLogin(linkAppid, false, "", ""); }
+            @Override public void onClick(View v) { finishKugouLogin(linkAppid, false, "", "", 0); }
         });
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -4481,38 +4530,31 @@ public final class Backend {
         root.addView(close, clp);
         View content = sActivity.findViewById(android.R.id.content);
         if (!(content instanceof ViewGroup)) {
-            web.destroy(); sLoginProvider = ""; sLoginSrc = -1; return;
+            sLoginProvider = ""; sLoginSrc = -1; return;
         }
         ((ViewGroup) content).addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sLoginRoot = root;
-        sLoginWeb = web;
-        String src = img.startsWith("data:") ? img : "data:image/png;base64," + img;
-        String html = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
-                + "<body style='margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:center'>"
-                + "<h3 style='margin:24px 0 12px'>酷狗扫码登录</h3>"
-                + "<img src='" + src + "' style='width:min(70vw,340px);height:min(70vw,340px);background:#fff;padding:12px;border-radius:16px'/>"
-                + "<p style='margin-top:18px'>请用酷狗 App 扫码并确认</p></body></html>";
-        web.loadDataWithBaseURL("https://h5.kugou.com/", html, "text/html", "UTF-8", null);
         UiShell.setQr(null, 0, "酷狗扫码登录中…");
         new Thread(new Runnable() {
             @Override public void run() {
                 for (int i = 0; i < 180; i++) {
-                    if (sLoginWeb == null || !"kugou".equals(sLoginProvider)) return;
+                    if (sLoginRoot != root) return;
                     try {
                         final String[] r = kgQrCheck(linkAppid, clientver, key);
                         int status = Integer.parseInt(r[0]);
                         if (status == 4) {
                             sMain.post(new Runnable() {
-                                @Override public void run() { finishKugouLogin(linkAppid, true, r[1], r[2]); }
+                                @Override public void run() { if (sLoginRoot == root) finishKugouLogin(linkAppid, true, r[1], r[2], AccountExpiry.epoch(r[3])); }
                             });
                             return;
                         }
                         if (status == 0) {
                             sMain.post(new Runnable() {
                                 @Override public void run() {
+                                    if (sLoginRoot != root) return;
                                     toast("二维码已过期");
-                                    finishKugouLogin(linkAppid, false, "", "");
+                                    finishKugouLogin(linkAppid, false, "", "", 0);
                                 }
                             });
                             return;
@@ -4521,7 +4563,7 @@ public final class Backend {
                     try { Thread.sleep(1200); } catch (InterruptedException e) { return; }
                 }
                 sMain.post(new Runnable() {
-                    @Override public void run() { finishKugouLogin(linkAppid, false, "", ""); }
+                    @Override public void run() { if (sLoginRoot == root) finishKugouLogin(linkAppid, false, "", "", 0); }
                 });
             }
         }).start();
@@ -4543,19 +4585,13 @@ public final class Backend {
         sLoginProvider = "";
         sLoginDomain = "";
         sLoginExchanging = false;
-        Log.i("ImmerseLogin", "finish " + provider + " ok=" + ok + " len=" + (cookie == null ? 0 : cookie.length()));
+        ModData.log("login", "finish " + provider + " ok=" + ok + " len=" + (cookie == null ? 0 : cookie.length()));
         if (ok && cookie != null && !cookie.isEmpty()) {
-            if ("qq".equals(provider)) sQQCookie = cookie;
-            else if ("netease".equals(provider)) sNECookie = cookie;
-            try {
-                if (sPrefs != null) {
-                    sPrefs.edit().putString("qq".equals(provider) ? "qq_cookie" : "ne_cookie", cookie).apply();
-                }
-            } catch (Throwable ignored) {}
-            sAccountNick[target] = "";
-            sAccountMsg[target] = "";
+            long deadline = WebCookieExpiry.lookup(target, cookie);
+            AccountData next = accounts.login(target, cookie, "", deadline);
+            if (!next.has(target)) { toast("登录信息不完整，请重新登录"); return; }
             UiShell.setQr(null, 0, "登录成功");
-            afterAccountLogin(target);
+            changeAccount(target, next);
             toast("登录成功");
         } else {
             UiShell.setQr(null, 0, "登录已取消");
@@ -4568,16 +4604,18 @@ public final class Backend {
                 : "netease".equals(provider) ? "https://music.163.com" : "";
         if (domain.isEmpty()) { toast("当前源不支持网页登录"); return; }
         if (sLoginSrc < 0) sLoginSrc = "qq".equals(provider) ? 4 : 2;
+        final String previousKey = "qq".equals(provider) ? accounts.qq.key : "";
         sLoginProvider = provider;
         sLoginDomain = domain;
         sLoginExchanging = false;
-        Log.i("ImmerseLogin", "open " + provider + " " + domain);
+        ModData.log("login", "open " + provider + " " + domain);
         final FrameLayout root = new FrameLayout(sActivity);
         root.setBackgroundColor(Color.argb(235, 0, 0, 0));
         final WebView web = new WebView(sActivity);
         web.setBackgroundColor(Color.WHITE);
         WebSettings st = web.getSettings();
         st.setJavaScriptEnabled(true);
+        st.setCacheMode(WebSettings.LOAD_NO_CACHE);
         st.setDomStorageEnabled(true);
         st.setUserAgentString(ua());
         st.setSupportMultipleWindows(false);
@@ -4620,7 +4658,7 @@ public final class Backend {
         web.loadUrl("qq".equals(provider) ? "https://y.qq.com/n/ryqq_v2/profile" : "https://music.163.com/#/login");
         sLoginPoll = new Runnable() {
             @Override public void run() {
-                if (sLoginWeb == null) return;
+                if (sLoginWeb != web) return;
                 StringBuilder all = new StringBuilder();
                 String[] urls = "qq".equals(sLoginProvider)
                         ? new String[]{"https://y.qq.com", "https://qq.com", "https://graph.qq.com", "https://ptlogin2.qq.com"}
@@ -4633,8 +4671,13 @@ public final class Backend {
                     }
                 }
                 String ck = all.toString();
-                boolean ok = "qq".equals(sLoginProvider)
-                        ? (ck.contains("qm_keyst=") || ck.contains("qqmusic_key="))
+                MusicSession candidate = "qq".equals(sLoginProvider) ? new MusicSession(ck) : null;
+                if (candidate != null && !previousKey.isEmpty() && previousKey.equals(candidate.key)) {
+                    sMain.postDelayed(this, 700);
+                    return;
+                }
+                boolean ok = candidate != null
+                        ? candidate.valid()
                         : ck.contains("MUSIC_U=");
                 if (ok) {
                     finishLogin(true, ck);
@@ -4647,8 +4690,9 @@ public final class Backend {
                             final String extra = qqExchange(base);
                             sMain.post(new Runnable() {
                                 @Override public void run() {
+                                    if (sLoginWeb != web) return;
                                     sLoginExchanging = false;
-                                    if (!extra.isEmpty()) {
+                                    if (!extra.isEmpty() && !previousKey.equals(new MusicSession(extra).key)) {
                                         finishLogin(true, base + "; " + extra);
                                     } else if (sMain != null) {
                                         sMain.postDelayed(sLoginPoll, 700);
@@ -4750,7 +4794,7 @@ public final class Backend {
                     playIndex(sIndex);
                 } else if (sPlayer == null && sIndex < 0) {
                     if (sQueueView && !T.isEmpty()) playIndex(0);
-                    else if (!DP.isEmpty()) playDisplay(0);
+                    else if (!DP.isEmpty() && !DP.get(0).startsWith("folder:")) playDisplay(0);
                     else if (!T.isEmpty()) playIndex(0);
                 }
             } else if ("pause".equals(n)) {
@@ -4796,6 +4840,15 @@ public final class Backend {
             else if (n.startsWith("qlist.")) { handleQueueAction(n, v); }
             else if ("queue".equals(n)) { sQueueView = !sQueueView; updateControls(); pushList(); }
             else if ("tab".equals(n)) { showTab(parseInt(v)); }
+            else if ("local.manage".equals(n) && sSource == 3) { manageFolders(); }
+            else if ("subtab".equals(n) && sSource == 3) {
+                switch (parseInt(v)) {
+                    case 0: sLocalViewFolder = ""; scanLocal(); break;
+                    case 1: startLocalTreePicker(); break;
+                    case 2: scanLocal(); break;
+                    case 3: manageFolders(); break;
+                }
+            }
             else if ("subtab".equals(n)) {
                 final String[] tabs = recTabsForSource(sSource);
                 final int idx = parseInt(v);
@@ -4876,6 +4929,10 @@ public final class Backend {
             else if ("account.claim".equals(n)) {
                 claimConceptVip(parseInt(v));
             }
+            else if ("cache.clear".equals(n)) { clearOldArt(); }
+            else if ("account.import".equals(n) || "account.export".equals(n) || "logs.export".equals(n)) {
+                AccountDocuments.open(sActivity, documents, n);
+            }
             else if ("account.refresh".equals(n)) {
                 refreshAccountsAsync(true);
             }
@@ -4884,7 +4941,7 @@ public final class Backend {
                 refreshAccountsAsync(false);
             }
             else if ("favorite.toggle".equals(n)) {
-                toggleFavAsync(sPlaySrc, sPlayId, "");
+                toggleFavAsync(sPlaySrc, sPlayId);
             }
             else if ("favtrack".equals(n)) {
                 final int fi = parseInt(v);
@@ -4898,9 +4955,10 @@ public final class Backend {
                         final int ts = loc.charAt(1) - '0';
                         if (ts >= 0 && ts <= 4) { fsrc = ts; fid = loc.substring(3); }
                     }
-                    toggleFavAsync(fsrc, fid, "");
+                    toggleFavAsync(fsrc, fid);
                 }
             }
+            else if ("favpos.pick".equals(n)) { pickFavTarget(sSource); }
             else if ("playlist.open".equals(n)) { openPlaylistAsync(parseInt(v)); }
             else if ("playlist.back".equals(n)) {
                 sFavPlaylistOpen = false;
@@ -4919,7 +4977,8 @@ public final class Backend {
                 saveUiConfig();
             }
         } catch (Throwable t) {
-            toast("动作异常: " + t);
+            ModData.log("action", "error=" + t.getClass().getSimpleName());
+            toast("动作异常: " + t.getClass().getSimpleName());
         }
     }
     private static final class LyricData {

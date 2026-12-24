@@ -1,12 +1,15 @@
 // 沉浸播放 6.1 — 纯本地、原 MD3 UI。
 // 宿主加载原始 UI DEX（本地资产 ui.dex）+ 新 Java 后端 DEX，注册 UI 回调和 3D 桥。
 #include "pl/Mod.hpp"
+#include "pl/ModMenu.hpp"
+#include "pl/Logger.hpp"
 
 #include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <sys/stat.h>
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -25,7 +28,7 @@ constexpr const char *kTag = "MusicModMd3";
 struct State {
   JavaVM *vm = nullptr;
   std::string modRoot;
-  std::string dataDir;
+  const std::string dataDir = "/storage/emulated/0/Android/media/org.levimc.launcher/沉浸播放/data";
   std::string uiDex;
   std::string backDex;
   jobject activity = nullptr;
@@ -367,11 +370,23 @@ void start3d() {
 bool load(void *, pl::mod::ModContext &ctx) {
   g.vm = ctx.javaVm();
   g.modRoot = ctx.modRootPath().string();
-  g.dataDir = ctx.dataDir().string();
+  std::error_code error;
+  std::filesystem::create_directories(g.dataDir, error);
   return true;
 }
 
-bool enable(void *, pl::mod::ModContext &) {
+bool enable(void *, pl::mod::ModContext &ctx) {
+  if (g.started) return true;
+  try {
+    const bool registered = pl::modmenu::ModuleBuilder("immersive_music", "沉浸播放")
+        .description("夜航电台播放器、歌词与音源控制")
+        .modId(ctx.id()).defaultEnabled(true).hideInHudEditor(false)
+        .config("enabled", "启用面板", pl::modmenu::ConfigType::Toggle, "true")
+        .registerModule();
+    logLine(registered ? "Mod Menu module registered" : "Mod Menu registration failed");
+  } catch (...) {
+    __android_log_print(ANDROID_LOG_WARN, kTag, "Mod Menu registration failed");
+  }
   if (g.started) return true;
   bool attached = false;
   JNIEnv *env = attachEnv(g.vm, attached);

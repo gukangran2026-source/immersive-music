@@ -1,16 +1,26 @@
 #!/bin/sh
 set -eu
-ROOT=$(cd "$(dirname "$0")" && pwd)
-VERSION=6.5.6
-TMP=${TMPDIR:-/tmp}/musicmod-pkg-$$
-rm -rf "$TMP"
-rm -f "$ROOT/dist/沉浸播放-$VERSION.levipack"
-mkdir -p "$TMP/沉浸播放"
-cp -f "$ROOT/mod/manifest.json" "$ROOT/mod/icon.png" "$TMP/沉浸播放/"
-cp -R "$ROOT/mod/config" "$TMP/沉浸播放/config"
-cp -R "$ROOT/mod/fonts" "$TMP/沉浸播放/fonts"
-cp -f "$ROOT/dist/libmusicmod.so" "$ROOT/dist/classes.dex" "$TMP/沉浸播放/"
-cp -f "$ROOT/assets/ui.dex" "$TMP/沉浸播放/ui.dex"
-( cd "$TMP" && zip -r -9 "$ROOT/dist/沉浸播放-$VERSION.levipack" 沉浸播放 >/dev/null )
-rm -rf "$TMP"
-ls -l "$ROOT/dist/沉浸播放-$VERSION.levipack"
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python3 - "$ROOT" <<'PY'
+from pathlib import Path
+import json, sys, zipfile, tempfile, subprocess, hashlib
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root/'tools'))
+sys.dont_write_bytecode = True
+from verify_ui import payload
+mod = root / 'mod'
+version = json.loads((mod/'manifest.json').read_text())['version']
+out = root / 'dist' / ('沉浸播放-' + version + '.levipack')
+files = payload(root)
+if out.parent.resolve() != root/'dist' or out.is_symlink(): raise SystemExit('invalid output path')
+with tempfile.TemporaryDirectory(dir=out.parent) as stage:
+    package = Path(stage)/out.name
+    with zipfile.ZipFile(package,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+        for name, source in sorted(files.items()):
+            entry = zipfile.ZipInfo('沉浸播放/'+name)
+            entry.external_attr = (0o100755 if name.endswith('.so') else 0o100644) << 16
+            z.writestr(entry, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    subprocess.run([sys.executable,root/'tools/verify_ui.py','--root',root,'--version',version,'--built','--package',package],check=True)
+    package.replace(out)
+print(out, out.stat().st_size, hashlib.sha256(out.read_bytes()).hexdigest())
+PY

@@ -139,6 +139,8 @@ final class UiState {
     boolean listLoading;
     /** 播放队列（歌单）视图是否打开（C++ mQueueView 回推）。 */
     boolean queueView;
+    boolean gamepadActive;
+    int gamepadSelection = -1;
 
     // ---- 用户命名队列 + 添加至滑层（本地 UI + Backend 推送）----
     /** 队列名称（Backend 推送）。 */
@@ -241,6 +243,11 @@ final class UiState {
     String[] accountLabels = new String[0];
     String[] accountMsgs = new String[0];
     boolean[] accountLogged = new boolean[0];
+    String[] accountWarnings = new String[0];
+
+    String warningAt(int source) {
+        return source >= 0 && source < accountWarnings.length ? accountWarnings[source] : "";
+    }
 
     boolean accountLoggedAt(int src) {
         if (src < 0) return false;
@@ -268,7 +275,7 @@ final class UiState {
     int loggedAccountCount() {
         int n = 0;
         for (int src = 0; src < 5; ++src) {
-            if (src != 3 && accountLoggedAt(src)) ++n;
+            if (src != 3 && accountLoggedAt(src) && warningAt(src).isEmpty()) ++n;
         }
         return n;
     }
@@ -277,6 +284,7 @@ final class UiState {
     /** 「我的」页账号区：登录态 / 账号名 / 会员领取结果（C++ pushAccount 推下来）。 */
     /** 当前歌曲封面本地文件路径（C++ pushCover）。 */
     String coverPath = "";
+    android.graphics.Bitmap coverBitmap;
     boolean loggedIn;
     String accountLabel = "";
     String vipMsg = "";
@@ -284,6 +292,7 @@ final class UiState {
     int activeLyric = -1;
     /** 歌词批次版本：每次 setLyricLines 递增；LyricView 用它判断"换歌/换词"还是"同首歌换行"。 */
     int lyricVersion;
+    boolean untimedLyrics;
 
     void setLyricLines(long[] times, String[] texts) {
         setLyricLines(times, texts, null, null);
@@ -292,6 +301,7 @@ final class UiState {
                        long[][] charEnds) {
         final int n = Math.min(times == null ? 0 : times.length,
                 texts == null ? 0 : texts.length);
+        untimedLyrics = false;
         lyricTimes = new long[n];
         lyricTexts = new String[n];
         lyricCharStarts = new long[n][];
@@ -365,6 +375,7 @@ final class UiState {
      * @return 行下标；-1 = 还没到第一行
      */
     int activeLyricAt(long positionMs) {
+        if (untimedLyrics) return -1;
         if (lyricTexts.length == 0) {
             return -1;
         }
