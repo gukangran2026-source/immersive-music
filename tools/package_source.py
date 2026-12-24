@@ -30,7 +30,7 @@ def main():
         "deps/androidx-webkit.jar", "tools/UiShell-6.5.8.api", "tools/build_ui_dex.sh",
         "tools/gen_icon_paths.py", "tools/package_source.py", "tools/release_ui.sh",
         "tools/verify_ui.py", "build.sh", "package.sh", "source-package.sh", "README.md",
-        "MANIFEST.txt", "LICENSE-STATUS.md", "docs/PUBLIC-ARCHITECTURE.md", "逆向笔记/NOTE-6.6.4.md",
+        "MANIFEST.txt", "LICENSE-STATUS.md", "COPYING", "AUTHORS.md", "README.en.md", "docs/PUBLIC-ARCHITECTURE.md", "逆向笔记/NOTE-6.6.4.md",
     ):
         add_file(root, files, relative)
     for path in files:
