@@ -26,5 +26,3 @@ build_stamp.txt
 .DS_Store
 Thumbs.db
 
-# Required preloader runtime dependency
-!deps/preloader/lib/libpreloader-1.5.16.so

@@ -54,6 +54,7 @@ void setWorldExitPreset(int v);
 void setWorldScheme(int v);
 void setWorldGlow(bool on);
 void setWorldGlowStrength(float strength);
+void setWorldColor(unsigned int argb);
 void setWorldGroundGlow(bool on);
 void setWorldMergeChars(bool on);
 void setWorldThroughWall(bool on);

@@ -3,6 +3,7 @@
 package com.immersive.music.ui;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 
 /**
@@ -12,7 +13,7 @@ import android.graphics.Color;
  * 深色表面（panel/card/raise/field）、文字墨色、主色与主色墨色；和 Material You
  * 的 tonal palette 思路一致，但只保留本 UI 实际用到的几个角色，避免引入整套
  * material-color-utilities。支持三种种子来源：封面（MONET）、手动 HSV（MANUAL）、
- * 预设（PRESET）。配置写入 ModData，下次启动沿用。</p>
+ * 预设（PRESET）。配置写入 SharedPreferences，下次启动沿用。</p>
  */
 final class MonetPalette {
     private MonetPalette() {}
@@ -33,7 +34,7 @@ final class MonetPalette {
     static final int MANUAL_MIN_SAT = 15;
 
     private static final String PREF = "nightdeck_theme";
-    private static ModData sPrefs;
+    private static SharedPreferences sPrefs;
 
     private static int sMode = MODE_MONET;
     private static int sPreset = 0;
@@ -64,7 +65,7 @@ final class MonetPalette {
     static void init(Context ctx) {
         if (ctx == null) return;
         try {
-            sPrefs = ModData.open(ctx, PREF);
+            sPrefs = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
             sMode = clamp(sPrefs.getInt("mode", MODE_MONET), 0, 2);
             sPreset = clamp(sPrefs.getInt("preset", 0), 0, PRESET_SEEDS.length - 1);
             sManualHue = clamp(sPrefs.getInt("hue", 36), 0, 359);

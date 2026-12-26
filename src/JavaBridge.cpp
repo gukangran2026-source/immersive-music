@@ -155,13 +155,27 @@ jobject findCurrentActivity(JNIEnv *env) {
   __android_log_print(ANDROID_LOG_INFO, kTag, "Activity 探测: mActivities 条目=%d",
                       static_cast<int>(count));
 
-  // 优先要 MinecraftActivity（主界面），退化才用加载页。
-  // 实测 mActivities 里同时存在 MinecraftLoadingActivity 和 MinecraftActivity，
-  // ArrayMap 的顺序不保证，直接取第一个会拿到正在退场的加载页——
-  // 往它上面加的 View 会随它销毁，界面上什么都留不下。
+  // 6.5.82：必须挑 Minecraft 自己的 Activity（com.mojang.minecraftpe.MainActivity）。
+  // 之前只按类名里含 "MinecraftActivity" 来认，对 com.mojang.minecraftpe.MainActivity 完全
+  // 不命中，于是退化成取 mActivities 第一条 —— 常常正好是 LeviLauncher 自己的 MainActivity
+  // （群里实测：UI 挂到了启动器 Activity 上）。同一进程里同时存在启动器 Activity、加载页、
+  // Minecraft 主 Activity，这里按得分挑最高的，不依赖 ArrayMap 的顺序。
+  auto scoreOf = [](const std::string &n) -> int {
+    if (n.empty()) return -1;
+    const bool loading = n.find("Loading") != std::string::npos;
+    if (n == "com.mojang.minecraftpe.MainActivity") return 100;
+    if (n.rfind("com.mojang.minecraftpe.", 0) == 0 && !loading) return 90;
+    if (n.find("MinecraftActivity") != std::string::npos && !loading) return 80;
+    if (!loading && (n.find("minecraft") != std::string::npos ||
+                     n.find("mojang") != std::string::npos)) return 70;
+    if (!loading && n.find("Minecraft") != std::string::npos) return 60;
+    return -1;
+  };
   jobject fallback = nullptr;
   jobject preferred = nullptr;
-  for (jint i = 0; i < count && preferred == nullptr; ++i) {
+  int bestScore = -1;
+  std::string bestName;
+  for (jint i = 0; i < count; ++i) {
     jobject record = env->CallObjectMethod(activities, mapValueAt, i);
     if (record == nullptr) {
       clearException(env);
@@ -174,13 +188,14 @@ jobject findCurrentActivity(JNIEnv *env) {
       jobject activity = env->GetObjectField(record, activityField);
       if (activity != nullptr) {
         const std::string name = describeObject(env, activity);
-        const bool isMain = name.find("MinecraftActivity") != std::string::npos &&
-                            name.find("Loading") == std::string::npos;
-        if (isMain) {
+        const int sc = scoreOf(name);
+        if (sc > bestScore) {
+          if (preferred != nullptr) env->DeleteGlobalRef(preferred);
           preferred = env->NewGlobalRef(activity);
-        } else if (fallback == nullptr) {
-          fallback = env->NewGlobalRef(activity);
+          bestScore = sc;
+          bestName = name;
         }
+        if (fallback == nullptr) fallback = env->NewGlobalRef(activity);
         deleteLocal(env, activity);
       }
     } else {
@@ -189,6 +204,8 @@ jobject findCurrentActivity(JNIEnv *env) {
     deleteLocal(env, recordClass);
     deleteLocal(env, record);
   }
+  __android_log_print(ANDROID_LOG_INFO, kTag, "Activity 探测: 选中 %s (score=%d)",
+                      preferred != nullptr ? bestName.c_str() : "<fallback>", bestScore);
 
   if (preferred != nullptr && fallback != nullptr) {
     env->DeleteGlobalRef(fallback);

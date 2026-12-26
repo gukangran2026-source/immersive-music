@@ -100,6 +100,8 @@ final class DragController {
     private int screenH;
     /** px per dp；SetScreen 时由调用方给出（见 UiShell.attachNow）。 */
     private float density = 2f;
+    /** true = 整块必须留在屏内（条子/小胶囊）；false = 允许只露 56dp。 */
+    private boolean fullKeep;
 
     /** 本次手势是否已经被判为"拖动"（用于区分点击）。 */
     boolean isDrag() {
@@ -130,6 +132,10 @@ final class DragController {
     /** 设备密度（供形态几何换算 dp→px；与 Rect 的像素单位保持一致）。 */
     float density() {
         return density;
+    }
+
+    void setFullKeep(boolean b) {
+        fullKeep = b;
     }
 
     /** 设定屏幕尺寸并保证当前矩形在屏内。 */
@@ -332,6 +338,14 @@ final class DragController {
     private boolean clampWithMinimumVisible(Rect r) {
         if (screenW <= 0 || screenH <= 0) {
             return false;
+        }
+        if (fullKeep) {
+            final int nx0 = clampInt(r.x, 0, Math.max(0, screenW - r.w));
+            final int ny0 = clampInt(r.y, 0, Math.max(0, screenH - r.h));
+            if (nx0 == r.x && ny0 == r.y) return false;
+            r.x = nx0;
+            r.y = ny0;
+            return true;
         }
         final int keep = Math.min(56, Math.min(r.w, r.h));
         final int loX = -(r.w - keep);

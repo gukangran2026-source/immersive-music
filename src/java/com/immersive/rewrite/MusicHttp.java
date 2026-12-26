@@ -1,113 +1,135 @@
 package com.immersive.rewrite;
 
-import com.immersive.music.ui.ModData;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.util.List;
-import java.util.Map;
-import org.json.JSONObject;
 
-final class MusicHttp {
-    static String ua() {
-        return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
-    }
-    static String kua() {
-        return "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
-    }
-    static String neHAnon() {
-        return "User-Agent: " + ua() + "\\nReferer: https://music.163.com/\\nCookie: os=pc; appver=8.9.70; osver=Microsoft-Windows-10; deviceId=musicmod";
-    }
-    static String kgH() {
-        return "User-Agent: " + kua() + "\\nReferer: https://m.kugou.com/";
-    }
-    static String esc(String s) {
-        if (s == null) return "";
-        return s.replace("\\\\", "\\\\\\\\").replace("\"", "\\\\\"");
-    }
-    static String val(JSONObject o, String k) {
-        String v = o.optString(k);
-        return v == null || "null".equals(v) ? "" : v;
-    }
-    static String md5Hex(String text) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            byte[] d = md.digest(text.getBytes("UTF-8"));
-            StringBuilder b = new StringBuilder();
-            for (byte x : d) b.append(String.format("%02x", x & 0xff));
-            return b.toString();
-        } catch (Throwable t) { return ""; }
+/** 6.5.93：从 Backend 里拆出来的网络层（账号与网络模块分离的第一步）。
+ *  只放 HTTP 相关：请求/重试/header 切分。业务逻辑仍留在 Backend。 */
+public final class MusicHttp {
+    private MusicHttp() {}
+
+    public static String read(InputStream in) throws Exception {
+        if (in == null) return "";
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        in.close();
+        return new String(b.toByteArray(), "UTF-8");
     }
 
-    static String qqHeaders(String cookie) {
-        return "User-Agent: " + ua() + "\\nReferer: https://y.qq.com/" + (cookie.isEmpty() ? "" : "\\nCookie: " + cookie);
+    /** 逐字符切 header 行——不依赖转义，真实换行与任意个反斜杠+n 都当分隔。 */
+    public static String[] hdrSplit(String headers) {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        if (headers == null || headers.length() == 0) return new String[0];
+        StringBuilder cur = new StringBuilder();
+        final int n = headers.length();
+        int i = 0;
+        while (i < n) {
+            char ch = headers.charAt(i);
+            if (ch == 10 || ch == 13) {
+                out.add(cur.toString());
+                cur.setLength(0);
+                i++;
+                continue;
+            }
+            if (ch == 92) {           // backslash
+                int j = i;
+                while (j < n && headers.charAt(j) == 92) j++;
+                if (j < n && (headers.charAt(j) == 110 || headers.charAt(j) == 78)) { // n / N
+                    out.add(cur.toString());
+                    cur.setLength(0);
+                    i = j + 1;
+                    continue;
+                }
+                i = j;
+                continue;
+            }
+            cur.append(ch);
+            i++;
+        }
+        out.add(cur.toString());
+        return out.toArray(new String[0]);
     }
 
-    static String neHeaders(String cookie) {
-        return cookie.isEmpty() ? neHAnon() : "User-Agent: " + ua() + "\\nReferer: https://music.163.com/\\nCookie: " + cookie;
+    public static String hdrClean(String v) {
+        if (v == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < v.length(); i++) {
+            char c = v.charAt(i);
+            if (c >= 32) sb.append(c);
+        }
+        return sb.toString().trim();
     }
 
-    private static HttpURLConnection connection(String method, String url, String headers, boolean follow) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-        connection.setUseCaches(false);
-        connection.setConnectTimeout(12000);
-        connection.setReadTimeout(15000);
-        connection.setRequestMethod(method);
-        connection.setInstanceFollowRedirects(follow);
-        if (headers != null) {
-            for (String line : headers.replace("\\n", "\n").split("\n")) {
-                int split = line.indexOf(':');
-                if (split > 0) connection.setRequestProperty(line.substring(0, split).trim(), line.substring(split + 1).trim());
+    /** 网络抖动时哪些错误值得重试（DNS / 超时 / 连接被重置 / EOF / SSL）。 */
+    public static boolean httpRetriable(String m) {
+        if (m == null) return false;
+        return m.indexOf("Unable to resolve host") >= 0
+                || m.indexOf("Try again") >= 0
+                || m.indexOf("timeout") >= 0 || m.indexOf("Timeout") >= 0
+                || m.indexOf("reset") >= 0
+                || m.indexOf("end of stream") >= 0
+                || m.indexOf("Broken pipe") >= 0
+                || m.indexOf("closed") >= 0
+                || m.indexOf("SSL") >= 0
+                || m.indexOf("Connection") >= 0;
+    }
+
+    public static String http(String method, String url, String headers, String body) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            try {
+                return httpOnce(method, url, headers, body);
+            } catch (Throwable t) {
+                last = (t instanceof Exception) ? (Exception) t : new Exception(String.valueOf(t));
+                if (httpRetriable(String.valueOf(t.getMessage())) && attempt < 3) {
+                    try { Thread.sleep(500L + attempt * 700L); } catch (Throwable ignored) {}
+                    continue;
+                }
+                throw last;
             }
         }
-        return connection;
+        throw last;
     }
 
-    static String http(String method, String url, String headers, String body) throws IOException {
-        return new String(httpBytes(method, url, headers, body), StandardCharsets.UTF_8);
-    }
-
-    static byte[] httpBytes(String method, String url, String headers, String body) throws IOException {
-        HttpURLConnection connection = connection(method, url, headers, true);
-        try {
-            if (body != null && !body.isEmpty()) {
-                connection.setDoOutput(true);
-                try (OutputStream output = connection.getOutputStream()) { output.write(body.getBytes(StandardCharsets.UTF_8)); }
-            }
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) {
-                ModData.log("network", "status=" + status);
-                throw new IOException("HTTP " + status);
-            }
-            try (InputStream input = connection.getInputStream()) {
-                ByteArrayOutputStream result = new ByteArrayOutputStream();
-                byte[] buffer = new byte[16384];
-                int count;
-                while ((count = input.read(buffer)) != -1) result.write(buffer, 0, count);
-                return result.toByteArray();
-            }
-        } finally { connection.disconnect(); }
-    }
-
-    static String httpSetCookie(String url, String headers) throws IOException {
-        HttpURLConnection connection = connection("GET", url, headers, false);
-        try {
-            int status = connection.getResponseCode();
-            StringBuilder result = new StringBuilder();
-            for (Map.Entry<String,List<String>> header : connection.getHeaderFields().entrySet()) {
-                if (!"Set-Cookie".equalsIgnoreCase(header.getKey())) continue;
-                for (String value : header.getValue()) {
-                    if (result.length() > 0) result.append("; ");
-                    result.append(value);
+    public static String httpOnce(String method, String url, String headers, String body) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(25000);
+        c.setRequestMethod(method);
+        c.setInstanceFollowRedirects(true);
+        if (headers != null) {
+            for (String line : hdrSplit(headers)) {
+                if (line == null) continue;
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                int k = line.indexOf(':');
+                if (k > 0) {
+                    String hv = hdrClean(line.substring(k + 1));
+                    try { c.setRequestProperty(line.substring(0, k).trim(), hv); } catch (Throwable ignored) {}
                 }
             }
-            ModData.log("login", "exchange HTTP " + status);
-            return result.toString();
-        } finally { connection.disconnect(); }
+        }
+        if (body != null && body.length() > 0) {
+            c.setDoOutput(true);
+            OutputStream os = c.getOutputStream();
+            os.write(body.getBytes("UTF-8"));
+            os.close();
+        }
+        int st = c.getResponseCode();
+        InputStream in = st >= 400 ? c.getErrorStream() : c.getInputStream();
+        String out = read(in);
+        c.disconnect();
+        if (st < 200 || st >= 300) {
+            // 6.5.96：把响应体前 300 字带出来，方便定位 400/429 的真实原因
+            String snip = out == null ? "" : out.replace('\n', ' ').replace('\r', ' ').trim();
+            if (snip.length() > 300) snip = snip.substring(0, 300);
+            throw new Exception("HTTP " + st + (snip.isEmpty() ? "" : " " + snip));
+        }
+        return out;
     }
 }

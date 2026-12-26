@@ -1,15 +1,12 @@
 // 沉浸播放 6.1 — 纯本地、原 MD3 UI。
 // 宿主加载原始 UI DEX（本地资产 ui.dex）+ 新 Java 后端 DEX，注册 UI 回调和 3D 桥。
 #include "pl/Mod.hpp"
-#include "pl/ModMenu.hpp"
-#include "pl/Logger.hpp"
 
 #include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
 #include <sys/stat.h>
 
-#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -28,7 +25,7 @@ constexpr const char *kTag = "MusicModMd3";
 struct State {
   JavaVM *vm = nullptr;
   std::string modRoot;
-  const std::string dataDir = "/storage/emulated/0/Android/media/org.levimc.launcher/沉浸播放/data";
+  std::string dataDir;
   std::string uiDex;
   std::string backDex;
   jobject activity = nullptr;
@@ -182,6 +179,7 @@ void jniWorldExitPreset(JNIEnv *, jclass, jint v) { musicmod::setWorldExitPreset
 void jniWorldScheme(JNIEnv *, jclass, jint v) { musicmod::setWorldScheme(v); }
 void jniWorldGlow(JNIEnv *, jclass, jboolean on) { musicmod::setWorldGlow(on == JNI_TRUE); }
 void jniWorldGlowStrength(JNIEnv *, jclass, jfloat v) { musicmod::setWorldGlowStrength(v); }
+void jniWorldColor(JNIEnv *, jclass, jint c) { musicmod::setWorldColor(static_cast<unsigned int>(c)); }
 void jniWorldGroundGlow(JNIEnv *, jclass, jboolean on) { musicmod::setWorldGroundGlow(on == JNI_TRUE); }
 void jniWorldMerge(JNIEnv *, jclass, jboolean on) { musicmod::setWorldMergeChars(on == JNI_TRUE); }
 void jniWorldWall(JNIEnv *, jclass, jboolean on) { musicmod::setWorldThroughWall(on == JNI_TRUE); }
@@ -220,6 +218,7 @@ const JNINativeMethod kWorldNatives[] = {
     {"setWorldScheme", "(I)V", reinterpret_cast<void *>(&jniWorldScheme)},
     {"setWorldGlow", "(Z)V", reinterpret_cast<void *>(&jniWorldGlow)},
     {"setWorldGlowStrength", "(F)V", reinterpret_cast<void *>(&jniWorldGlowStrength)},
+    {"setWorldColor", "(I)V", reinterpret_cast<void *>(&jniWorldColor)},
     {"setWorldGroundGlow", "(Z)V", reinterpret_cast<void *>(&jniWorldGroundGlow)},
     {"setWorldMerge", "(Z)V", reinterpret_cast<void *>(&jniWorldMerge)},
     {"setWorldWall", "(Z)V", reinterpret_cast<void *>(&jniWorldWall)},
@@ -370,23 +369,11 @@ void start3d() {
 bool load(void *, pl::mod::ModContext &ctx) {
   g.vm = ctx.javaVm();
   g.modRoot = ctx.modRootPath().string();
-  std::error_code error;
-  std::filesystem::create_directories(g.dataDir, error);
+  g.dataDir = ctx.dataDir().string();
   return true;
 }
 
-bool enable(void *, pl::mod::ModContext &ctx) {
-  if (g.started) return true;
-  try {
-    const bool registered = pl::modmenu::ModuleBuilder("immersive_music", "沉浸播放")
-        .description("夜航电台播放器、歌词与音源控制")
-        .modId(ctx.id()).defaultEnabled(true).hideInHudEditor(false)
-        .config("enabled", "启用面板", pl::modmenu::ConfigType::Toggle, "true")
-        .registerModule();
-    logLine(registered ? "Mod Menu module registered" : "Mod Menu registration failed");
-  } catch (...) {
-    __android_log_print(ANDROID_LOG_WARN, kTag, "Mod Menu registration failed");
-  }
+bool enable(void *, pl::mod::ModContext &) {
   if (g.started) return true;
   bool attached = false;
   JNIEnv *env = attachEnv(g.vm, attached);

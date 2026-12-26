@@ -4,10 +4,18 @@
   "type": "object",
   "properties": {
     "language": {
-      "description": "Interface language. zh = \u4e2d\u6587, en = English. Takes effect the next time the game starts.",
+      "description": "Interface language. zh = 中文, en = English. Takes effect the next time the game starts.",
       "type": "string",
-      "enum": ["zh", "en"],
+      "enum": [
+        "zh",
+        "en"
+      ],
       "default": "zh"
+    },
+    "enabled": {
+      "description": "总开关。true = 启用沉浸播放面板；false = 关闭（游戏里不显示任何沉浸播放 UI）。取效时机：重启游戏。",
+      "type": "boolean",
+      "default": true
     }
   }
 }

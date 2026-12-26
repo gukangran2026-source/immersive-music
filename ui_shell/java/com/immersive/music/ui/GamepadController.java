@@ -1,11 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 package com.immersive.music.ui;
 
-import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.os.SystemClock;
 
+/**
+ * 6.7.36：手柄控制（朋友 6.6.5 的 GamepadController 移植过来）。
+ *
+ * <ul>
+ *   <li>左摇杆 / 十字键：上下 = 选行，左右 = 切页签；</li>
+ *   <li>A = 确认，B = 返回，X/Y = 上一首/下一首，START = 播放/暂停，SELECT = 打开队列；</li>
+ *   <li>L1/R1 = 切音源，L2/R2 = 音量 ±5；</li>
+ *   <li>右摇杆 X = 快进/快退，右摇杆 Y = 音量；</li>
+ *   <li>按住 L3（左摇杆按下 ≥350ms）= 显示/收起面板。</li>
+ * </ul>
+ *
+ * <p>摇杆用迟滞阈值（按 0.58 / 松 0.32）+ 120ms 重复间隔，避免漂移连发。
+ */
 final class GamepadController {
+    private GamepadController() {}
+
     private static final float PRESS = 0.58f;
     private static final float RELEASE = 0.32f;
     private static final long REPEAT_MS = 120L;
@@ -16,8 +32,6 @@ final class GamepadController {
     private static int lastVolume;
     private static boolean thumbHeld;
     private static long thumbDownAt;
-
-    private GamepadController() {}
 
     static boolean handleKey(KeyEvent event, boolean visible) {
         final int key = event.getKeyCode();
@@ -97,8 +111,8 @@ final class GamepadController {
         final long now = SystemClock.uptimeMillis();
         if (now < nextAxisAt) return true;
         boolean acted = false;
-        int horizontal = direction(leftX, lastHorizontal);
-        int vertical = direction(leftY, lastVertical);
+        final int horizontal = direction(leftX, lastHorizontal);
+        final int vertical = direction(leftY, lastVertical);
         if (horizontal != 0) {
             UiShell.gamepadTab(horizontal);
             lastHorizontal = horizontal;
@@ -113,7 +127,7 @@ final class GamepadController {
         } else if (Math.abs(leftY) < RELEASE) {
             lastVertical = 0;
         }
-        int seek = direction(rightX, lastSeek);
+        final int seek = direction(rightX, lastSeek);
         if (seek != 0) {
             UiShell.gamepadSeek(seek * 5);
             lastSeek = seek;

@@ -107,6 +107,8 @@ final class UiState {
     int sourceIndex;
     int panelAlphaPct = 85;
     boolean autoPlay = true;
+    /** 6.7.38：是否加载歌曲封面（关 = 封面位用首字母占位）。 */
+    boolean coverLoadOn = true;
     /** 设置页是否打开（从「我的」页的「设置」进入）。 */
     boolean settingsPageOpen;
     /** 3D 歌词设置页是否打开（从「设置」页进入）。 */
@@ -119,6 +121,17 @@ final class UiState {
     int searchKind;
     /** 当前列表每行是否已收藏（C++ 推 "1010"）。 */
     String rowFavs = "";
+    /** 当前播放曲目在显示列表里的行号（-1 = 不在当前列表里）。6.5.18 */
+    int rowPlaying = -1;
+    /** 「播放列表」滑层的行与高亮行（跟左栏显示列表解耦）。6.5.20 */
+    String[] playlistRows = new String[0];
+    int playlistIndex = -1;
+    /** 收藏位置选择滑层。6.5.20 */
+    boolean favPosSheetOpen;
+    String[] favPickNames = new String[0];
+    int favPickCur = -1;
+    /** 收藏位置回显文字（我喜欢 / 歌单名）。 */
+    String favPosLabel = "我喜欢";
     String[] searchSubNames = new String[0];
     /** 是否已进入某个歌单的曲目层（C++ favView == 1）。 */
     boolean favInPlaylist;
@@ -135,12 +148,12 @@ final class UiState {
     /** 当前歌源的子页签名字 + 选中的下标（每个源不一样，由 C++ 推下来）。 */
     String[] recTabs = new String[0];
     int recTab;
+    /** 6.7.11：酷狗概念版「展开」列表（行内收藏/＋ 隐藏）。 */
+    boolean recMoreOn;
     /** 当前列表是否在等待网络请求。 */
     boolean listLoading;
     /** 播放队列（歌单）视图是否打开（C++ mQueueView 回推）。 */
     boolean queueView;
-    boolean gamepadActive;
-    int gamepadSelection = -1;
 
     // ---- 用户命名队列 + 添加至滑层（本地 UI + Backend 推送）----
     /** 队列名称（Backend 推送）。 */
@@ -186,6 +199,8 @@ final class UiState {
                 return "本地音乐无需登录";
             case 4:
                 return "登录 QQ 音乐";
+            case 5:
+                return "登录 Spotify";
             default:
                 return "扫码登录（酷狗概念）";
         }
@@ -203,7 +218,9 @@ final class UiState {
     boolean wAdaptive = true;
     /** 3D 字幕发光（世界内 3D 歌词外圈光晕）。 */
     String trackSource = "";  // 当前播歌曲来源缩写（NE/KC/KG/LC/QQ）
-    boolean wGlow;           // 字体发光（默认关）
+    boolean wGlow;
+    /** 3D 歌词颜色预设下标 0..6（6.5.15 从 6.4.5 搬回）。 */
+    int wColorIndex;           // 字体发光（默认关）
     boolean wWiggle = true;  // 逐字抖动
     boolean wViewFollow = true; // 随视角转动而移动
     boolean wInertia = true;    // 跟随惯性
@@ -221,6 +238,12 @@ final class UiState {
     int wDelayPct = 50;          // 3D 歌词延迟：-500 + pct*10 毫秒
     /** 屏幕悬浮歌词（2D，Java View 自绘；独立于世界内 3D）。 */
     boolean floatLyricOn;
+    /** 6.6.0：悬浮歌词显示翻译行。 */
+    boolean floatTransOn = true;
+    /** 6.6.2：纯文本歌词走「整段」显示（不高亮、不自动滚动）。 */
+    boolean lyricPlain;
+    /** 6.6.2：预缓存下一首数量（0 = 关闭）。 */
+    int cacheNext = 2;
     /** 3D 字体选择：0 内置 / 2 系统 / 3 导入文件；默认 0，不自动加载玩家字体。 */
     int worldFontMode;
     String worldFontFile = "";
@@ -239,15 +262,17 @@ final class UiState {
     boolean miniCover;
     /** 账号管理滑层是否打开。 */
     boolean accountsPageOpen;
+    /** 6.7.35：本地目录管理滑层是否打开。 */
+    boolean localPageOpen;
+    /** 6.7.36：手柄选行状态（true = 用手柄选中了第 gamepadSelection 行）。 */
+    boolean gamepadActive;
+    int gamepadSelection = -1;
+    /** 6.7.35：已添加的本地目录显示名（与 Backend sLocalTrees 同序）。 */
+    String[] localFolderNames = new String[0];
     /** 多账号中心：按音源下标（0 酷狗概念 / 1 酷狗 / 2 网易云 / 4 QQ）存储。 */
     String[] accountLabels = new String[0];
     String[] accountMsgs = new String[0];
     boolean[] accountLogged = new boolean[0];
-    String[] accountWarnings = new String[0];
-
-    String warningAt(int source) {
-        return source >= 0 && source < accountWarnings.length ? accountWarnings[source] : "";
-    }
 
     boolean accountLoggedAt(int src) {
         if (src < 0) return false;
@@ -274,8 +299,8 @@ final class UiState {
 
     int loggedAccountCount() {
         int n = 0;
-        for (int src = 0; src < 5; ++src) {
-            if (src != 3 && accountLoggedAt(src) && warningAt(src).isEmpty()) ++n;
+        for (int src = 0; src < 7; ++src) {
+            if (src != 3 && accountLoggedAt(src)) ++n;
         }
         return n;
     }
@@ -284,7 +309,6 @@ final class UiState {
     /** 「我的」页账号区：登录态 / 账号名 / 会员领取结果（C++ pushAccount 推下来）。 */
     /** 当前歌曲封面本地文件路径（C++ pushCover）。 */
     String coverPath = "";
-    android.graphics.Bitmap coverBitmap;
     boolean loggedIn;
     String accountLabel = "";
     String vipMsg = "";
@@ -292,7 +316,6 @@ final class UiState {
     int activeLyric = -1;
     /** 歌词批次版本：每次 setLyricLines 递增；LyricView 用它判断"换歌/换词"还是"同首歌换行"。 */
     int lyricVersion;
-    boolean untimedLyrics;
 
     void setLyricLines(long[] times, String[] texts) {
         setLyricLines(times, texts, null, null);
@@ -301,7 +324,6 @@ final class UiState {
                        long[][] charEnds) {
         final int n = Math.min(times == null ? 0 : times.length,
                 texts == null ? 0 : texts.length);
-        untimedLyrics = false;
         lyricTimes = new long[n];
         lyricTexts = new String[n];
         lyricCharStarts = new long[n][];
@@ -375,7 +397,6 @@ final class UiState {
      * @return 行下标；-1 = 还没到第一行
      */
     int activeLyricAt(long positionMs) {
-        if (untimedLyrics) return -1;
         if (lyricTexts.length == 0) {
             return -1;
         }

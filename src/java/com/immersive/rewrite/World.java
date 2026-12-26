@@ -21,6 +21,7 @@ public final class World {
     public static native void setWorldScheme(int v);
     public static native void setWorldGlow(boolean on);
     public static native void setWorldGlowStrength(float strength);
+    public static native void setWorldColor(int argb);
     public static native void setWorldGroundGlow(boolean on);
     public static native void setWorldMerge(boolean on);
     public static native void setWorldWall(boolean on);
