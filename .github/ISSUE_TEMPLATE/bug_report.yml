@@ -17,11 +17,11 @@ body:
         - mod 日志
 
         **日志在哪里**
-        优先用模组里的 **我的 → 账号管理 → 导出诊断日志 zip**：选个位置保存后，把 `沉浸播放-日志.zip` 拖进下面的「日志」栏即可（包里有 fav.log、world_mesh.log、world_mesh2.log、sp_login.log 和 README.txt）。
-        也可以手动取：`Android/media/org.levimc.launcher/minecraft/<版本目录>/mods/<模组目录>/data/` 下的 `fav.log`、`world_mesh.log`、`world_mesh2.log`，以及同一模组目录下的 `sp_login.log`。
+        优先用模组里的 **我的 → 账号管理 → 导出诊断日志 zip** 导出 `沉浸播放-日志.zip`（包里有 fav.log、world_mesh.log、world_mesh2.log、sp_login.log 和 README.txt），然后在下面的「日志文件」栏直接上传（拖拽或点击选择文件）。
+        也可以手动取：`Android/media/org.levimc.launcher/minecraft/<版本目录>/mods/<模组目录>/data/` 下的 `fav.log`、`world_mesh.log`、`world_mesh2.log`，以及同一模组目录下的 `sp_login.log`，一起上传，或把文本贴进「日志」栏。
         如果是启动器崩溃：`Android/media/org.levimc.launcher/crash_logs/` 下是启动器的崩溃日志（可选）。
 
-        Where the logs are — easiest is **Mine → Accounts → Export diagnostic log zip** inside the mod; the zip (`fav.log`, `world_mesh.log`, `world_mesh2.log`, `sp_login.log`, `README.txt`) can be dropped straight into the Logs field. Or grab `fav.log`, `world_mesh.log`, `world_mesh2.log` from `<mod folder>/data/` and `sp_login.log` from `<mod folder>/`. Launcher crash logs live in `Android/media/org.levimc.launcher/crash_logs/` (optional).
+        Where the logs are — export `沉浸播放-日志.zip` via **Mine → Accounts → Export diagnostic log zip**, then upload it in the **Log files** field below (drag & drop or click). Or take `fav.log`, `world_mesh.log`, `world_mesh2.log` from `<mod folder>/data/` and `sp_login.log` from `<mod folder>/`. Launcher crash logs live in `Android/media/org.levimc.launcher/crash_logs/` (optional).
   - type: checkboxes
     id: confirm
     attributes:
@@ -86,7 +86,15 @@ body:
            - 如果问题仍然出现 → 与其它 mod 无关，上一项请改选「没有」，本栏写「无」。
            - 如果问题消失 → 说明与其它 mod 有关，继续第 2 步。
         2. 冲突定位：逐个卸载 / 禁用其它 mod 进行测试，找出具体是哪个 mod 导致冲突，把它的名称填在这里。
-        3. 冲突 mod 的来源：如果该 mod 开源，请附上开源项目地址；如果没有开源，请把 mod 文件压成 zip 拖进本输入框上传（GitHub 附件：zip 等文件最大 25 MB，图片 10 MB；超过 25 MB 请贴下载链接）。
+        3. 冲突 mod 的来源：如果该 mod 开源，请附上开源项目地址；如果没有开源，请把 mod 文件压成 zip，在下面的「冲突 mod 文件」栏上传（zip 最大 25 MB；超过 25 MB 请贴下载链接）。
+  - type: upload
+    id: other-mods-files
+    attributes:
+      label: 冲突 mod / 其它 mod 文件（上传） / Conflicting or other mod files (upload)
+      description: 把冲突的 mod 压成 zip 后在这里拖拽或点击选择上传（也可上传其它 mod 的日志或截图）。支持 zip / log / txt / json 最大 25 MB，图片 10 MB，视频 100 MB / Drag and drop or click to browse
+    validations:
+      required: false
+      accept: ".zip,.log,.txt,.json,.png,.jpg,.jpeg,.webp,.mp4,.mov,.webm"
   - type: dropdown
     id: mod-menu
     attributes:
@@ -165,16 +173,26 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 日志 / Logs
-      description: 优先用「我的 → 账号管理 → 导出诊断日志 zip」导出的 沉浸播放-日志.zip；手动取是模组目录 data/ 下的 fav.log、world_mesh.log、world_mesh2.log 和模组目录下的 sp_login.log。没有日志请写「没有」 / Paste the relevant logs or attach the exported zip
-      render: text
+      label: 日志文本 / Logs (text)
+      description: 把日志文本直接贴在这里（没有日志请写「没有」）；文件请用下面「日志文件」栏上传 / Paste log text here; attach files via the Log files field below
     validations:
       required: true
-  - type: textarea
+  - type: upload
+    id: logs-files
+    attributes:
+      label: 日志文件（上传） / Log files (upload)
+      description: 拖拽或点击选择文件：沉浸播放-日志.zip（或 fav.log、world_mesh.log、world_mesh2.log、sp_login.log）。支持 zip / log / txt / json 最大 25 MB，图片 10 MB / Drag and drop or click to browse
+    validations:
+      required: false
+      accept: ".zip,.log,.txt,.json,.png,.jpg,.jpeg,.webp"
+  - type: upload
     id: screenshots
     attributes:
       label: 截图或录屏 / Screenshots or recording
-      description: 拖动或粘贴图片即可 / Drag and drop
+      description: 拖拽或点击选择文件上传：图片 png/jpg/gif/webp 最大 10 MB，视频 mp4/mov/webm 最大 100 MB / Drag and drop or click to browse
+    validations:
+      required: false
+      accept: ".png,.jpg,.jpeg,.gif,.webp,.mp4,.mov,.webm"
   - type: textarea
     id: notes
     attributes:
