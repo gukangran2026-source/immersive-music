@@ -4,8 +4,11 @@
 
 Immersive Music is a native Android arm64 music player mod for LeviLauncher / Minecraft Bedrock. The UI is built with native Android Views (the "Night Flight Radio" layout; no HTML/WebView), and the C++ host, Java backend and UI sources are all included in this repository. The mod installer downloads nothing at runtime.
 
-> 📺 Feature demo video: [watch on Bilibili](https://www.bilibili.com/video/BV1CtUJzvEBh/)
-> Feedback: please use [GitHub Issues](https://github.com/immersive-music/immersive-music/issues/new/choose) (fall back to the QQ group only if GitHub is unavailable).
+> 💬 **Official QQ Group: 534396761** — Come join us to chat about music, share feedback, and get the latest updates!
+>
+> 📺 Feature demo video: [watch on Bilibili](https://www.bilibili.com/video/BV1CtUJzvEBh/) ｜ 💬 QQ Group: **534396761**
+>
+> Feedback / bug reports: feel free to join **QQ Group 534396761** or open a [GitHub Issue](https://github.com/immersive-music/immersive-music/issues/new/choose).
 
 > **Verification status (read this first)**
 > - The 6.7.39 → 6.7.41 fixes (cover loading, panel visibility gating, today list accumulation / auto-extension / highlighting), plus the 6.7.48 **Spotify track matching + original-artist audio playback + lyric alignment**, have been verified on a real device (Minecraft_1.26.71.1) by the maintainer.

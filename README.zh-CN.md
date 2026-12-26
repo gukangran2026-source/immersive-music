@@ -4,8 +4,11 @@
 
 沉浸播放是面向 LeviLauncher / Minecraft Bedrock Android arm64 的原生音乐播放模组。UI 为原生 Android View（「夜航电台」风格，不使用 HTML / WebView），C++ 宿主、Java 后端与 UI 源码全部随仓库提供，安装包零运行时下载。
 
-> 📺 功能演示视频：[点击观看](https://www.bilibili.com/video/BV1CtUJzvEBh/)
-> 反馈 Bug / 功能建议：请走 [GitHub Issues](https://github.com/immersive-music/immersive-music/issues/new/choose)（实在无法使用 GitHub 时再到 QQ 群反馈）。
+> 💬 **官方 QQ 交流群：534396761** —— 欢迎加群一起聊音乐、反馈问题、交流使用心得与获取最新动态！
+>
+> 📺 功能演示视频：[点击观看](https://www.bilibili.com/video/BV1CtUJzvEBh/) ｜ 💬 QQ 群：**534396761**
+>
+> 反馈 Bug / 功能建议：欢迎直接加 **QQ 群 534396761** 讨论反馈，或通过 [GitHub Issues](https://github.com/immersive-music/immersive-music/issues/new/choose) 提交。
 
 > **验证状态（请先读这一段）**
 > - 6.7.39 → 6.7.41 的封面修复、面板显隐门控、今日歌单累积/续接/定位，以及 6.7.48 的 **Spotify 选曲匹配 + 原唱下载播放 + 歌词对齐**，已由维护者在真机（Minecraft_1.26.71.1）实测确认可用。
