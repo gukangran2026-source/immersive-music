@@ -747,6 +747,18 @@ public final class UiShell {
     public static void setFavPick(String[] names, int cur) {
         sState.favPickNames = names == null ? new String[0] : names;
         sState.favPickCur = cur;
+        sState.favPickError = "";
+        if (sRoot != null) {
+            if (sState.favPosSheetOpen) rebuildPanelContent(sForm);
+            else bindState();
+        }
+    }
+
+    /** 6.7.42：候选拉取失败/不可用时推送具体原因，结束「正在加载…」假死。 */
+    public static void setFavPickError(String msg) {
+        sState.favPickNames = new String[0];
+        sState.favPickCur = -1;
+        sState.favPickError = msg == null ? "" : msg;
         if (sRoot != null) {
             if (sState.favPosSheetOpen) rebuildPanelContent(sForm);
             else bindState();
@@ -3454,23 +3466,25 @@ public static boolean setForm(String form, boolean animated) {
             }
             return "mine=1";
         }
-        if ("favpos.pick".equals(action)) {
+        if ("favpos.pick".equals(action) || "favpos.retry".equals(action)) {
             // 收藏位置：打开选择滑层（先在本地打开，再让后端拉歌单目录）。
+            // 6.7.42：不再在这里手动 safeAction（否则外层还会再发一次，后端一次收到两个请求）。
             sState.favPosSheetOpen = true;
-            // 6.6.1：不预设「我喜欢」，等后端真实拉取（拉不到就空列表 + 提示）
             sState.favPickNames = new String[0];
             sState.favPickCur = -1;
+            sState.favPickError = "";
             rebuildPanelContent(sForm);
-            NativeSink.safeAction("favpos.pick");
-            return null;
+            return "favpos.pick";
         }
         if ("favpos.close".equals(action)) {
             sState.favPosSheetOpen = false;
+            sState.favPickError = "";
             rebuildPanelContent(sForm);
             return null;
         }
         if (action.startsWith("favpos.set=")) {
             sState.favPosSheetOpen = false;
+            sState.favPickError = "";
             rebuildPanelContent(sForm);
             return action;
         }

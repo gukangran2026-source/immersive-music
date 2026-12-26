@@ -130,6 +130,8 @@ final class UiState {
     boolean favPosSheetOpen;
     String[] favPickNames = new String[0];
     int favPickCur = -1;
+    /** 6.7.42：空列表时的失败/提示文案（非空表示加载结束，不再显示「正在加载」）。 */
+    String favPickError = "";
     /** 收藏位置回显文字（我喜欢 / 歌单名）。 */
     String favPosLabel = "我喜欢";
     String[] searchSubNames = new String[0];
@@ -397,7 +399,8 @@ final class UiState {
      * @return 行下标；-1 = 还没到第一行
      */
     int activeLyricAt(long positionMs) {
-        if (lyricTexts.length == 0) {
+        if (lyricPlain || lyricTexts.length == 0) {
+            activeLyric = -1;
             return -1;
         }
         int idx = activeLyric;

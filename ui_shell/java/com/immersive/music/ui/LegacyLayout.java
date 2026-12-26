@@ -395,8 +395,10 @@ final class LegacyLayout {
 
         @Override
         public void setText(CharSequence t, android.widget.TextView.BufferType type) {
+            final boolean changed = !android.text.TextUtils.equals(getText(), t);
             super.setText(t, type);
-            startMs = android.os.SystemClock.uptimeMillis();
+            // 6.7.43：内容没变绝不重置滚动起点（否则每次面板刷新都把跑马灯拉回开头，看着像不滚）
+            if (changed) startMs = android.os.SystemClock.uptimeMillis();
             invalidate();
         }
 
@@ -1293,13 +1295,12 @@ final class LegacyLayout {
         final String fpl = state == null || state.favPosLabel == null || state.favPosLabel.isEmpty()
                 ? "我喜欢" : state.favPosLabel;
         // 6.5.95：本地音源时这一行变成「本地目录」入口（SAF 文件夹选择器）
-        final TextView favRow = label(ctx, localSrc ? "本地目录：点此添加" : "收藏位置：" + fpl,
+        final TextView favRow = marqueeLabelRaw(ctx, localSrc ? "本地目录：点此添加" : "收藏位置：" + fpl,
                 12f, C_TEXT_DIM, false);
         favRow.setGravity(Gravity.CENTER_VERTICAL);
         favRow.setPadding(D(ctx, 10f), 0, D(ctx, 10f), 0);
         favRow.setBackground(bg(C_FIELD, D(ctx, 10f)));
         favRow.setSingleLine(true);
-        favRow.setEllipsize(android.text.TextUtils.TruncateAt.END);
         click(favRow, localSrc ? "localpage.open" : "favpos.pick");   // 6.7.35：本地源改成打开目录管理页
         addChild(mine, favRow, 0, D(ctx, 34f), w, D(ctx, 30f));
 
@@ -1751,7 +1752,22 @@ final class LegacyLayout {
     private static void fillFavPosSheet(final Context ctx, final LinearLayout body, final UiState state) {
         final String[] names = state == null ? new String[0] : state.favPickNames;
         if (names == null || names.length == 0) {
-            addQueueHint(ctx, body, "正在加载歌单…");
+            final String err = state == null || state.favPickError == null ? "" : state.favPickError;
+            if (!err.isEmpty()) {
+                addQueueHint(ctx, body, err);
+                final LinearLayout retry = new LinearLayout(ctx);
+                retry.setGravity(Gravity.CENTER_VERTICAL);
+                retry.setPadding(D(ctx, 12f), 0, D(ctx, 8f), 0);
+                retry.setBackground(bg(mix(C_FIELD, C_ACCENT, 0.16f), D(ctx, 10f)));
+                retry.addView(labelRaw(ctx, "点击重新加载", 13f, C_ACCENT, true),
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                click(retry, "favpos.retry");
+                final LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, D(ctx, 44f));
+                body.addView(retry, rlp);
+            } else {
+                addQueueHint(ctx, body, "正在加载歌单…");
+            }
             return;
         }
         for (int i = 0; i < names.length; i++) {
@@ -1762,10 +1778,9 @@ final class LegacyLayout {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(D(ctx, 12f), 0, D(ctx, 8f), 0);
             row.setBackground(bg(sel ? mix(C_FIELD, C_ACCENT, 0.16f) : C_FIELD, D(ctx, 10f)));
-            final TextView name = labelRaw(ctx, names[i] == null ? "" : names[i], 13f,
+            final TextView name = marqueeLabelRaw(ctx, names[i] == null ? "" : names[i], 13f,
                     sel ? C_ACCENT : C_TEXT, sel);
             name.setSingleLine(true);
-            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
             row.addView(name, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (sel) {

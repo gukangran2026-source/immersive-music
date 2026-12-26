@@ -2025,7 +2025,7 @@ final class ComponentFactory {
                     final float tBase = top + rowH * 0.36f + tp.getTextSize() * 0.36f;
                     final float sBase = top + rowH * 0.70f + sp.getTextSize() * 0.36f;
                     drawRowTitle(canvas, title, rowLeft, tBase, rowAvail, tp);
-                    drawFittedText(canvas, sub, rowLeft, sBase, rowAvail, sp);
+                    drawRowTitle(canvas, sub, rowLeft, sBase, rowAvail, sp);
                 } else {
                     drawRowTitle(canvas, title, rowLeft, singleBaseline, rowAvail, tp);
                 }

@@ -1711,10 +1711,8 @@ public final class Backend {
     private static boolean spIdMatches(String a, String b) { return a != null && a.equals(b); }
     private static String sTrackTitleCache = "";
 
-    /** 6.5.62：googlevideo 不带 UA / Range 会 403；带 UA+Range 才给 206。 */
-    /** 6.5.62：googlevideo 不带 UA / Range 会 403；带 UA+Range 才给 206。
-     *  6.5.65：无 PO token 只能拿到前 1MB（offset 超过 1MB 一律 403），请求有界 0-1048575 并检查是否拿全。 */
-    private static byte[] ytHttpBytes(String url) throws Exception {
+    /** 6.7.48：恢复 6.7.41 原版单次整流下载（回滚 6.7.47 分段下载，>1MB 偏移会被 403）。 */
+private static byte[] ytHttpBytes(String url) throws Exception {
         Exception last = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             try { return ytHttpBytesOnce(url); }
@@ -1733,8 +1731,6 @@ public final class Backend {
         throw (last == null ? new Exception("DNS 失败") : last);
     }
 
-    /** 6.5.73：带 PO token（sLastYtPotUsed）时请求整首（Range: bytes=0-），
-     *  否则退回老策略：只求前 1MB 并检查 Content-Range 是否拿全。 */
     private static byte[] ytHttpBytesOnce(String url) throws Exception {
         final boolean full = sLastYtPotUsed;
         final java.net.HttpURLConnection c =
@@ -1810,37 +1806,517 @@ public final class Backend {
         return f.getAbsolutePath();
     }
 
-    /** 6.5.53：Spotify 曲目通过 YouTube Music 音源取流（Spotube 模式）。 */
-    private static String spStreamViaYouTube(String spId, String title, String artist) throws Exception {
-        String t = title, a = artist;
-        if (t == null || t.isEmpty()) {
-            int k = DP.indexOf(spId);
-            if (k >= 0 && k < DT.size()) {
-                t = DT.get(k);
-                if (k < DA.size()) a = DA.get(k);
+    /** 6.7.44：Spotify → YouTube 匹配结果（同一首原版的 vid 与时长）。 */
+    private static final class SpYtMatch {
+        String vid = "";
+        String title = "";
+        String artist = "";
+        long durMs = 0L;
+        long refDurMs = 0L;
+        String qTitle = "";
+        String qArtist = "";
+        int score = 0;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean sFgSpDownloading = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.Map<String, SpYtMatch> sSpMatchCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Long> sSpDurCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class YtCand {
+        String vid = "", t = "", a = "";
+        long durMs = 0L;
+    }
+
+    /** 6.7.44：传统简转换（消除繁简差异导致漏掉原唱、误中翻唱）。 */
+    private static volatile android.icu.text.Transliterator sT2STl = null;
+    private static String toSimp(String s) {
+        if (s == null || s.isEmpty()) return s == null ? "" : s;
+        try {
+            if (sT2STl == null) {
+                synchronized (Backend.class) {
+                    if (sT2STl == null) sT2STl = android.icu.text.Transliterator.getInstance("Traditional-Simplified");
+                }
+            }
+            synchronized (sT2STl) {
+                return sT2STl.transliterate(s);
+            }
+        } catch (Throwable t) { return s; }
+    }
+
+    private static String stripParen(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[\\(（\\[【][^\\(\\)（）\\[\\]【】]*[\\)\\]】]", " ").replaceAll("\\s{2,}", " ").trim();
+    }
+
+    /** 严格歌名匹配：全名规范化相等、或去括号副标题后规范化相等；拒绝短词被子串包含误判（如 Peter Pan）。 */
+    private static boolean titleMatchStrict(String a, String b) {
+        if (a == null || b == null) return false;
+        String x0 = a.trim(), y0 = b.trim();
+        // LRCLIB 有些标题是「歌手 - 歌名」格式
+        int dash = y0.indexOf(" - ");
+        if (dash > 0 && dash < y0.length() - 3) {
+            String tail = y0.substring(dash + 3).trim();
+            if (!tail.isEmpty()) y0 = tail;
+        }
+        String fx = normTitle(toSimp(x0)), fy = normTitle(toSimp(y0));
+        if (fx.isEmpty() || fy.isEmpty()) return false;
+        if (fx.equals(fy)) return true;
+        String nx = normTitle(toSimp(stripParen(x0))), ny = normTitle(toSimp(stripParen(y0)));
+        return !nx.isEmpty() && nx.equals(ny);
+    }
+
+    /** 歌手匹配：支持多歌手分隔、繁简统一、拉丁姓/名倒序（Wong, Faye）及英文 token 重合。 */
+    private static boolean artistMatch(String a, String b) {
+        if (a == null || b == null) return false;
+        final String x = toSimp(a).toLowerCase(), y = toSimp(b).toLowerCase();
+        final String nx = normTitle(x), ny = normTitle(y);
+        if (nx.isEmpty() || ny.isEmpty()) return true;   // 有一侧缺歌手时不单独否决，交给歌名+时长
+        if (nx.equals(ny) || nx.contains(ny) || ny.contains(nx)) return true;
+        final String[] as = x.split("[,/、，；;]| feat\\.? | ft\\.? | & | 和 ", -1);
+        for (String pa : as) {
+            final String na = normTitle(pa);
+            if (na.length() >= 2 && (ny.contains(na) || (ny.length() >= 2 && ny.length() < na.length() && na.contains(ny)))) return true;
+            // 拉丁词 token（长度>=4）重合，处理 "Wong, Faye" vs "Faye Wong"
+            for (String tokA : pa.replaceAll("[^a-zA-Z\\u4e00-\\u9fff ]", " ").trim().split("\\s+")) {
+                if (tokA.length() < 4) continue;
+                if (y.contains(tokA.toLowerCase())) return true;
             }
         }
-        // 若依然没拿到歌名（例如历史队列恢复），用 GraphQL getTrack 查回歌名歌手
-        if (t == null || t.isEmpty()) {
+        return false;
+    }
+
+    private static final String[] SP_BAD_VER = {
+            "slowed", "sped up", "speed up", "sped", "nightcore", "reverb", "8d audio", "8d",
+            "karaoke", "instrumental", "伴奏", "翻唱", "cover", "remix", "混音",
+            "live", "现场", "现场版", "dj版", "mashup", "acoustic", "unplugged"
+    };
+
+    private static int verPenalty(String origT, String candT) {
+        final String lo = origT == null ? "" : origT.toLowerCase();
+        final String lc = candT == null ? "" : candT.toLowerCase();
+        int pen = 0;
+        for (String w : SP_BAD_VER) {
+            if (lc.contains(w) && !lo.contains(w)) pen += 80;
+            else if (lc.contains(w) && lo.contains(w)) pen -= 20;   // 原曲本身就标注了 Remix/Live 版本，匹配加分
+        }
+        if (lc.contains("lyric video") || lc.contains("lyrics on screen")) pen += 20;
+        return pen;
+    }
+
+    private static long parseMinSec(String s) {
+        if (s == null) return 0L;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d{1,3}):(\\d{2})\\s*$").matcher(s.trim());
+        if (!m.find()) return 0L;
+        try {
+            long sec = Long.parseLong(m.group(1)) * 60L + Long.parseLong(m.group(2));
+            return sec > 20L ? sec * 1000L : 0L;
+        } catch (Throwable t) { return 0L; }
+    }
+
+    /** 仅歌曲搜索（params 过滤掉视频/播客/电台/专辑），解析标题、歌手、时长。 */
+    private static ArrayList<YtCand> ytSearchSongsOnly(String q) {
+        final ArrayList<YtCand> out = new ArrayList<>();
+        try {
+            final JSONObject body = new JSONObject();
+            body.put("query", q);
+            body.put("params", "EgWKAQIIAWoKEAkQBRAKEAMQBA==");
+            final JSONObject j = ytCallFast("search", body);
+            final ArrayList<JSONObject> list = new ArrayList<>();
+            ytCollectAll(j, "musicResponsiveListItemRenderer", list);
+            for (JSONObject r : list) {
+                final String vid = r.optJSONObject("playlistItemData") == null ? ""
+                        : r.optJSONObject("playlistItemData").optString("videoId", "");
+                if (vid.isEmpty()) continue;
+                final String title = ytCol(r.optJSONArray("flexColumns"), 0);
+                if (title.isEmpty()) continue;
+                final ArrayList<String> parts = ytParts(ytCol(r.optJSONArray("flexColumns"), 1));
+                boolean noise = false;
+                for (String p0 : parts) {
+                    final String p = p0.trim();
+                    if (ytIsNoiseLabel(p) || "分集".equals(p) || "播客".equals(p)
+                            || "Episode".equalsIgnoreCase(p) || "Podcast".equalsIgnoreCase(p)) { noise = true; break; }
+                }
+                if (noise) continue;
+                int st = 0;
+                if (!parts.isEmpty() && ytIsSongLabel(parts.get(0))) st = 1;
+                String artist = "";
+                long durMs = 0L;
+                for (int i = st; i < parts.size(); i++) {
+                    final String part = parts.get(i).trim();
+                    final long d = parseMinSec(part);
+                    if (d > 0) { if (durMs <= 0) durMs = d; continue; }
+                    final String low = part.toLowerCase();
+                    if (part.indexOf("次观看") >= 0 || part.indexOf("观看") >= 0 || low.contains("views") || low.contains("plays")) continue;
+                    if (artist.isEmpty()) artist = part;
+                }
+                // 时长有时在 fixedColumns[0]
+                if (durMs <= 0) {
+                    try {
+                        final JSONArray fcFix = r.optJSONArray("fixedColumns");
+                        if (fcFix != null && fcFix.length() > 0) {
+                            final JSONObject tx = fcFix.optJSONObject(0).optJSONObject("musicResponsiveListItemFixedColumnRenderer").optJSONObject("text");
+                            String ft = tx.optString("simpleText", "");
+                            if (ft.isEmpty()) {
+                                final JSONArray runs = tx.optJSONArray("runs");
+                                if (runs != null) for (int i = 0; i < runs.length(); i++) ft += runs.optJSONObject(i).optString("text", "");
+                            }
+                            durMs = parseMinSec(ft);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                final YtCand c = new YtCand();
+                c.vid = vid; c.t = title; c.a = artist; c.durMs = durMs;
+                out.add(c);
+            }
+        } catch (Throwable t) {
+            favLog("ytSearchSongsOnly ERR q=" + q + " " + t);
+        }
+        return out;
+    }
+
+    /** 6.7.46：普通 ytSearch 兜底（仅歌曲筛选返回空时），逐项过滤噪声标签。 */
+    private static ArrayList<YtCand> ytSearchSongsFallback(String q) {
+        final ArrayList<YtCand> out = new ArrayList<>();
+        try {
+            final Page p = ytSearch(q);
+            for (int i = 0; i < p.p.size(); i++) {
+                final String vid = p.p.get(i);
+                final String title = p.t.get(i);
+                if (vid == null || vid.isEmpty() || title == null || title.isEmpty()) continue;
+                final YtCand c = new YtCand();
+                c.vid = vid; c.t = title;
+                c.a = i < p.a.size() ? p.a.get(i) : "";
+                // 时长不在 ytSearch 的 flexColumns 结构里时留 0，由打分按歌手权重处理
+                out.add(c);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    /** 网易云搜索候选（带原曲时长 dt 与原生歌手名），用于交叉确认原曲时长和中文歌手名。 */
+    private static final class NeCand {
+        String id = "", t = "", a = "";
+        long durMs = 0L;
+    }
+
+    private static ArrayList<NeCand> neSearchMeta(String q) {
+        final ArrayList<NeCand> out = new ArrayList<>();
+        try {
+            final JSONObject j = new JSONObject(fastHttp("GET",
+                    "https://music.163.com/api/cloudsearch/pc?s=" + java.net.URLEncoder.encode(q, "UTF-8")
+                            + "&type=1&limit=15&offset=0", neH(), null));
+            final JSONArray arr = j.optJSONObject("result") == null ? null : j.optJSONObject("result").optJSONArray("songs");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                final JSONObject s = arr.optJSONObject(i);
+                if (s == null) continue;
+                final NeCand c = new NeCand();
+                c.id = String.valueOf(s.optLong("id", 0));
+                c.t = s.optString("name", "");
+                c.a = artistOf(s);
+                c.durMs = s.optLong("dt", 0L);
+                if (!c.t.isEmpty() && !"0".equals(c.id)) out.add(c);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static long neMetaPickRef(String title, String artist, ArrayList<NeCand> list, String[] nativeOut) {
+        long bestDur = 0L; int bestSc = -9999;
+        for (NeCand c : list) {
+            if (!titleMatchStrict(title, c.t) && !titleMatchStrict(toSimp(title), c.t)) continue;
+            int sc = 60;
+            if (normTitle(toSimp(stripParen(title))).equals(normTitle(toSimp(stripParen(c.t))))) sc += 40;
+            if (artistMatch(artist, c.a)) sc += 80;
+            sc -= verPenalty(title, c.t);
+            if (sc > bestSc) { bestSc = sc; bestDur = c.durMs; nativeOut[0] = c.a; }
+        }
+        // 原生歌手名（即便 Spotify 给的是英文歌手名，只要歌名严格匹配，第 1~3 名通常是原曲）
+        return bestSc >= 90 ? bestDur : 0L;
+    }
+
+    /** 6.7.46：从网易云候选中按「歌名严格匹配 + 与原曲参考时长最接近（<=12s）」挑出原唱原生歌手名与精确时长。 */
+    private static void nePickNativeArtistAndDur(String title, long refDurMs, ArrayList<NeCand> list, String[] outNativeA, long[] outDur) {
+        long bestDiff = Long.MAX_VALUE; int bestSc = -1;
+        for (NeCand c : list) {
+            if (!titleMatchStrict(title, c.t) && !titleMatchStrict(toSimp(title), c.t)) continue;
+            final long diff = (refDurMs > 0L && c.durMs > 0L) ? Math.abs(c.durMs - refDurMs) : 3000L;
+            if (refDurMs > 0L && diff > 15000L) continue;
+            int sc = 100;
+            if (c.durMs > 0L && refDurMs > 0L && diff <= 4000L) sc += 80;   // 毫秒级接近原版 -> 原唱铁证
+            if (normTitle(toSimp(stripParen(c.t))).equals(normTitle(toSimp(stripParen(title))))) sc += 30;
+            sc -= verPenalty(title, c.t);
+            if (bestSc < 0 || sc > bestSc || (sc == bestSc && diff < bestDiff)) {
+                bestSc = sc; bestDiff = diff;
+                if (outNativeA.length > 0) outNativeA[0] = c.a;
+                if (outDur.length > 0) outDur[0] = c.durMs;
+            }
+        }
+    }
+
+    /** 6.7.45：匹配/歌词查询专用快速请求——5s 连接 / 8s 读取、最多重试 1 次，杜绝慢接口把点歌拖成几分钟。 */
+    private static String fastHttp(String method, String url, String headers, String body) throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(5000);
+                c.setReadTimeout(8000);
+                c.setRequestMethod(method);
+                c.setInstanceFollowRedirects(true);
+                if (headers != null) {
+                    for (String line : hdrSplit(headers.replace("\\n", "\n"))) {
+                        if (line == null) continue;
+                        int k = line.indexOf(':');
+                        if (k > 0) c.setRequestProperty(line.substring(0, k).trim(), line.substring(k + 1).trim());
+                    }
+                }
+                if (body != null) {
+                    c.setDoOutput(true);
+                    final byte[] b = body.getBytes("UTF-8");
+                    c.getOutputStream().write(b);
+                }
+                final int code = c.getResponseCode();
+                java.io.InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+                if (is == null) throw new Exception("HTTP " + code);
+                final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                final byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) bos.write(buf, 0, n);
+                try { is.close(); } catch (Throwable ignored) {}
+                c.disconnect();
+                final String txt = bos.toString("UTF-8");
+                if (code >= 200 && code < 300) return txt;
+                throw new Exception("HTTP " + code + " " + txt.substring(0, Math.min(80, txt.length())));
+            } catch (Throwable t) {
+                last = t instanceof Exception ? (Exception) t : new Exception(String.valueOf(t));
+                try { if (c != null) c.disconnect(); } catch (Throwable ignored) {}
+                if (attempt == 0) try { Thread.sleep(300L); } catch (Throwable ignored) {}
+            }
+        }
+        throw new Exception(String.valueOf(last));
+    }
+
+    private static JSONObject ytCallFast(String path, JSONObject body) throws Exception {
+        final JSONObject ctx = new JSONObject();
+        final JSONObject client = new JSONObject();
+        client.put("clientName", "WEB_REMIX");
+        client.put("clientVersion", "1.20250101.00.00");
+        client.put("hl", "zh-CN");
+        client.put("gl", "US");
+        ctx.put("client", client);
+        body.put("context", ctx);
+        final StringBuilder hs = new StringBuilder();
+        hs.append("Content-Type: application/json\nX-YouTube-Client-Name: 67\nX-YouTube-Client-Version: 1.20250101.00.00\nUser-Agent: ").append(ua());
+        final String ckh = ytCookieHeader();
+        if (!ckh.isEmpty()) hs.append("\nCookie: ").append(ckh);
+        return new JSONObject(fastHttp("POST", "https://music.youtube.com/youtubei/v1/" + path, hs.toString(), body.toString()));
+    }
+
+    private static long findSpDurationDeep(Object node, int depth) {
+        if (node == null || depth > 22) return 0L;
+        try {
+            if (node instanceof JSONObject) {
+                final JSONObject o = (JSONObject) node;
+                if (o.has("totalMilliseconds")) {
+                    long v = o.optLong("totalMilliseconds", 0L);
+                    if (v > 20000L && v < 3600000L) return v;
+                }
+                final JSONArray keys = o.names();
+                if (keys != null) {
+                    for (int i = 0; i < keys.length(); i++) {
+                        final String k = keys.optString(i);
+                        if ("coverArt".equals(k) || "images".equals(k) || "profile".equals(k)) continue;
+                        long v = findSpDurationDeep(o.opt(k), depth + 1);
+                        if (v > 0) return v;
+                    }
+                }
+            } else if (node instanceof JSONArray) {
+                final JSONArray a = (JSONArray) node;
+                for (int i = 0; i < a.length(); i++) {
+                    long v = findSpDurationDeep(a.opt(i), depth + 1);
+                    if (v > 0) return v;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    private static long spTrackDurationMs(String spId, String title, String artist) {
+        final String key = spId == null ? "" : spId;
+        Long cached = sSpDurCache.get(key);
+        if (cached != null && cached.longValue() > 0L) return cached.longValue();
+        long d = 0L;
+        try {
+            if (key.length() >= 16) {
+                final String tok = spToken();
+                final String vars = java.net.URLEncoder.encode("{\"uri\":\"spotify:track:" + key + "\"}", "UTF-8");
+                final String ext = java.net.URLEncoder.encode("{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b\"}}", "UTF-8");
+                final String u = "https://api-partner.spotify.com/pathfinder/v1/query?operationName=getTrack&variables=" + vars + "&extensions=" + ext;
+                final String raw = fastHttp("GET", u, "User-Agent: " + ua() + "\nAuthorization: Bearer " + tok + "\nApp-Platform: WebPlayer", null);
+                final JSONObject g = new JSONObject(raw).optJSONObject("data");
+                if (g != null) d = findSpDurationDeep(g, 0);
+            }
+        } catch (Throwable ignored) {}
+        if (d <= 0L) {
+            try { d = neMetaPickRef(title, artist, neSearchMeta((title + " " + artist).trim()), new String[1]); }
+            catch (Throwable ignored) {}
+        }
+        if (d > 0L) sSpDurCache.put(key, Long.valueOf(d));
+        return d;
+    }
+
+    private static int scoreYtForSp(String t, String a, String nativeA, long refDurMs, YtCand c) {
+        if (!titleMatchStrict(t, c.t) && !titleMatchStrict(toSimp(t), c.t)) return -9999;
+        int sc = 80;
+        if (normTitle(toSimp(stripParen(t))).equals(normTitle(toSimp(stripParen(c.t))))) sc += 30;
+        final boolean am = artistMatch(a, c.a)
+                || (nativeA != null && !nativeA.isEmpty() && artistMatch(nativeA, c.a));
+        final boolean durKnown = refDurMs > 0L && c.durMs > 0L;
+        long diffSec = durKnown ? Math.abs(c.durMs - refDurMs) / 1000L : -1L;
+        if (am) {
+            sc += 60;
+            if (durKnown) {
+                if (diffSec <= 8L) sc += 100;
+                else if (diffSec <= 15L) sc += 40;
+                else if (diffSec > 35L) sc -= 200;
+            }
+        } else if (durKnown && diffSec <= 8L) {
+            // 跨语言歌手名（英文↔中文↔日文罗马音）文字对不上，但歌名严格相同且时长差 <=8 秒：视为高度可信，不重罚
+            sc += 65;
+        } else if (durKnown && diffSec <= 15L) {
+            sc += 20;
+        } else {
+            // 歌手对不上且时长也不能证明是同一版 -> 强烈抑制（同名翻唱基本落在这里）
+            sc -= 150;
+        }
+        sc -= verPenalty(t, c.t);
+        return sc;
+    }
+
+    /** 6.7.44：为 Spotify 曲目挑选严格匹配原版的 YouTube 歌曲音轨（带结果缓存与三重校验）。 */
+    private static final java.util.Map<String, java.util.concurrent.FutureTask<SpYtMatch>> sSpMatchInFlight =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static SpYtMatch spPickYtMatch(final String spId, final String title, final String artist) throws Exception {
+        final String key = spId == null ? "" : spId;
+        SpYtMatch hit = sSpMatchCache.get(key);
+        if (hit != null && hit.vid != null && !hit.vid.isEmpty()) return hit;
+        java.util.concurrent.FutureTask<SpYtMatch> fut = sSpMatchInFlight.get(key);
+        if (fut != null) {
+            try { return fut.get(45L, java.util.concurrent.TimeUnit.SECONDS); }
+            catch (Throwable t) { return spPickYtMatchInner(spId, title, artist); }
+        }
+        fut = new java.util.concurrent.FutureTask<>(new java.util.concurrent.Callable<SpYtMatch>() {
+            @Override public SpYtMatch call() throws Exception {
+                return spPickYtMatchInner(spId, title, artist);
+            }
+        });
+        sSpMatchInFlight.put(key, fut);
+        fut.run();
+        try {
+            return fut.get(45L, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            sSpMatchInFlight.remove(key, fut);
+        }
+    }
+
+    private static SpYtMatch spPickYtMatchInner(String spId, String title, String artist) throws Exception {
+        SpYtMatch hit = sSpMatchCache.get(spId == null ? "" : spId);
+        if (hit != null && hit.vid != null && !hit.vid.isEmpty()) return hit;
+        String t = title == null ? "" : title.trim();
+        String a = artist == null ? "" : artist.trim();
+        if (t.isEmpty()) {
+            int k = DP.indexOf(spId);
+            if (k >= 0 && k < DT.size()) { t = DT.get(k); if (k < DA.size()) a = DA.get(k); }
+        }
+        if (t.isEmpty()) {
             try {
                 JSONObject d = spGqlChecked("getTrack", "{\"uri\":\"spotify:track:" + spId + "\"}",
                         "e7b1bf4e95cb3d733d48b442f93006e9712fd504e8b88d7a82e6e3bac9306a6b");
                 Page p = new Page();
                 collectSpTracks(d, p, 0);
-                if (!p.t.isEmpty()) {
-                    t = p.t.get(0); a = p.a.get(0);
-                    rememberCover(5, spId, spFindUrlDeep(d, 0));
-                }
+                if (!p.t.isEmpty()) { t = p.t.get(0); a = p.a.get(0); }
             } catch (Throwable ignored) {}
         }
-        String q = ((t == null ? "" : t) + " " + (a == null ? "" : a)).trim();
-        if (q.isEmpty()) throw new Exception("Spotify曲目缺少歌名信息");
-        Page sr = ytSearch(q);
-        if (sr.t.isEmpty() && t != null) sr = ytSearch(t);
-        if (sr.t.isEmpty()) throw new Exception("YouTube 未找到对应音轨: " + q);
-        String vid = sr.p.get(0);
-        try { rememberCover(5, spId, "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg"); } catch (Throwable ignored) {}
-        return ytStream(vid);
+        if (t.isEmpty()) throw new Exception("Spotify曲目缺少歌名信息");
+        // 保留括号中的版本信息用于版本惩罚判断（例如原曲本身就是 Live/Remix 时不罚），搜索词用去括号主标题
+        final String origFullT = t;
+        t = stripParen(t);
+
+        // 1) 参考时长：Spotify getTrack（失败先用网易云 dt 粗估）
+        long refDur = spTrackDurationMs(spId, t, a);
+        String nativeA = a;
+        try {
+            final ArrayList<NeCand> nc = neSearchMeta((toSimp(t) + " " + a).trim());
+            final ArrayList<NeCand> nc2 = neSearchMeta(toSimp(t));
+            final ArrayList<NeCand> all = new ArrayList<>(nc);
+            for (NeCand c : nc2) {
+                boolean dup = false;
+                for (NeCand d : all) if (c.t.equals(d.t) && c.a.equals(d.a) && c.durMs == d.durMs) { dup = true; break; }
+                if (!dup) all.add(c);
+            }
+            final String[] naOut = new String[]{nativeA};
+            final long[] ndOut = new long[]{refDur};
+            nePickNativeArtistAndDur(t, refDur, all, naOut, ndOut);
+            if (naOut[0] != null && !naOut[0].isEmpty()) nativeA = naOut[0];
+            if (ndOut[0] > 0L && (refDur <= 0L || Math.abs(refDur - ndOut[0]) <= 15000L)) refDur = ndOut[0];
+        } catch (Throwable e) {
+            favLog("spMatch neMeta ERR t=" + t + " " + e);
+        }
+
+        final java.util.LinkedHashMap<String, YtCand> pool = new java.util.LinkedHashMap<>();
+        final String simpT = toSimp(t);
+        final String q1 = (t + " " + a).trim();
+        for (YtCand c : ytSearchSongsOnly(q1)) pool.put(c.vid, c);
+        final String q2 = (simpT + " " + nativeA).trim();
+        if (!q2.equals(q1)) {
+            for (YtCand c : ytSearchSongsOnly(q2)) pool.put(c.vid, c);
+        }
+        // 「仅歌曲」筛选若异常返回 0 条，用普通 ytSearch 兜底（代码内再过滤一次视频/播客标签）
+        if (pool.isEmpty()) {
+            for (YtCand c : ytSearchSongsFallback(q1)) pool.put(c.vid, c);
+            if (pool.isEmpty()) for (YtCand c : ytSearchSongsFallback(q2)) pool.put(c.vid, c);
+        }
+
+        YtCand best = null; int bestSc = -99999;
+        for (YtCand c : pool.values()) {
+            final int sc = scoreYtForSp(origFullT, a, nativeA, refDur, c);
+            if (sc > bestSc) { bestSc = sc; best = c; }
+        }
+        // 总分达到 160 才接受（歌手对得上 或 歌名严格相同且时长差 <=8s，且无版本冲突）
+        if (best == null || bestSc < 160 || (!titleMatchStrict(origFullT, best.t) && !titleMatchStrict(toSimp(origFullT), best.t))) {
+            favLog("spMatch REJECT no match t=" + t + " a=" + a + " nativeA=" + nativeA
+                    + " refDur=" + refDur + " bestSc=" + bestSc
+                    + (best != null ? " best=" + best.t + "/" + best.a + " dur=" + best.durMs : ""));
+            throw new Exception("YouTube 未找到与原版匹配的音源: " + t);
+        }
+        if (refDur > 0L && best.durMs > 0L && Math.abs(best.durMs - refDur) > 20000L) {
+            favLog("spMatch REJECT dur diff t=" + t + " refDur=" + refDur + " candDur=" + best.durMs);
+            throw new Exception("候选音轨时长与原版差异过大，拒绝播放错误音轨: " + t);
+        }
+        final SpYtMatch m = new SpYtMatch();
+        m.vid = best.vid; m.title = best.t; m.artist = best.a; m.durMs = best.durMs;
+        m.refDurMs = refDur; m.qTitle = t; m.qArtist = a; m.score = bestSc;
+        if (spId != null && !spId.isEmpty()) sSpMatchCache.put(spId, m);
+        favLog("spMatch OK t=" + t + " -> vid=" + m.vid + " (" + m.title + " / " + m.artist + ") dur="
+                + m.durMs + " refDur=" + refDur + " score=" + bestSc);
+        try { rememberCover(5, spId, "https://i.ytimg.com/vi/" + m.vid + "/hqdefault.jpg"); } catch (Throwable ignored) {}
+        return m;
+    }
+
+    /** 下载匹配到的音轨到按 (spId, vid) 区分的缓存文件；旧错缓存键 sp_xxx 不再使用、也不删除文件。 */
+    private static String spMatchedStreamLocal(String spId, String title, String artist) throws Exception {
+        final SpYtMatch m = spPickYtMatch(spId, title, artist);
+        return ytDownloadStream(ytStream(m.vid), "spv2_" + spId + "_" + m.vid);
+    }
+
+    private static String spStreamViaYouTube(String spId, String title, String artist) throws Exception {
+        final SpYtMatch m = spPickYtMatch(spId, title, artist);
+        return ytStream(m.vid);
     }
 
     /** 6.5.54：YT 直链播放时带的 UA（与取流时 ANDROID 客户端一致）。 */
@@ -2494,7 +2970,7 @@ public final class Backend {
     }
 
     private static void selfTest() {
-        spDiag("SELFTEST 6.7.41 start");
+        spDiag("SELFTEST 6.7.48 start");
         try { spDiag("activity=" + (sActivity == null ? "null" : sActivity.getClass().getName())); }
         catch (Throwable ignored) {}
         try {
@@ -3664,7 +4140,6 @@ public final class Backend {
                 if (pls[i] == null || pls[i].length < 2 || pls[i][1] == null || pls[i][1].isEmpty()) continue;
                 String n0 = pls[i][0] == null ? "" : pls[i][0].trim();
                 if (n0.isEmpty()) n0 = "歌单";
-                if (n0.length() > 12) n0 = n0.substring(0, 12) + "…";
                 nm.add(n0); id.add(pls[i][1]);
                 desc.add(pls[i].length > 2 && pls[i][2] != null ? pls[i][2] : "");
             }
@@ -4350,11 +4825,10 @@ public final class Backend {
                         String lastE = "";
                         for (int attempt = 0; attempt < 3 && local == null; attempt++) {
                             try {
-                                String url = spStreamViaYouTube(id, tt, aa);
-                                if (seq != sPlaySeq) return;
-                                local = ytDownloadStream(url, "sp_" + id);
+                                local = spMatchedStreamLocal(id, tt, aa);
                             } catch (Throwable te) {
                                 lastE = String.valueOf(te);
+                                favLog("spAudio attempt " + attempt + " fail id=" + id + " " + lastE);
                                 try { Thread.sleep(700L); } catch (Throwable ignored) {}
                             }
                         }
@@ -5523,58 +5997,161 @@ public final class Backend {
         return t == null ? "" : t;
     }
 
-    /** 收藏位置选择弹层的数据（我喜欢 + 当前源歌单）。6.5.20 */
     private static final java.util.ArrayList<String> sFavPickNames = new java.util.ArrayList<>();
     private static final java.util.ArrayList<String> sFavPickIds = new java.util.ArrayList<>();
+    private static final java.util.HashMap<Integer, java.util.HashSet<String>> sFavSet =
+            new java.util.HashMap<>();
+    private static final java.util.HashMap<Integer, Long> sFavSetAt = new java.util.HashMap<>();
+
+    /** 6.7.42：默认喜欢位置统一判定（空串与真实默认 id 等价，兼容旧 prefs）。 */
+    private static boolean isDefaultFavTarget(int src, String tg) {
+        if (tg == null || tg.isEmpty()) return true;
+        try {
+            if (src == 0 || src == 1) {
+                final String def = kgDefaultListId(src);
+                return def != null && !def.isEmpty() && def.equals(kgNumericListId(src, tg));
+            }
+            if (src == 2) {
+                final String def = neDefaultListId();
+                return def != null && !def.isEmpty() && def.equals(tg);
+            }
+            if (src == 4) return "201".equals(tg) || "201:0".equals(tg) || "201:201".equals(tg);
+            if (src == 5) return "collection".equals(tg);
+            if (src == 6) return "VLLM".equals(tg);
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static final String[] sDefaultFavLabel = {
+            "我喜欢", "我喜欢", "我喜欢", "我喜欢", "我喜欢", "我喜欢", "喜欢的音乐"
+    };
+
+    private static String defaultFavLabel(int src) {
+        if (src < 0 || src > 6) return "我喜欢";
+        final String d = sDefaultFavLabel[src];
+        return (d == null || d.isEmpty()) ? "我喜欢" : d;
+    }
 
     private static String favTargetLabel(int src) {
         if (src < 0 || src > 6) return "我喜欢";
+        if (isDefaultFavTarget(src, favTarget(src))) return defaultFavLabel(src);
         final String nm = sFavTargetName[src];
-        return (nm == null || nm.isEmpty()) ? "我喜欢" : nm;
+        if (nm != null && !nm.isEmpty()) return nm;
+        return defaultFavLabel(src);
     }
 
-    /** 点「收藏位置」：拉该源歌单目录，交给 UI 弹选择层。 */
+    private static final java.util.concurrent.atomic.AtomicInteger sFavPickSeq =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /** 点「收藏位置」：拉该源可写自建歌单目录（第 0 项唯一「我喜欢」），交给 UI 弹选择层。 */
     private static void favPosPickAsync() {
         final int src = sSource;
-        if (src == 4) { toast("QQ 暂只支持收藏到「我喜欢」"); return; }
+        final int seq = sFavPickSeq.incrementAndGet();
         sFavPickNames.clear();
         sFavPickIds.clear();
-        // 6.6.1：不再预设「我喜欢」—— 歌单没拉到时就是空的（用户要求诚实显示）
-        UiShell.setFavPick(new String[0], -1);
-        if (src == 3) {
-            toast("本地音乐没有收藏歌单");
+        if (src == 3) { UiShell.setFavPickError("本地音乐无收藏歌单，请用「本地目录」管理"); return; }
+        if (src < 0 || src > 6) { UiShell.setFavPickError("当前音源不支持收藏位置"); return; }
+        if (!loggedIn(src)) {
+            UiShell.setFavPickError(name(src) + " 尚未登录，请先登录账号");
             return;
         }
+        // 打开新列表时保留弹窗加载态（UI 本地已置空列表），后台拉完再推结果或明确错误。
         new Thread(new Runnable() { @Override public void run() {
             final java.util.ArrayList<String> names = new java.util.ArrayList<>();
             final java.util.ArrayList<String> ids = new java.util.ArrayList<>();
-            boolean ok = false;
+            String err = "";
             try {
+                String defId = "";
                 String[][] pls = null;
-                if (src == 2) pls = neOwnPlaylists();
-                else if (src == 0 || src == 1) pls = kgPlaylists();
-                else if (src == 6) pls = ytPlaylists();          // 6.5.88
-                else if (src == 5) pls = spPlaylists();          // 6.5.88
-                if (pls != null) {
-                    ok = true;
-                    // 6.6.1：真拉到了才把「我喜欢」放第一项
-                    names.add("我喜欢"); ids.add("");
+                if (src == 2) {
+                    defId = neDefaultListId();
+                    pls = neOwnPlaylists();
+                } else if (src == 0 || src == 1) {
+                    defId = kgDefaultListId(src);
+                    pls = kgFavTargetPlaylists(src);
+                } else if (src == 4) {
+                    defId = "201";
+                    pls = qqFavTargetPlaylists();
+                } else if (src == 6) {
+                    defId = "VLLM";
+                    pls = ytOwnPlaylists();
+                } else if (src == 5) {
+                    defId = "collection";
+                    pls = spPlaylists();
+                }
+                if (pls == null) {
+                    err = "歌单列表拉取失败（请检查网络后重试）";
+                } else {
+                    // 默认喜欢放且只放第 0 项；名字与「收藏」页里的真实名称保持一致（不再叫「我喜欢」却在库里叫别的）
+                    if (defId != null && !defId.isEmpty()) {
+                        String dl = defaultFavLabel(src);
+                        for (String[] pl0 : pls) {
+                            if (pl0 != null && pl0.length >= 2 && pl0[0] != null
+                                    && isDefaultFavTarget(src, pl0[1])) {
+                                dl = pl0[0];
+                                break;
+                            }
+                        }
+                        if (dl != null && !dl.isEmpty()) sDefaultFavLabel[src] = dl;
+                        dl = defaultFavLabel(src);
+                        names.add(dl); ids.add(defId);
+                        if (isDefaultFavTarget(src, favTarget(src))) {
+                            try { UiShell.setFavPosLabel(dl); } catch (Throwable ignored) {}
+                        }
+                    }
+                    final java.util.HashSet<String> seen = new java.util.HashSet<>();
+                    if (!defId.isEmpty()) seen.add(defId);
                     for (String[] pl : pls) {
                         if (pl == null || pl.length < 2 || pl[1] == null) continue;
-                        if (pl[1].isEmpty() || "201".equals(pl[1])) continue;
-                        names.add(pl[0]); ids.add(pl[1]);
+                        String pid = pl[1].trim();
+                        String nm = pl[0] == null ? "" : pl[0].trim();
+                        if (pid.isEmpty() || nm.isEmpty()) continue;
+                        // 归一化后排除默认喜欢本身，防两个「我喜欢」
+                        String normId = pid;
+                        if (src == 0 || src == 1) {
+                            String num = kgNumericListId(src, pid);
+                            if (defId.isEmpty() || defId.equals(num)) continue;
+                            normId = num;
+                            if (!normId.isEmpty()) pid = normId;
+                        } else if (src == 4) {
+                            if ("201".equals(pid) || pid.startsWith("201:")) continue;
+                        } else {
+                            if (isDefaultFavTarget(src, pid)) continue;
+                        }
+                        if (!seen.add(pid)) continue;
+                        names.add(nm); ids.add(pid);
                     }
+                    if (names.isEmpty()) err = "没有可写入的自建歌单（可先创建一个歌单）";
                 }
-            } catch (Throwable t) { favLog("favPosPick ERR " + t); }
-            if (!ok) { names.clear(); ids.clear(); }
-            sFavPickNames.clear(); sFavPickNames.addAll(names);
-            sFavPickIds.clear(); sFavPickIds.addAll(ids);
-            final int cur = ok ? sFavPickIds.indexOf(favTarget(src)) : -1;
-            final boolean fok = ok;
+            } catch (Throwable t) {
+                favLog("favPosPick ERR src=" + src + " " + t);
+                err = "歌单加载出错：" + String.valueOf(t.getMessage());
+            }
+            final String ferr = err;
             final String[] arr = names.toArray(new String[0]);
+            // 高亮计算放后台线程（默认喜欢判断、gid 归一化可能触发网络解析，绝不放主线程）
+            int cur = -1;
+            if (ferr.isEmpty() && !ids.isEmpty()) {
+                String curTg = favTarget(src);
+                if (isDefaultFavTarget(src, curTg)) {
+                    curTg = ids.get(0);
+                } else if (src == 0 || src == 1) {
+                    String num = kgNumericListId(src, curTg);
+                    if (!num.isEmpty()) curTg = num;
+                }
+                cur = ids.indexOf(curTg);
+            }
+            final int fcur = cur;
             sMain.post(new Runnable() { @Override public void run() {
-                UiShell.setFavPick(arr, cur);
-                if (!fok) toast("歌单没加载到");
+                // 序号不匹配说明用户又重开/重试了弹窗，旧结果直接丢弃。
+                if (seq != sFavPickSeq.get()) return;
+                sFavPickNames.clear(); sFavPickNames.addAll(names);
+                sFavPickIds.clear(); sFavPickIds.addAll(ids);
+                if (!ferr.isEmpty()) {
+                    UiShell.setFavPickError(ferr);
+                    return;
+                }
+                UiShell.setFavPick(arr, fcur);
             }});
         }}).start();
     }
@@ -5588,11 +6165,34 @@ public final class Backend {
         saveUiConfig();
         UiShell.setFavPosLabel(favTargetLabel(src));
         toast("收藏位置：" + favTargetLabel(src));
-        // 6.7.3：改了收藏位置 → 收藏集内容变了（要并上这个歌单的曲目），
-        // 清掉 30s 节流和歌单缓存并立即重拉，否则打开歌单时行爱心还是旧的。
+        // 6.7.42（规则 A）：换收藏位置立即清空旧位置遗留的爱心与本地保护标记，
+        // 拉新位置收藏集并单独确认当前播放曲是否在新歌单里。
         sFavSetAt.remove(src);
-        sSpPlCache.clear(); sSpPlCacheAt.clear();
+        sFavSet.remove(src);
+        sFavQueriedKey = "";
+        final String pre = src + ":";
+        for (java.util.Iterator<String> it = sFavLocalAt.keySet().iterator(); it.hasNext();) {
+            String k = it.next();
+            if (k != null && k.startsWith(pre)) it.remove();
+        }
+        for (java.util.Iterator<String> it = sFavIds.iterator(); it.hasNext();) {
+            String k = it.next();
+            if (k != null && k.startsWith(pre)) it.remove();
+        }
+        invalidateFavTargetCaches(src);
         refreshFavSetAsync(src);
+        final String pid = sPlayId;
+        final int psrc = sPlaySrc;
+        if (pid != null && !pid.isEmpty() && psrc == src) {
+            new Thread(new Runnable() { @Override public void run() {
+                boolean f = false;
+                try { f = isFavOnTarget(src, pid); } catch (Throwable ignored) {}
+                final boolean ff = f;
+                sMain.post(new Runnable() { @Override public void run() {
+                    if (src == sPlaySrc && pid.equals(sPlayId)) UiShell.setFavorited(ff);
+                }});
+            }}).start();
+        }
     }
 
     private static void favPosCycle() {
@@ -5629,10 +6229,99 @@ public final class Backend {
         }}).start();
     }
 
+    private static final String[] sKgDefListId = new String[2];
+    private static final long[] sKgDefListIdAt = new long[2];
+    private static final String[] sNeDefListId = new String[1];
+    private static long sNeDefListIdAt = 0L;
+    private static final java.util.HashMap<String, JSONArray> sKgTrackCache = new java.util.HashMap<>();
+    private static final java.util.HashMap<String, Long> sKgTrackCacheAt = new java.util.HashMap<>();
+    private static final java.util.HashMap<String, java.util.HashSet<String>> sNePlIdsCache =
+            new java.util.HashMap<>();
+    private static final java.util.HashMap<String, Long> sNePlIdsCacheAt = new java.util.HashMap<>();
+
+    /** 清掉目标歌单相关缓存，保证写完回读读到的是最新数据。 */
+    private static void invalidateFavTargetCaches(int src) {
+        sFavSetAt.remove(src);
+        if (src == 0 || src == 1) {
+            synchronized (sKgTrackCache) {
+                sKgTrackCache.clear(); sKgTrackCacheAt.clear();
+            }
+        } else if (src == 2) {
+            synchronized (sNePlIdsCache) {
+                sNePlIdsCache.clear(); sNePlIdsCacheAt.clear();
+            }
+        } else if (src == 5) {
+            sSpPlCache.clear(); sSpPlCacheAt.clear();
+        } else if (src == 6) {
+            sYtFavCache = null;
+            synchronized (sYtPlCache) { sYtPlCache.clear(); sYtPlCacheAt.clear(); }
+        }
+    }
+
+    private static String kgDefaultListId(int src) {
+        final int idx = (src == 1) ? 1 : 0;
+        final long now = System.currentTimeMillis();
+        if (sKgDefListId[idx] != null && now - sKgDefListIdAt[idx] < 60000L) return sKgDefListId[idx];
+        String id = kgFavListId(src);
+        if (id != null) {
+            id = kgNumericListId(src, id);
+            if (id != null && !id.isEmpty()) {
+                sKgDefListId[idx] = id; sKgDefListIdAt[idx] = now;
+                return id;
+            }
+        }
+        return sKgDefListId[idx] != null ? sKgDefListId[idx] : "";
+    }
+
+    private static String neDefaultListId() {
+        final long now = System.currentTimeMillis();
+        if (sNeDefListId[0] != null && now - sNeDefListIdAt < 60000L) return sNeDefListId[0];
+        final String id = neFavListId();
+        if (id != null && !id.isEmpty()) { sNeDefListId[0] = id; sNeDefListIdAt = now; return id; }
+        return sNeDefListId[0] != null ? sNeDefListId[0] : "";
+    }
+
+    /** 目标位置对应的网易云歌单 id。 */
+    private static String neTargetListId() {
+        final String tg = favTarget(2);
+        if (isDefaultFavTarget(2, tg)) return neDefaultListId();
+        return tg;
+    }
+
+    /** 目标位置对应的酷狗数字 listid（写入、删除、查曲目全用数字 listid）。 */
+    private static String kgTargetListId(int src) {
+        final String tg = favTarget(src);
+        if (isDefaultFavTarget(src, tg)) return kgDefaultListId(src);
+        final String num = kgNumericListId(src, tg);
+        return num.isEmpty() ? tg : num;
+    }
+
+    /** 把 kg 的 gid / collection_... / 数字 id 统一解析成数字 listid。 */
+    private static String kgNumericListId(int src, String idOrGid) {
+        if (idOrGid == null || idOrGid.isEmpty()) return "";
+        boolean digits = true;
+        for (int i = 0; i < idOrGid.length(); i++) if (!Character.isDigit(idOrGid.charAt(i))) { digits = false; break; }
+        if (digits) return idOrGid;
+        synchronized (sKgListidByGid) {
+            final String mapped = sKgListidByGid.get(idOrGid);
+            if (mapped != null && !mapped.isEmpty()) return mapped;
+        }
+        // 映射表还没有（例如重启后直接用了旧 prefs 里的 gid）：拉一次 get_all_list 建映射再查
+        try {
+            kgFavTargetPlaylists(src);   // 顺带把 gid -> listid 映射全部填好
+            synchronized (sKgListidByGid) {
+                final String mapped = sKgListidByGid.get(idOrGid);
+                if (mapped != null && !mapped.isEmpty()) return mapped;
+            }
+        } catch (Throwable t) { favLog("kgNumericListId resolve ERR " + t); }
+        return "";
+    }
+
     private static String neFavListId() {
         try {
             long uid = 0;
             try { uid = neUid(); } catch (Throwable ignored) {}
+            if (uid <= 0) return "";
             final JSONObject j = new JSONObject(http("GET",
                     "https://music.163.com/api/user/playlist?uid=" + uid + "&limit=100&offset=0",
                     neH(), null));
@@ -5649,39 +6338,60 @@ public final class Backend {
         return "";
     }
 
-    private static boolean neIsFav(String id) {
-        final String fav = neFavListId();
-        if (fav.isEmpty() || id == null || id.isEmpty()) return false;
+    /** 拉一个网易云歌单的曲目 id 集（15 秒缓存，写入后缓存失效）。 */
+    private static java.util.HashSet<String> nePlaylistIdSet(String pid) {
+        if (pid == null || pid.isEmpty()) return null;
+        final long now = System.currentTimeMillis();
+        synchronized (sNePlIdsCache) {
+            final Long at = sNePlIdsCacheAt.get(pid);
+            if (at != null && now - at.longValue() < 15000L && sNePlIdsCache.containsKey(pid)) {
+                return sNePlIdsCache.get(pid);
+            }
+        }
         try {
-            final JSONObject j = new JSONObject(http("GET",
-                    "https://music.163.com/api/v6/playlist/detail?id=" + fav + "&n=1000&s=0",
-                    neH(), null));
-            final JSONObject pl = j.optJSONObject("playlist");
-            if (pl == null) return false;
-            final JSONArray ids = pl.optJSONArray("trackIds");
-            if (ids != null) {
-                for (int i = 0; i < ids.length(); i++) {
-                    final JSONObject o = ids.optJSONObject(i);
-                    if (o != null && id.equals(String.valueOf(o.optLong("id")))) return true;
+            java.util.HashSet<String> set = new java.util.HashSet<>();
+            for (int page = 0; page < 4; page++) {
+                final JSONObject j = new JSONObject(http("GET",
+                        "https://music.163.com/api/v6/playlist/detail?id=" + pid + "&n=1000&s=0&offset=" + (page * 1000),
+                        neH(), null));
+                final JSONObject pl = j.optJSONObject("playlist");
+                if (pl == null) return set.isEmpty() && page == 0 ? null : set;
+                final JSONArray ids = pl.optJSONArray("trackIds");
+                if (ids != null) {
+                    for (int i = 0; i < ids.length(); i++) {
+                        final JSONObject o = ids.optJSONObject(i);
+                        if (o != null) set.add(String.valueOf(o.optLong("id")));
+                    }
                 }
-            }
-            final JSONArray tr = pl.optJSONArray("tracks");
-            if (tr != null) {
-                for (int i = 0; i < tr.length(); i++) {
-                    final JSONObject o = tr.optJSONObject(i);
-                    if (o != null && id.equals(String.valueOf(o.optLong("id")))) return true;
+                final JSONArray tr = pl.optJSONArray("tracks");
+                if (tr != null) {
+                    for (int i = 0; i < tr.length(); i++) {
+                        final JSONObject o = tr.optJSONObject(i);
+                        if (o != null) set.add(String.valueOf(o.optLong("id")));
+                    }
                 }
+                if (tr == null || tr.length() < 1000) break;
             }
-        } catch (Throwable ignored) {}
-        return false;
+            synchronized (sNePlIdsCache) { sNePlIdsCache.put(pid, set); sNePlIdsCacheAt.put(pid, now); }
+            return set;
+        } catch (Throwable t) {
+            favLog("nePlaylistIdSet ERR pid=" + pid + " " + t);
+            return null;
+        }
+    }
+
+    private static boolean neIsFav(String id) {
+        final String pid = neTargetListId();
+        if (pid.isEmpty() || id == null || id.isEmpty()) return false;
+        final java.util.HashSet<String> set = nePlaylistIdSet(pid);
+        return set != null && set.contains(id);
     }
 
     private static boolean neSetFav(String id, boolean like) {
-        // /api/radio/like 会触发网络环境风控（-460），改用已验证的
-        // 我喜欢歌单 manipulate/tracks（add/del，带 CSRF）。
+        // 6.7.42：默认「我喜欢的音乐」或自选自建歌单统一走 manipulate/tracks，回读也查同一个 pid。
         try {
-            final String pid = favTarget(2).isEmpty() ? neFavListId() : favTarget(2);
-            if (pid.isEmpty()) return false;
+            final String pid = neTargetListId();
+            if (pid.isEmpty()) { favLog("neSetFav no target pid"); return false; }
             final String csrf = ckGet(sNECookie, "__csrf");
             final String body = "op=" + (like ? "add" : "del") + "&pid=" + pid
                     + "&trackIds=" + java.net.URLEncoder.encode("[" + id + "]", "UTF-8")
@@ -5689,9 +6399,13 @@ public final class Backend {
             final JSONObject j = new JSONObject(http("POST",
                     "https://music.163.com/api/playlist/manipulate/tracks",
                     neH() + "\\nContent-Type: application/x-www-form-urlencoded", body));
-            return j.optInt("code", -1) == 200;
-        } catch (Throwable ignored) {}
-        return false;
+            final int code = j.optInt("code", -1);
+            favLog("neSetFav pid=" + pid + " like=" + like + " code=" + code + " msg=" + j.optString("message", ""));
+            return code == 200;
+        } catch (Throwable t) {
+            favLog("neSetFav ERR " + t);
+            return false;
+        }
     }
 
     private static String kgFavListId(int src) {
@@ -5718,7 +6432,7 @@ public final class Backend {
                     String name = val(it, "name");
                     if (name.isEmpty()) name = val(it, "listname");
                     if (name.isEmpty()) name = val(it, "title");
-                    if (name.contains("喜欢")) {
+                    if (name.contains("喜欢") || it.optInt("is_def", 0) == 2) {
                         // 写接口用数字 listid；global_collection_id 是读取旧接口用的 ID。
                         String id = val(it, "listid");
                         if (id.isEmpty()) id = val(it, "global_collection_id");
@@ -5731,21 +6445,32 @@ public final class Backend {
     }
 
     private static JSONArray kgFavTracks(int src, String listId) {
+        if (listId == null || listId.isEmpty()) return null;
+        final String numId = kgNumericListId(src, listId);
+        final String effId = numId.isEmpty() ? listId : numId;
+        final String ck = src + ":" + effId;
+        final long now = System.currentTimeMillis();
+        synchronized (sKgTrackCache) {
+            final Long at = sKgTrackCacheAt.get(ck);
+            if (at != null && now - at.longValue() < 15000L) {
+                final JSONArray c = sKgTrackCache.get(ck);
+                if (c != null || sKgTrackCache.containsKey(ck)) return c;
+            }
+        }
         try {
             final String token = kgTokenFor(src);
             final String uid = kgUidFor(src);
-            if (token.isEmpty() || listId.isEmpty()) return null;
+            if (token.isEmpty()) return null;
             final TreeMap<String, String> p = kgParams(src == 0 ? 3116 : 1005,
                     src == 0 ? 11440 : 20489);
             p.put("token", token);
             p.put("userid", uid);
             p.put("plat", "1");
-            // 6.5.23：以前 parseInt(listId) 把 "collection_3_..." 变成 0（读的不是我喜欢的歌单），
-            // 且只拉第 1 页 300 首 → 超出的行爱心永远不亮。现在字符串 id + 翻页（最多 5 页）。
+            final Object lidObj = effId.matches("\\d+") ? Long.valueOf(Long.parseLong(effId)) : effId;
             JSONArray all = null;
             for (int page = 1; page <= 5; page++) {
                 final JSONObject body = new JSONObject();
-                body.put("listid", listId);
+                body.put("listid", lidObj);
                 body.put("userid", parseInt(uid));
                 body.put("type", 0);
                 body.put("page", page);
@@ -5760,18 +6485,20 @@ public final class Backend {
                 final JSONObject data = j.optJSONObject("data");
                 final JSONArray arr = firstArray(data, "info", "songs", "list");
                 if (arr == null || arr.length() == 0) break;
-                if (all == null) all = arr;
-                else {
-                    for (int i = 0; i < arr.length(); i++) {
-                        final Object o = arr.opt(i);
-                        if (o != null) all.put(o);
-                    }
+                if (all == null) all = new JSONArray();
+                for (int i = 0; i < arr.length(); i++) {
+                    final Object o = arr.opt(i);
+                    if (o != null) all.put(o);
                 }
                 if (arr.length() < 300) break;
             }
-            return all;
-        } catch (Throwable ignored) {}
-        return null;
+            final JSONArray ret = all != null ? all : new JSONArray();
+            synchronized (sKgTrackCache) { sKgTrackCache.put(ck, ret); sKgTrackCacheAt.put(ck, now); }
+            return ret;
+        } catch (Throwable t) {
+            favLog("kgFavTracks ERR listid=" + effId + " " + t);
+            return null;
+        }
     }
 
     private static String kgFavFileId(int src, String listId, String hash) {
@@ -5781,8 +6508,9 @@ public final class Backend {
             for (int i = 0; i < list.length(); i++) {
                 final JSONObject s = list.optJSONObject(i);
                 if (s == null) continue;
-                final String h = val(s, "hash").toLowerCase();
-                if (h.equalsIgnoreCase(hash)) {
+                final String h = val(s, "hash");
+                final String fh = val(s, "filehash");
+                if (h.equalsIgnoreCase(hash) || fh.equalsIgnoreCase(hash)) {
                     String fid = val(s, "fileid");
                     if (fid.isEmpty()) fid = val(s, "file_id");
                     return fid;
@@ -5792,23 +6520,44 @@ public final class Backend {
         return "";
     }
 
+    /** 写请求通用状态解析：status=1 或 errcode/error_code=0 视为成功，并把响应码写日志。 */
+    private static boolean kgWriteOk(JSONObject j, String apiTag, int src, String listId) {
+        int st = j.optInt("status", -1);
+        if (st != 1) {
+            final JSONObject d = j.optJSONObject("data");
+            if (d != null) st = d.optInt("status", st);
+        }
+        int ec = j.optInt("errcode", j.optInt("error_code", -999));
+        if (st != 1 && ec == 0) st = 1;
+        if (st != 1) {
+            String raw = j.toString();
+            if (raw.length() > 320) raw = raw.substring(0, 320);
+            favLog(apiTag + " FAIL src=" + src + " listid=" + listId + " st=" + st + " ec=" + ec + " raw=" + raw);
+            return false;
+        }
+        favLog(apiTag + " OK src=" + src + " listid=" + listId);
+        return true;
+    }
+
     private static boolean kgSetFav(int src, String hash, boolean like) {
         try {
-            final String listId = favTarget(src).isEmpty() ? kgFavListId(src) : favTarget(src);
-            if (listId.isEmpty() || hash == null || hash.isEmpty()) return false;
+            // 6.7.42：写接口一律用数字 listid（以前把 collection_... gid 直接塞进 listid 导致必失败）。
+            final String listId = kgTargetListId(src);
+            if (listId.isEmpty() || hash == null || hash.isEmpty()) {
+                favLog("kgSetFav empty target listId=" + listId + " hash=" + hash);
+                return false;
+            }
             final String token = kgTokenFor(src);
             final String uid = kgUidFor(src);
             final TreeMap<String, String> p = kgParams(src == 0 ? 3116 : 1005,
                     src == 0 ? 11440 : 20489);
             p.put("token", token);
             p.put("userid", uid);
-            p.put("listid", listId);
             p.put("last_time", String.valueOf(System.currentTimeMillis() / 1000L));
             p.put("last_area", "gztx");
-            int st = -1;
+            final Object lidObj = listId.matches("\\d+") ? Long.valueOf(Long.parseLong(listId)) : listId;
+            boolean ok = false;
             if (like) {
-                // 加歌必须用 data=[{name,hash,album_id,mixsongid}]；
-                // 旧实现从「我喜欢」里反查 fileid 只适用于删除，添加必失败。
                 final JSONObject info = new JSONObject(http("GET",
                         "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash="
                                 + java.net.URLEncoder.encode(hash, "UTF-8") + "&from=mkugou",
@@ -5835,7 +6584,7 @@ public final class Backend {
                 final JSONObject body = new JSONObject();
                 body.put("userid", parseInt(uid));
                 body.put("token", token);
-                body.put("listid", listId);
+                body.put("listid", lidObj);
                 body.put("list_ver", 0);
                 body.put("type", 0);
                 body.put("slow_upload", 1);
@@ -5843,14 +6592,14 @@ public final class Backend {
                 body.put("data", data);
                 final JSONObject j = new JSONObject(kgRequest(src, "POST",
                         "/cloudlist.service/v6/add_song", p, body.toString(), ""));
-                st = j.optInt("status", -1);
-                if (st != 1) {
-                    final JSONObject d = j.optJSONObject("data");
-                    if (d != null) st = d.optInt("status", st);
-                }
+                ok = kgWriteOk(j, "kgAdd", src, listId);
             } else {
                 final String fileId = kgFavFileId(src, listId, hash);
-                if (fileId.isEmpty()) return false;
+                if (fileId.isEmpty()) {
+                    // 目标歌单里本来就没有这首 = 已经处于未收藏状态，取消视为成功
+                    invalidateFavTargetCaches(src);
+                    return !kgIsFav(src, hash);
+                }
                 final JSONObject item = new JSONObject();
                 item.put("fileid", parseInt(fileId));
                 final JSONArray data = new JSONArray();
@@ -5858,27 +6607,28 @@ public final class Backend {
                 final JSONObject body = new JSONObject();
                 body.put("userid", parseInt(uid));
                 body.put("token", token);
-                body.put("listid", listId);
+                body.put("listid", lidObj);
                 body.put("list_ver", 0);
                 body.put("type", 0);
                 body.put("data", data);
                 final JSONObject j = new JSONObject(kgRequest(src, "POST",
                         "/v4/delete_songs", p, body.toString(),
                         "cloudlist.service.kugou.com"));
-                st = j.optInt("status", -1);
-                if (st != 1) {
-                    final JSONObject d = j.optJSONObject("data");
-                    if (d != null) st = d.optInt("status", st);
-                }
+                ok = kgWriteOk(j, "kgDel", src, listId);
             }
-            return st == 1;
-        } catch (Throwable ignored) {}
-        return false;
+            invalidateFavTargetCaches(src);
+            return ok;
+        } catch (Throwable t) {
+            favLog("kgSetFav ERR src=" + src + " like=" + like + " " + t);
+            invalidateFavTargetCaches(src);
+            return false;
+        }
     }
 
     private static boolean kgIsFav(int src, String hash) {
         if (hash == null || hash.isEmpty()) return false;
-        final String listId = kgFavListId(src);
+        // 6.7.42：按当前收藏位置的目标歌单查询（原来写死查默认「我喜欢」导致回读永远对不上）。
+        final String listId = kgTargetListId(src);
         if (listId.isEmpty()) return false;
         final JSONArray list = kgFavTracks(src, listId);
         if (list == null) return false;
@@ -5886,9 +6636,56 @@ public final class Backend {
             final JSONObject s = list.optJSONObject(i);
             if (s == null) continue;
             final String h = val(s, "hash");
-            if (h.equalsIgnoreCase(hash)) return true;
+            final String fh = val(s, "filehash");
+            if (h.equalsIgnoreCase(hash) || fh.equalsIgnoreCase(hash)) return true;
         }
         return false;
+    }
+
+    /** 6.7.42：收藏位置专用的酷狗自建歌单列表 —— 只列 type=0 自建歌单，id 直接给数字 listid。 */
+    private static String[][] kgFavTargetPlaylists(int src) throws Exception {
+        final String token = kgTokenFor(src);
+        final String uid = kgUidFor(src);
+        if (token.isEmpty()) return null;
+        final TreeMap<String, String> p = kgParams(src == 0 ? 3116 : 1005,
+                src == 0 ? 11440 : 20489);
+        p.put("token", token);
+        p.put("userid", uid);
+        p.put("plat", "1");
+        final String body = "{\"userid\":" + (uid.isEmpty() ? "0" : uid) + ",\"token\":\"" + esc(token)
+                + "\",\"total_ver\":979,\"type\":2,\"page\":1,\"pagesize\":100}";
+        final JSONObject j = new JSONObject(kgRequest(src, "POST", "/v7/get_all_list", p, body,
+                "cloudlist.service.kugou.com"));
+        final JSONObject data = j.optJSONObject("data");
+        final JSONArray list = firstArray(data, "info", "list", "cloud_list");
+        final java.util.ArrayList<String[]> out = new java.util.ArrayList<>();
+        if (list == null) return out.toArray(new String[0][]);
+        for (int i = 0; i < list.length(); i++) {
+            final JSONObject it = list.optJSONObject(i);
+            if (it == null) continue;
+            final String lid = val(it, "listid");
+            final String gc = val(it, "global_collection_id");
+            final String cgid = val(it, "list_create_gid");
+            if (!lid.isEmpty()) {
+                synchronized (sKgListidByGid) {
+                    sKgListidByGid.put(lid, lid);
+                    if (!gc.isEmpty()) sKgListidByGid.put(gc, lid);
+                    if (!cgid.isEmpty()) sKgListidByGid.put(cgid, lid);
+                }
+            }
+            // 与 md3Music 对齐：type=1 为订阅他人歌单（写不进），source=2 为收藏专辑；is_def==2 是默认喜欢
+            final int type = it.optInt("type", 0);
+            final int source = it.optInt("source", 0);
+            final int isDef = it.optInt("is_def", 0);
+            String name = val(it, "name");
+            if (name.isEmpty()) name = val(it, "listname");
+            if (name.isEmpty()) name = val(it, "title");
+            favLog("kgFavPl name=" + name + " type=" + type + " source=" + source + " is_def=" + isDef + " listid=" + lid);
+            if (type == 1 || source == 2 || isDef == 2) continue;
+            if (name.isEmpty() || lid.isEmpty()) continue;
+            out.add(new String[]{name, lid});
+        }
+        return out.toArray(new String[0][]);
     }
 
     private static final int[] QQ_SIGN_SCRAMBLE = {89, 39, 179, 150, 218, 82, 58, 252, 177, 52,
@@ -5975,6 +6772,9 @@ public final class Backend {
     }
 
     private static boolean qqIsFav(String mid) {
+        // 6.7.42：默认位置用 IsSongFanByMid（快且准），非默认位置查目标歌单。
+        final String tg = favTarget(4);
+        if (!isDefaultFavTarget(4, tg)) return qqPlaylistContainsMid(tg, mid);
         try {
             final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
             final long gtk = qqGtk();
@@ -6011,98 +6811,259 @@ public final class Backend {
             if (fan != null && fan.has(mid)) return fan.optBoolean(mid, false);
             return qqIsFavByList(mid);
         } catch (Throwable t) {
-            return false;
+            return qqIsFavByList(mid);
         }
     }
 
-    /** 兜底：IsSongFanByMid 拿不到结果时，查「我喜欢」(dirid 201) 歌单里有没有这首。 */
+    /** 兜底：查默认「我喜欢」(dirid 201) 歌单里有没有这首。 */
     private static boolean qqIsFavByList(String mid) {
+        return qqPlaylistContainsMid("201", mid);
+    }
+
+    private static final java.util.HashMap<String, Integer> sQqDirByTid = new java.util.HashMap<>();
+    private static final java.util.HashMap<String, Integer> sQqSongTypeCache = new java.util.HashMap<>();
+
+    /** 把 QQ 收藏位置 target 解析成 [dirId, tid]；默认喜欢是 [201, 0]，自建歌单是 [dirId, tid]。 */
+    private static int[] qqTargetDirTid(String tg) {
+        if (tg == null || tg.isEmpty() || "201".equals(tg)) return new int[]{201, 0};
+        int colon = tg.indexOf(':');
+        if (colon > 0) {
+            int dir = parseInt(tg.substring(0, colon));
+            int tid = parseInt(tg.substring(colon + 1));
+            if (tid > 0) return new int[]{dir, tid};
+        }
+        // 旧 prefs 里可能只存了 dissid/tid：解析它的真实 dirId
+        final int tid = parseInt(tg);
+        if (tid > 0) {
+            final int dir = qqResolveDirId(tid);
+            if (dir > 0) return new int[]{dir, tid};
+            // 有 tid 但 dirId 暂缺时，dirid=0 + disstid 读详情也能读
+            return new int[]{0, tid};
+        }
+        return new int[]{201, 0};
+    }
+
+    /** 通过 CgiGetDiss 的 dirinfo.dirId 反查歌单目录 id（带缓存）。 */
+    private static int qqResolveDirId(int tid) {
+        if (tid <= 0) return 0;
+        synchronized (sQqDirByTid) {
+            final Integer v = sQqDirByTid.get(String.valueOf(tid));
+            if (v != null && v.intValue() > 0) return v.intValue();
+        }
         try {
-            final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
-            final String key = qqKey();
-            final JSONObject comm = new JSONObject();
-            comm.put("ct", 24);
-            comm.put("cv", 4747474);
-            comm.put("platform", "yqq.json");
-            comm.put("uin", uin);
-            comm.put("format", "json");
-            comm.put("inCharset", "utf-8");
-            comm.put("outCharset", "utf-8");
-            comm.put("notice", 0);
-            comm.put("need_new_code", 1);
-            comm.put("authst", key);
+            final JSONObject data = qqPostMusicu("music.srfDissInfo.DissInfo", "CgiGetDiss",
+                    new JSONObject().put("disstid", tid).put("dirid", 0)
+                            .put("tag", false).put("song_begin", 0).put("song_num", 1)
+                            .put("userinfo", false).put("orderlist", false).put("onlysonglist", true));
+            final JSONObject di = data.optJSONObject("dirinfo");
+            int dir = 0;
+            if (di != null) {
+                dir = parseInt(val(di, "dirId"));
+                if (dir <= 0) dir = parseInt(val(di, "dirid"));
+            }
+            if (dir <= 0) {
+                favLog("qqResolveDirId miss tid=" + tid + " outer=" + data.optInt("outer_code", 0)
+                        + " keys=" + data.names());
+            }
+            if (dir > 0) {
+                synchronized (sQqDirByTid) { sQqDirByTid.put(String.valueOf(tid), Integer.valueOf(dir)); }
+                favLog("qqResolveDirId tid=" + tid + " -> dirId=" + dir);
+            }
+            return dir;
+        } catch (Throwable t) {
+            favLog("qqResolveDirId ERR tid=" + tid + " " + t);
+            return 0;
+        }
+    }
+
+    private static JSONObject qqPostMusicu(String module, String method, JSONObject param) throws Exception {
+        final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
+        final long gtk = qqGtk();
+        final JSONObject comm = new JSONObject();
+        comm.put("cv", 4747474);
+        comm.put("ct", 24);
+        comm.put("format", "json");
+        comm.put("inCharset", "utf-8");
+        comm.put("outCharset", "utf-8");
+        comm.put("notice", 0);
+        comm.put("platform", "yqq.json");
+        comm.put("needNewCode", 1);
+        comm.put("uin", uin.isEmpty() ? "0" : uin);
+        comm.put("authst", qqKey());
+        comm.put("g_tk", gtk);
+        comm.put("g_tk_new_20200303", gtk);
+        final JSONObject req = new JSONObject();
+        req.put("module", module);
+        req.put("method", method);
+        req.put("param", param);
+        final JSONObject root = new JSONObject();
+        root.put("comm", comm);
+        root.put("req_0", req);
+        final String url = "https://u.y.qq.com/cgi-bin/musicu.fcg?g_tk=" + gtk + "&g_tk_new_20200303=" + gtk;
+        final JSONObject resp = new JSONObject(http("POST", url,
+                qqH() + "\\nContent-Type: application/json;charset=utf-8", root.toString()));
+        final JSONObject r0 = resp.optJSONObject("req_0");
+        if (r0 == null) throw new Exception("musicu resp missing req_0: " + resp.toString().substring(0, Math.min(160, resp.toString().length())));
+        final int code = r0.optInt("code", -1);
+        final JSONObject data = r0.optJSONObject("data");
+        // 把 req_0.code 透传给需要的调用方（data 里通常没有外层 code）
+        if (data != null && !data.has("outer_code")) data.put("outer_code", code);
+        if (code != 0) {
+            favLog("qqMusicu code!=0 module=" + module + " method=" + method + " code=" + code + " subcode=" + r0.optInt("subcode", 0) + " msg=" + r0.optString("message", ""));
+        }
+        return data != null ? data : new JSONObject();
+    }
+
+    /** 读取指定目标歌单（默认 "201" 或 dirId:tid）的 mid 集合；拉取失败返回 null。 */
+    private static java.util.HashSet<String> qqTargetMids(String tg) {
+        final int[] dt = qqTargetDirTid(tg);
+        final boolean def = (dt[0] == 201 && dt[1] == 0) || isDefaultFavTarget(4, tg);
+        try {
             final JSONObject param = new JSONObject();
-            param.put("disstid", 0);
-            param.put("dirid", 201);
+            param.put("disstid", def ? 0 : dt[1]);
+            param.put("dirid", def ? 201 : dt[0]);
             param.put("tag", true);
             param.put("song_begin", 0);
             param.put("song_num", 1000);
             param.put("userinfo", true);
             param.put("orderlist", true);
-            final JSONObject req0 = new JSONObject();
-            req0.put("module", "music.srfDissInfo.DissInfo");
-            req0.put("method", "CgiGetDiss");
-            req0.put("param", param);
-            final JSONObject root = new JSONObject();
-            root.put("comm", comm);
-            root.put("req_0", req0);
-            final JSONObject resp = new JSONObject(http("POST",
-                    "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                    qqH() + "\nContent-Type: application/json;charset=utf-8",
-                    root.toString()));
-            final JSONObject r0 = resp.optJSONObject("req_0");
-            final JSONObject d0 = r0 == null ? null : r0.optJSONObject("data");
-            final JSONArray list = d0 == null ? null : d0.optJSONArray("songlist");
-            if (list == null) return false;
-            for (int i = 0; i < list.length(); i++) {
-                final JSONObject s = list.optJSONObject(i);
-                if (s == null) continue;
-                String m = val(s, "mid");
-                if (m.isEmpty()) m = val(s, "songmid");
-                if (mid.equals(m)) return true;
+            final JSONObject data = qqPostMusicu("music.srfDissInfo.DissInfo", "CgiGetDiss", param);
+            if (data.optInt("outer_code", 0) != 0) return null;
+            final JSONArray list = data.optJSONArray("songlist");
+            final java.util.HashSet<String> out = new java.util.HashSet<>();
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    final JSONObject s = list.optJSONObject(i);
+                    if (s == null) continue;
+                    String m = val(s, "mid");
+                    if (m.isEmpty()) m = val(s, "songmid");
+                    if (!m.isEmpty()) out.add(m);
+                }
             }
+            return out;
+        } catch (Throwable t) {
+            favLog("qqTargetMids ERR tg=" + tg + " " + t);
+            return null;
+        }
+    }
+
+    private static boolean qqPlaylistContainsMid(String tg, String mid) {
+        if (mid == null || mid.isEmpty()) return false;
+        final java.util.HashSet<String> set = qqTargetMids(tg);
+        return set != null && set.contains(mid);
+    }
+
+    /** 返回 [songId, writeSongType]（参考 QQMusicApi 的 to_songlist_write_type 规则）。 */
+    private static int[] qqSongIdAndType(String mid) {
+        try {
+            final JSONObject j = new JSONObject(http("GET",
+                    "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=" + mid
+                            + "&format=json&platform=yqq&inCharset=utf8&outCharset=utf-8",
+                    qqH(), null));
+            final JSONArray d = j.optJSONArray("data");
+            if (d != null && d.length() > 0) {
+                final JSONObject o = d.optJSONObject(0);
+                if (o != null) {
+                    final int sid = (int) o.optLong("id", 0);
+                    final int rawType = o.optInt("type", 0);
+                    final int wt = (rawType == 0 || rawType == 1) ? 0
+                            : (rawType == 5 || rawType == 111 || rawType == 112 || rawType == 113) ? rawType : 1;
+                    return new int[]{sid, wt};
+                }
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{qqSongId(mid), 0};
+    }
+
+    /** 6.7.42：支持写入「我喜欢」(201) 和任意自建歌单（dirId + tid + bFmtUtf8:true）。 */
+    private static boolean qqSetFav(String mid, boolean like) {
+        final int[] dt = qqTargetDirTid(favTarget(4));
+        boolean def = (dt[0] == 201 && dt[1] == 0) || isDefaultFavTarget(4, favTarget(4));
+        int dirId = def ? 201 : dt[0];
+        int tid = def ? 0 : dt[1];
+        if (!def && dirId <= 0 && tid > 0) {
+            dirId = qqResolveDirId(tid);
+        }
+        if (!def && (dirId <= 0 || tid <= 0)) {
+            favLog("qqSetFav bad target dirId=" + dirId + " tid=" + tid);
+            return false;
+        }
+        final int[] st = qqSongIdAndType(mid);
+        if (st[0] <= 0) { favLog("qqSetFav no songId mid=" + mid); return false; }
+        try {
+            final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
+            if (uin.isEmpty() || qqKey().isEmpty()) return false;
+            // 第一路：QQMusicApi 验证过的 musicu.fcg JSON 请求（dirId + tid + bFmtUtf8:true）
+            try {
+                final long gtk = qqGtk();
+                final JSONObject comm = new JSONObject();
+                comm.put("cv", 4747474); comm.put("ct", 24); comm.put("format", "json");
+                comm.put("inCharset", "utf-8"); comm.put("outCharset", "utf-8");
+                comm.put("notice", 0); comm.put("platform", "yqq.json"); comm.put("needNewCode", 1);
+                comm.put("uin", uin); comm.put("authst", qqKey());
+                comm.put("g_tk", gtk); comm.put("g_tk_new_20200303", gtk);
+                final JSONObject info = new JSONObject();
+                info.put("songType", st[1]);
+                info.put("songId", st[0]);
+                final JSONArray arr = new JSONArray(); arr.put(info);
+                final JSONObject param = new JSONObject();
+                param.put("dirId", dirId);
+                param.put("tid", tid);
+                param.put("bFmtUtf8", true);
+                param.put("v_songInfo", arr);
+                final JSONObject req = new JSONObject();
+                req.put("module", "music.musicasset.PlaylistDetailWrite");
+                req.put("method", like ? "AddSonglist" : "DelSonglist");
+                req.put("param", param);
+                final JSONObject root = new JSONObject();
+                root.put("comm", comm); root.put("req_0", req);
+                final String raw = http("POST",
+                        "https://u.y.qq.com/cgi-bin/musicu.fcg?g_tk=" + gtk + "&g_tk_new_20200303=" + gtk,
+                        qqH() + "\\nContent-Type: application/json;charset=utf-8", root.toString());
+                final JSONObject resp = new JSONObject(raw);
+                final JSONObject r1 = resp.optJSONObject("req_0");
+                final int code = r1 == null ? -1 : r1.optInt("code", -1);
+                final JSONObject rd = r1 == null ? null : r1.optJSONObject("data");
+                final int ret = rd != null ? rd.optInt("retCode", -1) : -1;
+                favLog("qqWrite(musicu) like=" + like + " dirId=" + dirId + " tid=" + tid
+                        + " code=" + code + " retCode=" + ret
+                        + " msg=" + (r1 != null ? r1.optString("message", "") : ""));
+                if (code == 0 && ret == 0) return true;
+            } catch (Throwable t1) {
+                favLog("qqWrite(musicu) EX " + t1);
+            }
+            // 第二路兜底：默认「我喜欢」再走旧 ag-1 加密通道（自建歌单不拿 ag-1 瞎试）
+            if (def) return qqSetFavAgLegacy(mid, st[0], like);
             return false;
         } catch (Throwable t) {
+            favLog("qqSetFav ERR " + t);
             return false;
         }
     }
 
-    private static boolean qqSetFav(String mid, boolean like) {
+    private static boolean qqSetFavAgLegacy(String mid, int sid, boolean like) {
         try {
             final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
             if (uin.isEmpty() || qqKey().isEmpty()) return false;
-            final int sid = qqSongId(mid);
             if (sid <= 0) return false;
             final long gtk = qqGtk();
             final JSONObject comm = new JSONObject();
-            comm.put("cv", 4747474);
-            comm.put("ct", 24);
-            comm.put("format", "json");
-            comm.put("inCharset", "utf-8");
-            comm.put("outCharset", "utf-8");
-            comm.put("notice", 0);
-            comm.put("platform", "yqq.json");
-            comm.put("needNewCode", 1);
-            comm.put("uin", uin);
-            comm.put("qq", uin);
-            comm.put("authst", qqKey());
-            comm.put("g_tk_new_20200303", gtk);
-            comm.put("g_tk", gtk);
+            comm.put("cv", 4747474); comm.put("ct", 24); comm.put("format", "json");
+            comm.put("inCharset", "utf-8"); comm.put("outCharset", "utf-8");
+            comm.put("notice", 0); comm.put("platform", "yqq.json"); comm.put("needNewCode", 1);
+            comm.put("uin", uin); comm.put("qq", uin); comm.put("authst", qqKey());
+            comm.put("g_tk_new_20200303", gtk); comm.put("g_tk", gtk);
             final JSONObject info = new JSONObject();
-            info.put("songType", 0);
-            info.put("songId", sid);
-            final JSONArray arr = new JSONArray();
-            arr.put(info);
+            info.put("songType", 0); info.put("songId", sid);
+            final JSONArray arr = new JSONArray(); arr.put(info);
             final JSONObject param = new JSONObject();
-            param.put("dirId", 201);
-            param.put("v_songInfo", arr);
+            param.put("dirId", 201); param.put("tid", 0); param.put("bFmtUtf8", true); param.put("v_songInfo", arr);
             final JSONObject req1 = new JSONObject();
             req1.put("module", "music.musicasset.PlaylistDetailWrite");
             req1.put("method", like ? "AddSonglist" : "DelSonglist");
             req1.put("param", param);
             final JSONObject root = new JSONObject();
-            root.put("comm", comm);
-            root.put("req_0", req1);
+            root.put("comm", comm); root.put("req_0", req1);
             final String payload = root.toString();
             final String body = qqEnc(payload);
             if (body == null) return false;
@@ -6114,27 +7075,130 @@ public final class Backend {
                     + (sQQCookie.isEmpty() ? "" : "\\nCookie: " + sQQCookie);
             final byte[] raw = httpBytes("POST", url, hdr, body);
             final byte[] out = new byte[raw.length];
-            for (int i = 0; i < raw.length; i++) {
-                out[i] = (byte) (raw[i] ^ QQ_AG_RESP_KEY[i % QQ_AG_RESP_KEY.length]);
-            }
+            for (int i = 0; i < raw.length; i++) out[i] = (byte) (raw[i] ^ QQ_AG_RESP_KEY[i % QQ_AG_RESP_KEY.length]);
             final JSONObject resp = new JSONObject(new String(out, "UTF-8"));
             final JSONObject r1 = resp.optJSONObject("req_0");
             final int code = r1 == null ? -1 : r1.optInt("code", -1);
-            int ret = 0;
             final JSONObject r1data = r1 == null ? null : r1.optJSONObject("data");
-            if (r1data != null && r1data.has("retCode")) ret = r1data.optInt("retCode", 0);
+            final int ret = r1data != null && r1data.has("retCode") ? r1data.optInt("retCode", 0) : -1;
+            favLog("qqWrite(ag1) code=" + code + " retCode=" + ret);
             return code == 0 && ret == 0;
-        } catch (Throwable t) {
-            return false;
-        }
+        } catch (Throwable t) { favLog("qqWrite(ag1) EX " + t); return false; }
     }
 
-    // ── 6.5.13：收藏集合批量拉取 ─────────────────────────────
-    // 以前只有「当前播的这首」会去问服务器（queryFavAsync），列表里其他行永远空心。
-    // 现在改成：列表/切歌时按源拉一次整份收藏集（30 秒内不重复），回填 sFavIds。
-    private static final java.util.HashMap<Integer, java.util.HashSet<String>> sFavSet =
-            new java.util.HashMap<>();
-    private static final java.util.HashMap<Integer, Long> sFavSetAt = new java.util.HashMap<>();
+    /** 6.7.42：QQ 收藏位置候选歌单 —— 只列自建可写歌单，id 编码为 "dirId:tid"。 */
+    private static String[][] qqFavTargetPlaylists() {
+        final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
+        if (uin.isEmpty()) return new String[0][];
+        final java.util.LinkedHashMap<String, String[]> rawByTid = new java.util.LinkedHashMap<>();
+        final java.util.HashSet<String> knownDefaultTids = new java.util.HashSet<>();
+        knownDefaultTids.add("0"); knownDefaultTids.add("201");
+        // 源 1：GetPlaylistByUin（含 dirId/tid，参考 QQMusicApi）
+        try {
+            final JSONObject data = qqPostMusicu("music.musicasset.PlaylistBaseRead", "GetPlaylistByUin",
+                    new JSONObject().put("uin", uin));
+            final JSONArray vp = data.optJSONArray("v_playlist");
+            favLog("qqFavRaw GetPlaylistByUin outer_code=" + data.optInt("outer_code", 0) + " vp=" + (vp == null ? -1 : vp.length()));
+            if (vp != null) {
+                for (int i = 0; i < vp.length(); i++) {
+                    final JSONObject it = vp.optJSONObject(i);
+                    if (it == null) continue;
+                    String tid = val(it, "tid");
+                    if (tid.isEmpty()) tid = val(it, "dissid");
+                    if (tid.isEmpty()) tid = String.valueOf(it.optLong("id", 0));
+                    if (it.has("id") && (tid.isEmpty() || "0".equals(tid))) {
+                        String idv = val(it, "id");
+                        if (!idv.isEmpty() && !"0".equals(idv)) tid = idv;
+                    }
+                    int dir = it.optInt("dirid", it.optInt("dirId", 0));
+                    String nm = val(it, "title");
+                    if (nm.isEmpty()) nm = val(it, "dissname");
+                    if (nm.isEmpty()) nm = val(it, "name");
+                    if (dir == 201 || ("201".equals(tid) && dir != 0)) {
+                        knownDefaultTids.add(tid);
+                        continue;
+                    }
+                    if (!tid.isEmpty() && !"0".equals(tid) && !nm.isEmpty()) {
+                        rawByTid.put(tid, new String[]{nm, String.valueOf(dir)});
+                    }
+                }
+            }
+        } catch (Throwable t) { favLog("qqFavTargetPlaylists GetPlaylistByUin ERR " + t); }
+
+        // 源 2：fcg_user_created_diss（带 dirid/dissid）
+        try {
+            final String url = "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostUin=0&hostuin=" + uin
+                    + "&sin=0&size=200&g_tk=" + qqGtk() + "&loginUin=" + uin
+                    + "&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0";
+            final JSONObject root = new JSONObject(http("GET", url,
+                    qqH() + "\\nReferer: https://y.qq.com/portal/profile.html", null));
+            final JSONObject data = root.optJSONObject("data");
+            final JSONArray list = data == null ? null : data.optJSONArray("disslist");
+            favLog("qqFavRaw created_diss code=" + root.optInt("code", -1) + " disslist=" + (list == null ? -1 : list.length()));
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    final JSONObject it = list.optJSONObject(i);
+                    if (it == null) continue;
+                    int dir = it.optInt("dirid", it.optInt("dirId", 0));
+                    String tid = val(it, "dissid");
+                    if (tid.isEmpty()) tid = val(it, "disstid");
+                    String nm = val(it, "dissname");
+                    if (nm.isEmpty()) nm = val(it, "name");
+                    if (dir == 201) { if (!tid.isEmpty()) knownDefaultTids.add(tid); continue; }
+                    if (!tid.isEmpty() && !"0".equals(tid) && !nm.isEmpty() && !rawByTid.containsKey(tid)) {
+                        rawByTid.put(tid, new String[]{nm, String.valueOf(dir)});
+                    }
+                }
+            }
+        } catch (Throwable t) { favLog("qqFavTargetPlaylists created_diss ERR " + t); }
+
+        // 源 3：fcg_get_profile_order_asset（补 dirid 或歌单）
+        try {
+            final String url = "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid="
+                    + uin + "&reqtype=3&sin=0&ein=80&g_tk=" + qqGtk() + "&loginUin=" + uin + "&format=json";
+            final JSONObject root = new JSONObject(http("GET", url, qqH(), null));
+            final JSONObject data = root.optJSONObject("data");
+            final JSONArray list = data == null ? null : data.optJSONArray("cdlist");
+            favLog("qqFavRaw order_asset code=" + root.optInt("code", -1) + " cdlist=" + (list == null ? -1 : list.length()));
+            if (list != null) {
+                for (int i = 0; i < list.length(); i++) {
+                    final JSONObject it = list.optJSONObject(i);
+                    if (it == null) continue;
+                    int dir = it.optInt("dirid", it.optInt("dirId", 0));
+                    String tid = val(it, "dissid");
+                    if (tid.isEmpty()) tid = val(it, "disstid");
+                    if (tid.isEmpty()) tid = val(it, "tid");
+                    String nm = val(it, "dissname");
+                    if (nm.isEmpty()) nm = val(it, "name");
+                    if (dir == 201) { if (!tid.isEmpty()) knownDefaultTids.add(tid); continue; }
+                    if (tid.isEmpty() || "0".equals(tid) || nm.isEmpty()) continue;
+                    if (dir > 0) {
+                        synchronized (sQqDirByTid) { sQqDirByTid.put(tid, Integer.valueOf(dir)); }
+                    }
+                    if (!rawByTid.containsKey(tid)) rawByTid.put(tid, new String[]{nm, String.valueOf(dir)});
+                }
+            }
+        } catch (Throwable t) { favLog("qqFavTargetPlaylists order_asset ERR " + t); }
+
+        final java.util.ArrayList<String[]> out = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, String[]> en : rawByTid.entrySet()) {
+            final String tidStr = en.getKey();
+            if (knownDefaultTids.contains(tidStr)) continue;
+            int dir = parseInt(en.getValue()[1]);
+            final int tid = parseInt(tidStr);
+            if (tid <= 0) continue;
+            if (dir <= 0) dir = qqResolveDirId(tid);
+            if (dir == 201) continue;
+            if (dir <= 0) {
+                favLog("qqFavTargetPlaylists keep unresolved dirId tid=" + tidStr + " name=" + en.getValue()[0]);
+            } else {
+                synchronized (sQqDirByTid) { sQqDirByTid.put(tidStr, Integer.valueOf(dir)); }
+            }
+            out.add(new String[]{en.getValue()[0], dir + ":" + tid});
+        }
+        favLog("qqFavTargetPlaylists size=" + out.size());
+        return out.toArray(new String[0][]);
+    }
 
     private static void refreshFavSetAsync(final int src) {
         if (src < 0 || src == 3) return;   // 3 = 本地，不参与收藏
@@ -6146,96 +7210,60 @@ public final class Backend {
             final java.util.HashSet<String> set = new java.util.HashSet<>();
             boolean favOk = true;
             try {
+                // 6.7.42（规则 A）：列表行爱心与目标歌单严格一致，只拉当前收藏位置的目标歌单。
                 if (src == 2) {
-                    final String fav = favTarget(2).isEmpty() ? neFavListId() : favTarget(2);
+                    final String fav = neTargetListId();
                     if (!fav.isEmpty()) {
-                        final JSONObject j = new JSONObject(http("GET",
-                                "https://music.163.com/api/v6/playlist/detail?id=" + fav
-                                        + "&n=1000&s=0", neH(), null));
-                        final JSONObject pl = j.optJSONObject("playlist");
-                        final JSONArray ids = pl == null ? null : pl.optJSONArray("trackIds");
-                        if (ids != null) {
-                            for (int i = 0; i < ids.length(); i++) {
-                                final JSONObject o = ids.optJSONObject(i);
-                                if (o != null) set.add(String.valueOf(o.optLong("id")));
-                            }
-                        }
-                    }
+                        final java.util.HashSet<String> ids = nePlaylistIdSet(fav);
+                        if (ids != null) set.addAll(ids); else favOk = false;
+                    } else favOk = false;
                 } else if (src == 0 || src == 1) {
-                    final String listId = favTarget(src).isEmpty()
-                            ? kgFavListId(src) : favTarget(src);
+                    final String listId = kgTargetListId(src);
                     final JSONArray arr = listId.isEmpty() ? null : kgFavTracks(src, listId);
-                    if (arr != null) {
+                    if (arr == null) favOk = false;
+                    else {
                         for (int i = 0; i < arr.length(); i++) {
                             final JSONObject o = arr.optJSONObject(i);
                             if (o == null) continue;
                             String h = val(o, "filehash");
                             if (h.isEmpty()) h = val(o, "hash");
                             if (h.isEmpty()) h = val(o, "file_hash");
-                            // 6.5.23：hash 统一小写（列表行 locator 是小写，否则行爱心全不亮）
                             if (!h.isEmpty()) set.add(h.toLowerCase());
                         }
                     }
                 } else if (src == 6) {
-                    // 6.5.88：走带缓存的 ytFavIds
-                    try { set.addAll(ytFavIds()); } catch (Throwable ignored) {}
-                } else if (src == 4) {
-                    final String uin = ckGet(sQQCookie, "uin").replaceFirst("^[oO]", "");
-                    final JSONObject comm = new JSONObject();
-                    comm.put("ct", 24); comm.put("cv", 4747474);
-                    comm.put("platform", "yqq.json"); comm.put("uin", uin);
-                    comm.put("format", "json"); comm.put("inCharset", "utf-8");
-                    comm.put("outCharset", "utf-8"); comm.put("notice", 0);
-                    comm.put("need_new_code", 1); comm.put("authst", qqKey());
-                    final JSONObject param = new JSONObject();
-                    param.put("disstid", 0); param.put("dirid", 201); param.put("tag", true);
-                    param.put("song_begin", 0); param.put("song_num", 1000);
-                    param.put("userinfo", true); param.put("orderlist", true);
-                    final JSONObject req0 = new JSONObject();
-                    req0.put("module", "music.srfDissInfo.DissInfo");
-                    req0.put("method", "CgiGetDiss"); req0.put("param", param);
-                    final JSONObject root = new JSONObject();
-                    root.put("comm", comm); root.put("req_0", req0);
-                    final JSONObject resp = new JSONObject(http("POST",
-                            "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                            qqH() + "\nContent-Type: application/json;charset=utf-8",
-                            root.toString()));
-                    final JSONObject r0 = resp.optJSONObject("req_0");
-                    final JSONObject d0 = r0 == null ? null : r0.optJSONObject("data");
-                    final JSONArray list = d0 == null ? null : d0.optJSONArray("songlist");
-                    if (list != null) {
-                        for (int i = 0; i < list.length(); i++) {
-                            final JSONObject o = list.optJSONObject(i);
-                            if (o == null) continue;
-                            String m = val(o, "mid");
-                            if (m.isEmpty()) m = val(o, "songmid");
-                            if (!m.isEmpty()) set.add(m);
-                        }
+                    final String tg = favTarget(6);
+                    if (isDefaultFavTarget(6, tg)) {
+                        try { set.addAll(ytFavIds()); } catch (Throwable ignored) {}
+                    } else {
+                        final java.util.HashSet<String> ids = ytPlaylistVideoIds(tg, true);
+                        if (ids != null) set.addAll(ids); else favOk = false;
                     }
+                } else if (src == 4) {
+                    final java.util.HashSet<String> mids = qqTargetMids(favTarget(4));
+                    if (mids != null) set.addAll(mids); else favOk = false;
                 } else if (src == 5) {
-                    // 6.6.1：以前走 REST /me/tracks（一律 429）→ set 为空 → 把该源收藏全清空，
-                    // 用户看到的就是「收藏点完、刷新一下爱心又空了」。改走 pathfinder fetchLibraryTracks。
-                    // 6.7.7：liked 拉失败不能中断整个分支（否则下面的收藏位置歌单也不会进收藏集）
-                    try {
-                        final Page lp = spLikedTracks(500);
-                        for (int i = 0; i < lp.p.size(); i++) {
-                            final String tid = lp.p.get(i);
-                            if (tid != null && !tid.isEmpty()) set.add(tid);
-                        }
-                    } catch (Throwable t) { favLog("refreshFavSet sp-liked ERR " + t); }
-                    // 6.6.2：收藏位置指向歌单时，把歌单里的歌也算进「已收藏」
                     final String tgs = favTarget(5);
-                    if (!tgs.isEmpty() && !"collection".equals(tgs)) {
+                    if (!isDefaultFavTarget(5, tgs)) {
                         try {
                             final Page pp = spPlaylistGraphql(tgs, 2000);
                             for (int i = 0; i < pp.p.size(); i++) {
                                 final String tid = pp.p.get(i);
                                 if (tid != null && !tid.isEmpty()) set.add(tid);
                             }
-                        } catch (Throwable t) { favLog("refreshFavSet sp-pl ERR " + t); }
+                        } catch (Throwable t) { favOk = false; favLog("refreshFavSet sp-pl ERR " + t); }
+                    } else {
+                        try {
+                            final Page lp = spLikedTracks(500);
+                            for (int i = 0; i < lp.p.size(); i++) {
+                                final String tid = lp.p.get(i);
+                                if (tid != null && !tid.isEmpty()) set.add(tid);
+                            }
+                        } catch (Throwable t) { favOk = false; favLog("refreshFavSet sp-liked ERR " + t); }
                     }
-                    // 6.6.2：一条都没拉到 = 失败（别当成「没收藏」把本地清空）
-                    if (set.isEmpty()) favOk = false;
+                    if (set.isEmpty() && favOk) {
+                        // 空歌单允许是 0 首，但若喜欢库本身就非空除外（保持原逻辑不因空误判）
+                    }
                 }
             } catch (Throwable t) {
                 favOk = false;
@@ -6250,8 +7278,6 @@ public final class Backend {
                     final java.util.ArrayList<String> dead = new java.util.ArrayList<>();
                     for (String k : sFavIds) {
                         if (!k.startsWith(pre)) continue;
-                        // 6.6.3：120 秒内手动改过的（sFavLocalAt）不被服务端旧快照覆盖
-                        // —— 用户实报「收藏完过一会又变回未收藏」就是这里被旧快照冲掉。
                         final Long at = sFavLocalAt.get(k);
                         if (at != null && nowU - at.longValue() < 120000L) continue;
                         dead.add(k);
@@ -6264,14 +7290,11 @@ public final class Backend {
                         sFavIds.add(k);
                     }
                 } else {
-                    // 6.6.1：拉失败不清空本地已知收藏（失败 ≠ 没收藏），并允许 30s 后重试
                     sFavSetAt.remove(src);
                     favLog("refreshFavSet keep-old src=" + src);
                 }
                 pushList();
                 if (sPlayId != null && !sPlayId.isEmpty() && sPlaySrc == src) {
-                    // 6.5.23：刚手动点过（120s 内）以本地为准，不然服务端快照慢一拍
-                    // 就会把爱心刷回空心（用户实报）。
                     final String pk = src + ":" + sPlayId;
                     final Long at = sFavLocalAt.get(pk);
                     final boolean recent = at != null
@@ -6283,17 +7306,22 @@ public final class Backend {
         }}).start();
     }
 
+    private static boolean isFavOnTarget(int src, String id) {
+        if (src == 2) return neIsFav(id);
+        if (src == 0 || src == 1) return kgIsFav(src, id);
+        if (src == 4) return qqIsFav(id);
+        if (src == 5) return spIsFav(id);
+        if (src == 6) return ytIsFav(id);
+        return false;
+    }
+
     private static void queryFavAsync(final int src, final String id) {
         if (id == null || id.isEmpty()) return;
         new Thread(new Runnable() {
             @Override public void run() {
                 boolean fav = false;
                 try {
-                    if (src == 2) fav = neIsFav(id);
-                    else if (src == 0 || src == 1) fav = kgIsFav(src, id);
-                    else if (src == 4) fav = qqIsFav(id);
-                    else if (src == 5) fav = spIsFav(id);
-                    else if (src == 6) fav = ytIsFav(id);
+                    fav = isFavOnTarget(src, id);
                 } catch (Throwable ignored) {}
                 final boolean f = fav;
                 sMain.post(new Runnable() { @Override public void run() {
@@ -6311,22 +7339,77 @@ public final class Backend {
     }
 
     /** 6.5.87：YouTube 收藏 —— like/like / like/removelike。 */
+    private static final java.util.HashMap<String, java.util.HashSet<String>> sYtPlCache =
+            new java.util.HashMap<>();
+    private static final java.util.HashMap<String, Long> sYtPlCacheAt = new java.util.HashMap<>();
+
+    /** YouTube 喜欢的音乐（默认）走 like/like；非默认目标歌单走 browse/edit_playlist。 */
     private static boolean ytSetFav(String id, boolean like) {
-        try {
-            // 6.5.89：终端实测——like/like 的 target 必须是对象 {"videoId": "..."}；
-            // 传字符串会 400 Invalid value at 'target'（LikeTarget）。
-            final JSONObject tgt = new JSONObject();
-            tgt.put("videoId", id);
-            final JSONObject body = new JSONObject();
-            body.put("target", tgt);
-            final JSONObject r = ytCall(like ? "like/like" : "like/removelike", body);
-            if (r != null && r.has("error")) return false;
-            return true;
-        } catch (Throwable t) { return false; }
+        final String tg = favTarget(6);
+        if (isDefaultFavTarget(6, tg)) {
+            try {
+                final JSONObject tgt = new JSONObject();
+                tgt.put("videoId", id);
+                final JSONObject body = new JSONObject();
+                body.put("target", tgt);
+                final JSONObject r = ytCall(like ? "like/like" : "like/removelike", body);
+                sYtFavCache = null;
+                if (r != null && r.has("error")) {
+                    favLog("ytSetFav like ERR " + r.optString("error", ""));
+                    return false;
+                }
+                favLog("ytSetFav default like=" + like + " id=" + id + " ok");
+                return true;
+            } catch (Throwable t) { favLog("ytSetFav default EX " + t); return false; }
+        }
+        final String pidNoVl = tg.startsWith("VL") && !"VLLM".equals(tg) ? tg.substring(2) : tg;
+        if (like) {
+            try {
+                final JSONArray acts = new JSONArray();
+                acts.put(new JSONObject().put("action", "ACTION_ADD_VIDEO")
+                        .put("addedVideoId", id).put("dedupeOption", "DEDUPE_OPTION_SKIP"));
+                final JSONObject r = ytCall("browse/edit_playlist",
+                        new JSONObject().put("playlistId", pidNoVl).put("actions", acts));
+                final String st = r.optString("status", "");
+                favLog("ytSetFav add pl=" + pidNoVl + " id=" + id + " status=" + st);
+                sYtPlCache.remove(pidNoVl);
+                return st.contains("SUCCEEDED");
+            } catch (Throwable t) { favLog("ytSetFav add EX " + t); return false; }
+        } else {
+            // 删除：先确认在不在；不在即已处于目标状态；在则取 setVideoId 后删
+            String setVideoId = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    setVideoId = ytFindSetVideoId(tg, id);
+                } catch (Throwable ignored) {}
+                if (setVideoId != null && !setVideoId.isEmpty()) break;
+                // 若回读里已没有这首，说明本来就未加入该歌单
+                final java.util.HashSet<String> ids = ytPlaylistVideoIds(tg, false);
+                if (ids != null && !ids.contains(id)) {
+                    favLog("ytSetFav del skip (already absent) pl=" + tg + " id=" + id);
+                    return true;
+                }
+                try { Thread.sleep(500L); } catch (Throwable ignored) {}
+            }
+            if (setVideoId == null || setVideoId.isEmpty()) {
+                favLog("ytSetFav del no setVideoId pl=" + tg + " id=" + id);
+                return false;
+            }
+            try {
+                final JSONArray acts = new JSONArray();
+                acts.put(new JSONObject().put("action", "ACTION_REMOVE_VIDEO")
+                        .put("removedVideoId", id).put("setVideoId", setVideoId));
+                final JSONObject r = ytCall("browse/edit_playlist",
+                        new JSONObject().put("playlistId", pidNoVl).put("actions", acts));
+                final String st = r.optString("status", "");
+                favLog("ytSetFav del pl=" + pidNoVl + " id=" + id + " status=" + st);
+                sYtPlCache.remove(pidNoVl);
+                return st.contains("SUCCEEDED");
+            } catch (Throwable t) { favLog("ytSetFav del EX " + t); return false; }
+        }
     }
 
-    /** 6.5.87：YouTube 收藏集 = 「喜欢的音乐」歌单（VLLM）。
-     *  6.5.88：加 60 秒缓存（否则每切一首歌要 browse 两次），失败保留上一次的结果。 */
+    /** 6.5.87：YouTube 默认喜欢集（VLLM，60 秒缓存）。 */
     private static java.util.HashSet<String> sYtFavCache = null;
     private static long sYtFavCacheAt = 0L;
 
@@ -6346,7 +7429,185 @@ public final class Backend {
 
     private static boolean ytIsFav(String id) {
         if (id == null || id.isEmpty()) return false;
-        try { return ytFavIds().contains(id); } catch (Throwable t) { return false; }
+        try {
+            final String tg = favTarget(6);
+            if (isDefaultFavTarget(6, tg)) return ytFavIds().contains(id);
+            final java.util.HashSet<String> set = ytPlaylistVideoIds(tg, true);
+            return set != null && set.contains(id);
+        } catch (Throwable t) { return false; }
+    }
+
+    private static String ytBrowseIdOf(String tg) {
+        if (tg == null || tg.isEmpty()) return "VLLM";
+        if (tg.startsWith("VL")) return tg;
+        return "VL" + tg;
+    }
+
+    /** 拉取歌单全部条目的 musicResponsiveListItemRenderer（含翻页）。 */
+    private static java.util.ArrayList<JSONObject> ytPlaylistRenderers(String vlBrowseId) {
+        final java.util.ArrayList<JSONObject> items = new java.util.ArrayList<>();
+        try {
+            JSONObject j = ytBrowse(vlBrowseId);
+            for (int round = 0; round < 24 && items.size() < 2000; round++) {
+                ytCollectAll(j, "musicResponsiveListItemRenderer", items);
+                ArrayList<JSONObject> conts = new ArrayList<>();
+                ytCollectAll(j, "continuationCommand", conts);
+                String tok = "";
+                for (int i = 0; i < conts.size(); i++) {
+                    final String t2 = conts.get(i).optString("token", "");
+                    if (!t2.isEmpty()) { tok = t2; break; }
+                }
+                if (tok.isEmpty()) break;
+                j = ytCall("browse", new JSONObject().put("continuation", tok));
+            }
+        } catch (Throwable t) {
+            favLog("ytPlaylistRenderers ERR " + vlBrowseId + " " + t);
+            return null;
+        }
+        return items;
+    }
+
+    private static java.util.HashSet<String> ytPlaylistVideoIds(String tg, boolean useCache) {
+        final String key = ytBrowseIdOf(tg);
+        final long now = System.currentTimeMillis();
+        if (useCache) {
+            synchronized (sYtPlCache) {
+                final Long at = sYtPlCacheAt.get(key);
+                if (at != null && now - at.longValue() < 30000L) {
+                    final java.util.HashSet<String> c = sYtPlCache.get(key);
+                    if (c != null) return c;
+                }
+            }
+        }
+        final java.util.ArrayList<JSONObject> rs = ytPlaylistRenderers(key);
+        if (rs == null) return null;
+        final java.util.HashSet<String> set = new java.util.HashSet<>();
+        for (int i = 0; i < rs.size(); i++) {
+            final JSONObject r = rs.get(i);
+            final JSONObject pid = r.optJSONObject("playlistItemData");
+            final String vid = pid != null ? val(pid, "videoId") : "";
+            if (!vid.isEmpty()) set.add(vid);
+        }
+        synchronized (sYtPlCache) { sYtPlCache.put(key, set); sYtPlCacheAt.put(key, now); }
+        return set;
+    }
+
+    /** 从歌单 renderer 里提取指定 videoId 的 setVideoId（删歌必需，路径对照 ytmusicapi）。 */
+    private static String ytFindSetVideoId(String tg, String videoId) {
+        final java.util.ArrayList<JSONObject> rs = ytPlaylistRenderers(ytBrowseIdOf(tg));
+        if (rs == null) return null;
+        for (int i = 0; i < rs.size(); i++) {
+            final JSONObject r = rs.get(i);
+            final JSONObject pid = r.optJSONObject("playlistItemData");
+            final String vid = pid != null ? val(pid, "videoId") : "";
+            if (!videoId.equals(vid)) continue;
+            // 路径 1（ytmusicapi 主路径）：menu.menuRenderer.items[].menuServiceItemRenderer.serviceEndpoint.playlistEditEndpoint.actions[0].setVideoId
+            try {
+                final JSONArray mi = r.getJSONObject("menu").getJSONObject("menuRenderer").getJSONArray("items");
+                for (int k = 0; k < mi.length(); k++) {
+                    final JSONObject ms = mi.optJSONObject(k) == null ? null : mi.optJSONObject(k).optJSONObject("menuServiceItemRenderer");
+                    if (ms == null) continue;
+                    final JSONObject se = ms.optJSONObject("serviceEndpoint");
+                    final JSONObject pe = se == null ? null : se.optJSONObject("playlistEditEndpoint");
+                    final JSONArray acts = pe == null ? null : pe.optJSONArray("actions");
+                    if (acts != null && acts.length() > 0) {
+                        for (int a = 0; a < acts.length(); a++) {
+                            final JSONObject act = acts.optJSONObject(a);
+                            if (act != null && !act.optString("setVideoId", "").isEmpty()) return act.optString("setVideoId");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            // 路径 2：部分版本直接挂在 renderer 或 playlistItemData 上
+            String sv = val(r, "setVideoId");
+            if (sv.isEmpty()) sv = val(r, "playlistSetVideoId");
+            if (sv.isEmpty() && pid != null) sv = pid.optString("playlistSetVideoId", pid.optString("setVideoId", ""));
+            return sv;
+        }
+        return null;
+    }
+
+    /** 6.7.42：YouTube Music 可写自建歌单列表（只列菜单带 playlistEditorEndpoint 的歌单，排除订阅别人的）。 */
+    private static String[][] ytOwnPlaylists() throws Exception {
+        final java.util.ArrayList<String[]> out = new java.util.ArrayList<>();
+        final JSONObject j = ytBrowse("FEmusic_liked_playlists");
+        final ArrayList<JSONObject> cards = new ArrayList<>();
+        ytCollectAll(j, "musicTwoRowItemRenderer", cards);
+        ytCollectAll(j, "musicResponsiveListItemRenderer", cards);
+        final java.util.HashSet<String> seen = new java.util.HashSet<>();
+        seen.add("VLLM");
+        String vllmNm = "";
+        for (int i = 0; i < cards.size(); i++) {
+            final JSONObject c0 = cards.get(i);
+            String b0 = "";
+            try { b0 = c0.optJSONObject("navigationEndpoint").optJSONObject("browseEndpoint").optString("browseId", ""); }
+            catch (Throwable ignored) {}
+            if ("VLLM".equals(b0)) {
+                try {
+                    final JSONObject tr0 = c0.optJSONObject("title");
+                    final JSONArray r0 = tr0 == null ? null : tr0.optJSONArray("runs");
+                    if (r0 != null) for (int k = 0; k < r0.length(); k++) vllmNm += r0.optJSONObject(k).optString("text", "");
+                    if (vllmNm.isEmpty() && tr0 != null) vllmNm = tr0.optString("simpleText", "");
+                } catch (Throwable ignored) {}
+                if (!vllmNm.isEmpty()) sDefaultFavLabel[6] = vllmNm;
+            }
+        }
+        for (int i = 0; i < cards.size(); i++) {
+            final JSONObject c = cards.get(i);
+            String bid = "";
+            try { bid = c.optJSONObject("navigationEndpoint").optJSONObject("browseEndpoint").optString("browseId", ""); }
+            catch (Throwable ignored) {}
+            if (bid.isEmpty()) {
+                try {
+                    final JSONObject tr = c.optJSONObject("title");
+                    final JSONArray runs = tr == null ? null : tr.optJSONArray("runs");
+                    if (runs != null && runs.length() > 0) {
+                        bid = runs.optJSONObject(0).getJSONObject("navigationEndpoint").getJSONObject("browseEndpoint").optString("browseId", "");
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!bid.startsWith("VL") || "VLLM".equals(bid) || !seen.add(bid)) continue;
+            final String rawCard = c.toString();
+            final boolean editable = ytCardEditable(c) || rawCard.contains("playlistEditorEndpoint");
+            favLog("ytOwnCard bid=" + bid + " editable=" + editable);
+            if (!editable) continue;
+            String nm = "";
+            try {
+                final JSONObject tr = c.optJSONObject("title");
+                final JSONArray runs = tr == null ? null : tr.optJSONArray("runs");
+                if (runs != null) for (int r = 0; r < runs.length(); r++) nm += runs.optJSONObject(r).optString("text", "");
+                if (nm.isEmpty()) nm = tr == null ? "" : tr.optString("simpleText", "");
+            } catch (Throwable ignored) {}
+            if (nm.isEmpty()) nm = "歌单";
+            out.add(new String[]{nm, bid});
+        }
+        favLog("ytOwnPlaylists owned count=" + out.size() + " scanned=" + cards.size());
+        return out.toArray(new String[0][]);
+    }
+
+    /** 对照 ytmusicapi parse_playlist 的 owned 判定：卡片自身 menu 内出现编辑歌单端点即可写。 */
+    private static boolean ytCardEditable(JSONObject card) {
+        try {
+            final JSONObject menu = card.optJSONObject("menu");
+            final JSONObject mr = menu == null ? null : menu.optJSONObject("menuRenderer");
+            final JSONArray items = mr == null ? null : mr.optJSONArray("items");
+            if (items == null) return false;
+            for (int i = 0; i < items.length(); i++) {
+                final JSONObject it = items.optJSONObject(i);
+                if (it == null) continue;
+                final JSONObject mnr = it.optJSONObject("menuNavigationItemRenderer");
+                if (mnr != null) {
+                    final JSONObject ne = mnr.optJSONObject("navigationEndpoint");
+                    if (ne != null && (ne.has("playlistEditorEndpoint") || ne.has("playlistEditEndpoint"))) return true;
+                }
+                final JSONObject msi = it.optJSONObject("menuServiceItemRenderer");
+                if (msi != null) {
+                    final JSONObject se = msi.optJSONObject("serviceEndpoint");
+                    if (se != null && (se.has("playlistEditorEndpoint") || se.has("playlistEditEndpoint"))) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     /** 收藏写入分发。6.5.22 */
@@ -6399,20 +7660,8 @@ public final class Backend {
                                 : src == 6 ? ytIsFav(id) : kgIsFav(src, id);
                         nowFav = !cur;
                         ok = favWrite(src, id, !cur);
-                        // 6.5.22：收藏位置指向的歌单写不进去（取消订阅 / 不是自己建的 / id 失效）
-                        // 就自动退回默认「我喜欢」再试一次，并把收藏位置重置。
-                        if (!ok && (src == 0 || src == 1 || src == 2) && !favTarget(src).isEmpty()) {
-                            final String back = sFavTarget[src];
-                            sFavTarget[src] = "";
-                            ok = favWrite(src, id, !cur);
-                            if (ok) {
-                                sFavTargetName[src] = "";
-                                favFallbackSrc = src;
-                                fellBack = true;
-                            } else {
-                                sFavTarget[src] = back;
-                            }
-                        }
+                        // 6.7.42：用户明确要求——绝不把收藏位置自动退回「我喜欢」，所选位置永远保留。
+                        invalidateFavTargetCaches(src);
                         // 6.5.91（借朋友 6.6.5 的「收藏写入回读确认」）：写完再读一遍，
                         // 读不到就当没成 —— 不伪造成功状态。
                         if (ok) {
@@ -6420,11 +7669,9 @@ public final class Backend {
                             boolean confirmed = false;
                             for (int attempt = 0; attempt < 4 && !confirmed; attempt++) {
                                 if (attempt > 0) { try { Thread.sleep(900L); } catch (Throwable ignored) {} }
+                                invalidateFavTargetCaches(src);
                                 try {
-                                    final boolean now = src == 2 ? neIsFav(id)
-                                            : src == 4 ? qqIsFav(id)
-                                            : src == 5 ? spIsFav(id)
-                                            : src == 6 ? ytIsFav(id) : kgIsFav(src, id);
+                                    final boolean now = isFavOnTarget(src, id);
                                     confirmed = (now == !cur);
                                 } catch (Throwable ignored) {}
                             }
@@ -6453,21 +7700,20 @@ public final class Backend {
                         final java.util.HashSet<String> fset = sFavSet.get(src);
                         if (fset != null) { if (ffav) fset.add(id); else fset.remove(id); }
                         if (id.equals(sPlayId)) UiShell.setFavorited(ffav);
-                        if (favFallbackSrc == src) {
-                            favFallbackSrc = -1;
-                            saveUiConfig();
-                            try { UiShell.setFavPosLabel(favTargetLabel(sSource)); } catch (Throwable ignored) {}
-                            sFavSetAt.remove(src);
-                            refreshFavSetAsync(src);
-                            toast("收藏位置已失效，已改回「我喜欢」");
-                        }
+                        sFavSetAt.remove(src);
+                        refreshFavSetAsync(src);
                         pushList();
-                        toast(ffav ? "已收藏" : "已取消收藏");
+                        toast(ffav ? "已收藏到「" + favTargetLabel(src) + "」" : "已从「" + favTargetLabel(src) + "」移除");
                     } else {
                         final String k = src + ":" + id;
+                        sFavLocalAt.remove(k);   // 本次写入未确认成功，撤回本地乐观标记
                         if (id.equals(sPlayId)) UiShell.setFavorited(sFavIds.contains(k));
+                        invalidateFavTargetCaches(src);
                         pushList();
-                        toast(funconf ? "已提交，但账号侧还没确认" : "收藏失败");
+                        // 6.7.42：失败不改动收藏位置，只如实提示原因并写 fav.log
+                        favLog("toggle FAIL keep target src=" + src + " id=" + id + " target=" + favTarget(src) + " unconf=" + funconf);
+                        toast(funconf ? "已提交但未确认（收藏位置保留在「" + favTargetLabel(src) + "」）"
+                                : "收藏失败，收藏位置保留在「" + favTargetLabel(src) + "」");
                     }
                 }});
             }
@@ -7614,24 +8860,12 @@ public final class Backend {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
+                    // 6.7.43：收藏页只显示用户真实收藏/自建的歌单，绝不把「更多」里的推荐歌单（推荐 · …）塞进来。
                     String[][] pls = src == 2 ? nePlaylists() : src == 4 ? qqPlaylists()
                             : src == 6 ? ytPlaylists()
                             : src == 5 ? spPlaylists()
                             : (src == 0 || src == 1) ? kgPlaylists() : new String[0][];
-                    // 6.6.3：把该源「自动生成的推荐歌单」也列进「我的」页（名字前加「推荐 · 」）
-                    try {
-                        final String[][] rec = src == 5 ? spRecPlaylists()
-                                : src == 6 ? ytRecPlaylists() : null;
-                        if (rec != null && rec.length > 0) {
-                            final String[][] merged = new String[pls.length + rec.length][];
-                            System.arraycopy(pls, 0, merged, 0, pls.length);
-                            for (int i = 0; i < rec.length; i++) {
-                                final String nm = rec[i][0] == null ? "" : rec[i][0];
-                                merged[pls.length + i] = new String[]{"推荐 · " + nm, rec[i][1]};
-                            }
-                            pls = merged;
-                        }
-                    } catch (Throwable t) { favLog("loadPlaylists rec ERR " + t); }
+                    favLog("loadPlaylists src=" + src + " realCount=" + (pls == null ? -1 : pls.length));
                     final String[][] plsF = pls;
                     sMain.post(new Runnable() {
                         @Override public void run() {
@@ -8061,7 +9295,7 @@ public final class Backend {
 
     private static String[][] ytPlaylists() throws Exception {
         final ArrayList<String[]> out = new ArrayList<>();
-        out.add(new String[]{"\u559c\u6b22\u7684\u97f3\u4e50", "VLLM"});
+        final String fallbackNm = "\u559c\u6b22\u7684\u97f3\u4e50";
         try {
             JSONObject j = ytBrowse("FEmusic_liked_playlists");
             String raw = j.toString();
@@ -8075,7 +9309,22 @@ public final class Backend {
                     + " respShelf=" + (raw.indexOf("musicShelfRenderer") >= 0)
                     + " grid=" + (raw.indexOf("gridRenderer") >= 0));
             ytCollectPlaylistCards(j, out, 0);
-        } catch (Throwable e) { spDiag("ytLib FAIL " + e); }
+            // 找服务端返回的 VLLM 真实名称；没有时兜底放在第一行
+            String realDefNm = "";
+            for (int i = 0; i < out.size(); i++) {
+                if ("VLLM".equals(out.get(i)[1])) {
+                    realDefNm = out.get(i)[0];
+                    if (i > 0) { final String[] e0 = out.remove(i); out.add(0, e0); }
+                    break;
+                }
+            }
+            if (realDefNm.isEmpty()) out.add(0, new String[]{fallbackNm, "VLLM"});
+            sDefaultFavLabel[6] = realDefNm.isEmpty() ? fallbackNm : realDefNm;
+            favLog("ytPlaylists library VLLM=" + sDefaultFavLabel[6] + " totalCards=" + out.size());
+        } catch (Throwable e) {
+            spDiag("ytLib FAIL " + e);
+            out.add(0, new String[]{fallbackNm, "VLLM"});
+        }
         return out.toArray(new String[0][]);
     }
 
@@ -8649,6 +9898,8 @@ public final class Backend {
         sLyrTr = new String[0]; sLyrRo = new String[0];
         try { UiShell.setLyrics(new String[0]); } catch (Throwable ignored) {}
         try { UiShell.setLyricsExtras(new String[0], new String[0]); } catch (Throwable ignored) {}
+        sLyrPlain = false;
+        try { UiShell.setLyricPlain(false); } catch (Throwable ignored) {}
         try { World.setWorldText("", 0, 0); } catch (Throwable ignored) {}
         sWorldTextDirty = false;
     }
@@ -8800,9 +10051,9 @@ public final class Backend {
                         ytStreamFile(id, "yt_" + id);
                         precacheTouch("yt_" + id);
                     } else {
-                        final String url = spStreamViaYouTube(id, tts.get(i), aas.get(i));
-                        ytDownloadStream(url, "sp_" + id);
-                        precacheTouch("sp_" + id);
+                        final SpYtMatch m = spPickYtMatch(id, tts.get(i), aas.get(i));
+                        ytDownloadStream(ytStream(m.vid), "spv2_" + id + "_" + m.vid);
+                        precacheTouch("spv2_" + id + "_" + m.vid);
                     }
                 } catch (Throwable ignored) {}
             }
@@ -8853,24 +10104,28 @@ public final class Backend {
                     if (pl.size() >= 400) break;
                 }
                 if (!pl.isEmpty()) {
-                    final long total = sDur > 0 ? sDur : pl.size() * 3500L;
-                    for (int k = 0; k < pl.size(); k++) map.put(total * k / pl.size(), pl.get(k));
+                    // 6.7.44：纯文本只做整段展示，禁止均分时间轴冒充逐句（均分会跳行且 3D 显示错行）
+                    lines = pl.toArray(new String[0]);
+                    times = new long[lines.length];
                     sLyrPlain = true;
                 }
             }
-            times = new long[map.size()];
-            lines = new String[map.size()];
-            int i = 0;
-            for (Map.Entry<Long, String> e : map.entrySet()) {
-                times[i] = e.getKey();
-                lines[i] = e.getValue();
-                i++;
+            if (lines.length == 0) {
+                times = new long[map.size()];
+                lines = new String[map.size()];
+                int i = 0;
+                for (Map.Entry<Long, String> e : map.entrySet()) {
+                    times[i] = e.getKey();
+                    lines[i] = e.getValue();
+                    i++;
+                }
             }
         }
         sLyrT = times; sLyrS = lines; sLyrIdx = -1;
         sLyrCS = new long[lines.length][]; sLyrCE = new long[lines.length][];
         String[] ui = new String[lines.length];
-        for (int i = 0; i < lines.length; i++) ui[i] = times[i] + "|" + lines[i];
+        for (int i = 0; i < lines.length; i++) ui[i] = (sLyrPlain ? "" : (times[i] + "|")) + lines[i];
+        try { UiShell.setLyricPlain(sLyrPlain); } catch (Throwable ignored) {}
         try { UiShell.setLyrics(ui); } catch (Throwable ignored) {}
         applyLyricExtras(transRaw, romaRaw);
     }
@@ -9241,7 +10496,7 @@ public final class Backend {
         return "";
     }
 
-    /** 6.5.87：lrclib 歌词（Spotify 老路径抽出来，YT 也当兑底用）。 */
+    /** 6.5.87：lrclib 歌词（旧精确接口保留供其它小路径调用；主链路用下面的 lrclibSearchLyric）。 */
     private static String lrclibLyric(String title, String artist) {
         try {
             final JSONObject lr = new JSONObject(http("GET",
@@ -9253,6 +10508,118 @@ public final class Backend {
             if (plain != null && !plain.isEmpty() && !"null".equals(plain)) return plain;
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    /** 6.7.44：LRCLIB /api/search 候选打分，校验歌名+歌手+时长，拒绝 remix/slowed 等错版本。 */
+    private static LyricData lrclibSearchLyric(String title, String artist, long refDurMs) {
+        final String t = stripParen(title);
+        final String a = artist == null ? "" : artist.trim();
+        final ArrayList<JSONObject> items = new ArrayList<>();
+        try {
+            final String u1 = "https://lrclib.net/api/search?track_name=" + java.net.URLEncoder.encode(t, "UTF-8")
+                    + (a.isEmpty() ? "" : "&artist_name=" + java.net.URLEncoder.encode(a, "UTF-8"));
+            final JSONArray r1 = new JSONArray(fastHttp("GET", u1, "User-Agent: MusicMod/6.7.44 (https://lrclib.net)", null));
+            for (int i = 0; i < r1.length(); i++) { JSONObject o = r1.optJSONObject(i); if (o != null) items.add(o); }
+        } catch (Throwable ignored) {}
+        if (items.isEmpty()) {
+            try {
+                final String u2 = "https://lrclib.net/api/search?q=" + java.net.URLEncoder.encode((t + " " + a).trim(), "UTF-8");
+                final JSONArray r2 = new JSONArray(fastHttp("GET", u2, "User-Agent: MusicMod/6.7.44 (https://lrclib.net)", null));
+                for (int i = 0; i < r2.length(); i++) { JSONObject o = r2.optJSONObject(i); if (o != null) items.add(o); }
+            } catch (Throwable ignored) {}
+        }
+        JSONObject best = null; int bestSc = -9999;
+        for (JSONObject x : items) {
+            final String xt = x.optString("trackName", "");
+            final String xa = x.optString("artistName", "");
+            if (!titleMatchStrict(t, xt)) continue;
+            boolean am = artistMatch(a, xa);
+            long xdMs = (long) (x.optDouble("duration", 0) * 1000.0);
+            if (refDurMs > 0L && xdMs > 0L) {
+                long diffSec = Math.abs(xdMs - refDurMs) / 1000L;
+                if (diffSec > 15L) continue;   // 时长差超 15 秒直接淘汰（版本/剪辑不同）
+            }
+            int sc = 0;
+            if (normTitle(toSimp(stripParen(t))).equals(normTitle(toSimp(stripParen(xt))))) sc += 100;
+            else sc += 65;
+            sc += am ? 60 : -70;
+            sc -= verPenalty(t, xt);
+            if (refDurMs > 0L && xdMs > 0L) {
+                long diffSec = Math.abs(xdMs - refDurMs) / 1000L;
+                if (diffSec <= 6L) sc += 80;
+                else if (diffSec <= 12L) sc += 40;
+            }
+            final String sy = x.optString("syncedLyrics", "");
+            final boolean hasSy = sy != null && !sy.isEmpty() && !"null".equals(sy) && sy.indexOf('[') >= 0;
+            if (hasSy) sc += 30;
+            if (sc > bestSc) { bestSc = sc; best = x; }
+        }
+        if (best == null || bestSc < 120) {
+            favLog("lrclibSearch no reliable match t=" + t + " a=" + a + " refDur=" + refDurMs + " bestSc=" + bestSc);
+            return null;
+        }
+        String main = best.optString("syncedLyrics", "");
+        if (main == null || main.isEmpty() || "null".equals(main) || main.indexOf('[') < 0) {
+            main = best.optString("plainLyrics", "");
+        }
+        if (main == null || main.isEmpty() || "null".equals(main)) return null;
+        final String durMsStr = String.valueOf((long) (best.optDouble("duration", 0) * 1000.0));
+        favLog("lrclibSearch OK t=" + t + " -> " + best.optString("trackName") + "/" + best.optString("artistName")
+                + " dur=" + durMsStr + " synced=" + (main.indexOf('[') >= 0) + " score=" + bestSc);
+        String tr = "";
+        if (main.indexOf('[') >= 0) {
+            try { tr = mtLrc(main); } catch (Throwable ignored) {}
+        }
+        return new LyricData(main, tr == null ? "" : tr, "");
+    }
+
+    /** 6.7.44：网易云按 歌名+歌手+时长 匹配同曲（不盲取第 0 条），返回带真实时间戳的 yrc/lrc。 */
+    private static LyricData neLyricMatched(String title, String artist, long refDurMs) {
+        final String t = stripParen(title);
+        final String simpT = toSimp(t);
+        final ArrayList<NeCand> cands = new ArrayList<>();
+        final String[] ns = { (t + " " + artist).trim() };
+        if (!simpT.equals(t)) ns[0] = (simpT + " " + artist).trim();
+        try { cands.addAll(neSearchMeta(ns[0])); } catch (Throwable ignored) {}
+        NeCand best = null; int bestSc = -9999;
+        for (NeCand c : cands) {
+            if (!titleMatchStrict(t, c.t) && !titleMatchStrict(simpT, c.t)) continue;
+            final boolean am = artistMatch(artist, c.a);
+            if (!am && refDurMs <= 0L) continue;   // 歌手对不上且没时长校验时绝不认
+            int sc = am ? 100 : 0;
+            if (c.durMs > 0L && refDurMs > 0L) {
+                long diffSec = Math.abs(c.durMs - refDurMs) / 1000L;
+                if (diffSec > 15L) continue;   // 与参考时长差超 15 秒淘汰（翻唱/remix/剪辑版）
+                if (diffSec <= 6L) sc += 80; else if (diffSec <= 10L) sc += 40;
+            }
+            if (normTitle(toSimp(stripParen(c.t))).equals(normTitle(simpT))) sc += 40;
+            sc -= verPenalty(t, c.t);
+            if (sc > bestSc) { bestSc = sc; best = c; }
+        }
+        if (best == null || bestSc < 110) return null;
+        try {
+            final JSONObject j = new JSONObject(fastHttp("GET",
+                    "https://music.163.com/api/song/lyric?id=" + best.id + "&lv=-1&kv=-1&tv=-1&yv=1", neH(), null));
+            String main = "";
+            final String yrcRaw = neLyricField(j, "yrc");
+            if (yrcRaw != null && !yrcRaw.isEmpty()) {
+                final String conv = yrcToEnhanced(yrcRaw);
+                if (conv != null && conv.indexOf('<') >= 0) main = conv;
+            }
+            if (main.isEmpty()) main = neLyricField(j, "lrc");
+            if (main == null || main.trim().isEmpty()) return null;
+            String trans = neLyricField(j, "ytlrc", "tlyrc");
+            if (trans == null || trans.isEmpty()) {
+                try { trans = mtLrc(main); } catch (Throwable ignored) {}
+            }
+            final String roma = neLyricField(j, "yromalrc", "romalrc");
+            favLog("neLyricMatched OK t=" + t + " -> id=" + best.id + " (" + best.t + "/" + best.a
+                    + ") dur=" + best.durMs + " refDur=" + refDurMs);
+            return new LyricData(main, trans == null ? "" : trans, roma == null ? "" : roma);
+        } catch (Throwable e) {
+            favLog("neLyricMatched ERR " + e);
+            return null;
+        }
     }
 
     /** 6.5.97：网易云逐字歌词 yrc → 我们 applyEnhanced 能吃的 KRC 风格（只把 ( ) 换成 < >）。 */
@@ -9413,23 +10780,28 @@ public final class Backend {
             return new LyricData(j.optString("lyric"), j.optString("trans"), j.optString("roma"));
         }
         if (src == 6 || src == 5) {
-            // 6.5.89：YT Music 的歌词是纯文本，按总时长均分时间轴对不上（用户实报「一开唱就对不上」）。
-            // 改成：网易云同曲（带时间戳 + 自带翻译）> lrclib（带时间戳）> YT 纯文本（最后兑底）。
+            // 6.7.44：歌词必须与音轨同曲同版——先用原曲时长基准去 LRCLIB 搜，再网易云按歌手+歌名+时长筛，
+            // 都没有同步歌词时：YouTube 源退它自己的 YT 纯文本；Spotify 退「已匹配到的同一个 YT 音轨」的歌词。
+            // 纯文本只做整段显示（3D 歌词不显示），绝不均分时间轴冒充逐句。
+            long refDur = 0L;
+            if (src == 5) refDur = spTrackDurationMs(id, title, artist);
+            LyricData lr = null;
+            try { lr = lrclibSearchLyric(title, artist, refDur); } catch (Throwable e) { favLog("lrclibSearch ERR " + e); }
+            if (lr != null && lr.main != null && !lr.main.isEmpty()) return lr;
             LyricData ne = null;
-            try { ne = neLyricByTitle(title, artist); } catch (Throwable ignored) {}
-            if (ne != null && ne.main != null && !ne.main.isEmpty()) {
-                // 6.5.92：网易云很多歌没有翻译（tlyrc 空）→ 机器翻译兜底（字段 final，重建对象）
-                String tr0 = ne.trans;
-                if (tr0 == null || tr0.isEmpty()) {
-                    try { tr0 = mtLrc(ne.main); } catch (Throwable ignored) {}
-                }
-                return new LyricData(ne.main, tr0, ne.roma);
+            try { ne = neLyricMatched(title, artist, refDur); } catch (Throwable e) { favLog("neLyricMatched ERR " + e); }
+            if (ne != null && ne.main != null && !ne.main.isEmpty()) return ne;
+            String plainYt = "";
+            if (src == 6) {
+                plainYt = ytLyric(id);
+            } else {
+                try {
+                    final SpYtMatch m = spPickYtMatch(id, title, artist);
+                    if (m != null && m.vid != null && !m.vid.isEmpty()) plainYt = ytLyric(m.vid);
+                } catch (Throwable ignored) {}
             }
-            String main = lrclibLyric(title, artist);
-            if ((main == null || main.isEmpty()) && src == 6) main = ytLyric(id);
-            String tr = "";
-            try { if (main != null && !main.isEmpty()) tr = mtLrc(main); } catch (Throwable ignored) {}
-            return new LyricData(main == null ? "" : main, tr == null ? "" : tr, "");
+            favLog("lyricFor fallback plain/none src=" + src + " id=" + id + " len=" + (plainYt == null ? 0 : plainYt.length()));
+            return new LyricData(plainYt == null ? "" : plainYt, "", "");
         }
         if (src == 2) {
             JSONObject j = new JSONObject(http("GET", "https://music.163.com/api/song/lyric?id=" + id + "&lv=-1&kv=-1&tv=-1&yv=1", neH(), null));
@@ -9504,7 +10876,7 @@ public final class Backend {
             sLyrIdx = -1;
         }
         final long pos3d = sPos - (-500L + sDelay * 10L);
-        if (sIndex < 0 || sLyrS.length == 0) {
+        if (sLyrPlain || sIndex < 0 || sLyrS.length == 0) {
             if (sLyrIdx != -1) {
                 sLyrIdx = -1;
                 try { World.setWorldCharStarts(new long[0]); World.setWorldText("", 0, 0); } catch (Throwable ignored) {}

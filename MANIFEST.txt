@@ -1,9 +1,9 @@
-沉浸播放 6.7.41
-公开版更新：源码已同步到 6.7.41（含今日歌单累积落盘、自动续接、面板显隐门控等）
+沉浸播放 6.7.48
+公开版更新：源码已同步到 6.7.48（收藏位置全源自建歌单支持、Spotify 原唱匹配与歌词对齐、纯文本整段模式、跑马灯修复；Spotify 原唱匹配与播放已真机确认）
 命令: sh build.sh && sh package.sh
-验收: 维护者真机实测（Minecraft_1.26.71.1）；手柄与跨天零点刷新未实测
+验收: 维护者真机实测（Minecraft_1.26.71.1）Spotify 播放与音画歌词一致；QQ/网易云/酷狗普通歌单/YT 自建歌单作为自选收藏位置的端到端写入、手柄与跨天零点刷新未逐项实测
 
-dist/沉浸播放-6.7.41.levipack 13551597 bytes SHA256 a71627af22aad0f28f00d034d56e46c38b3372d8ccb2ddaedab20ec9878b5da9
-dist/classes.dex 400516 bytes SHA256 c8d8404c69404dc0033d1f0fb912415bf2323a3fa231f50064fbbc0576dbf09f
+dist/沉浸播放-6.7.48.levipack 13570404 bytes SHA256 e0548a1d2f973ea4798ff0c7d00eea6d48ea0dd9fe73e7ba89418d77a66a90b3
+dist/classes.dex 435832 bytes SHA256 2f1efaec537a3e0942175f549823448b93c50c0c85139b7d81213e3e8dff004d
 dist/libmusicmod.so 650496 bytes SHA256 dd9adc21bfd82d88010704bf958c357a83cd9f128acd9a5389f4cd86ee982e90
-assets/ui.dex 405668 bytes SHA256 2dff3c3cad9c4d25544875259784fa703a158f2e65ae882c4a05cfcdb22b586e
+assets/ui.dex 406316 bytes SHA256 a3d620d42ab89a7d6b5e552f7b1b0edbeb182bdd283f90f964c73313a70eda22

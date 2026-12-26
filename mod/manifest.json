@@ -3,7 +3,7 @@
   "name": "沉浸播放",
   "author": "gukangran2026-source, Jeno081209",
   "description": "沉浸播放 6.5.41：加自检入口（selftest.txt）——启动后自动跑 Spotify token/推荐/搜索与 YouTube Music 搜索/取流，结果写 sp_login.log。",
-  "version": "6.7.41",
+  "version": "6.7.48",
   "entry": "libmusicmod.so",
   "icon": "icon.png",
   "minecraft_versions": [
