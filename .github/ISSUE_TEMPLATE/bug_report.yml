@@ -1,0 +1,181 @@
+name: Bug 反馈 / Bug report
+description: 报告沉浸播放（Immersive Music）的可复现问题 / Report a reproducible problem
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先**搜索现有 Issue**，确认不是重复问题。
+        Before posting, please **search existing issues** to make sure this isn't a duplicate.
+
+        - 启动器版本
+        - 游戏版本
+        - 是否启用其它 mod
+        - mod 菜单里有没有「沉浸式播放」
+        - 安卓系统版本
+        - mod 日志
+
+        **日志在哪里**
+        优先用模组里的 **我的 → 账号管理 → 导出诊断日志 zip**：选个位置保存后，把 `沉浸播放-日志.zip` 拖进下面的「日志」栏即可（包里有 fav.log、world_mesh.log、world_mesh2.log、sp_login.log 和 README.txt）。
+        也可以手动取：`Android/media/org.levimc.launcher/minecraft/<版本目录>/mods/<模组目录>/data/` 下的 `fav.log`、`world_mesh.log`、`world_mesh2.log`，以及同一模组目录下的 `sp_login.log`。
+        如果是启动器崩溃：`Android/media/org.levimc.launcher/crash_logs/` 下是启动器的崩溃日志（可选）。
+
+        Where the logs are — easiest is **Mine → Accounts → Export diagnostic log zip** inside the mod; the zip (`fav.log`, `world_mesh.log`, `world_mesh2.log`, `sp_login.log`, `README.txt`) can be dropped straight into the Logs field. Or grab `fav.log`, `world_mesh.log`, `world_mesh2.log` from `<mod folder>/data/` and `sp_login.log` from `<mod folder>/`. Launcher crash logs live in `Android/media/org.levimc.launcher/crash_logs/` (optional).
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认 / Before submitting
+      options:
+        - label: 我已搜索现有 Issue，这是新问题。 / I searched existing issues; this is new.
+          required: true
+        - label: 我在最新公开版（当前 6.7.41）上测试，或已在下面写明版本。 / I tested on the latest public release (currently 6.7.41) or stated my version below.
+          required: true
+  - type: input
+    id: mod-version
+    attributes:
+      label: 模组版本 / Mod version
+      placeholder: 例如 6.7.41
+    validations:
+      required: true
+  - type: input
+    id: launcher-version
+    attributes:
+      label: 启动器版本 / Launcher version
+      placeholder: 例如 LeviLauncher 1.x.x
+    validations:
+      required: true
+  - type: input
+    id: game-version
+    attributes:
+      label: 游戏版本 / Minecraft version
+      placeholder: 例如 基岩版 1.21.x
+    validations:
+      required: true
+  - type: input
+    id: android-version
+    attributes:
+      label: 安卓系统版本 / Android version
+      placeholder: 例如 Android 16
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备型号（选填） / Device model (optional)
+      placeholder: 例如 MEIZU 21
+  - type: dropdown
+    id: other-mods
+    attributes:
+      label: 是否启用了其它 mod / Any other mods enabled?
+      options:
+        - 没有 / None
+        - 有 / Yes
+        - 不确定 / Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: other-mods-list
+    attributes:
+      label: 其它已启用的 mod 名称 / Names of other enabled mods
+      description: 按下面的流程排查并填写 / Follow the steps below
+      placeholder: |
+        请按以下流程排查并填写：
+
+        1. 排除法测试：先将其它 mod 全部卸载，只保留「沉浸式播放」，再复现问题。
+           - 如果问题仍然出现 → 与其它 mod 无关，上一项请改选「没有」，本栏写「无」。
+           - 如果问题消失 → 说明与其它 mod 有关，继续第 2 步。
+        2. 冲突定位：逐个卸载 / 禁用其它 mod 进行测试，找出具体是哪个 mod 导致冲突，把它的名称填在这里。
+        3. 冲突 mod 的来源：如果该 mod 开源，请附上开源项目地址；如果没有开源，请把 mod 文件压成 zip 拖进本输入框上传（GitHub 附件：zip 等文件最大 25 MB，图片 10 MB；超过 25 MB 请贴下载链接）。
+  - type: dropdown
+    id: mod-menu
+    attributes:
+      label: mod 菜单里有「沉浸式播放」吗？ / Is 沉浸式播放 listed in the mod menu?
+      options:
+        - 有 / Yes
+        - 没有 / No
+        - 不确定 / Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 出问题的功能 / Where the problem is
+      options:
+        - 播放与音质 / Playback
+        - 歌词（2D、3D、悬浮）/ Lyrics (2D, 3D, floating)
+        - 播放队列 / Play queue
+        - 收藏 / Favorites
+        - 主题取色 / Theme color
+        - 字体导入 / Font import
+        - 本地音乐与目录 / Local music and folders
+        - 账号管理与登录 / Accounts and sign-in
+        - 手柄 / Gamepad
+        - 其它 / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: 涉及的音源 / Music source involved
+      options:
+        - QQ 音乐 / QQ Music
+        - 网易云音乐 / NetEase Cloud Music
+        - 酷狗概念版 / Kugou Concept
+        - 酷狗 / Kugou
+        - 本地音乐 / Local files
+        - 多个音源或不确定 / Multiple or unsure
+        - 不涉及音源 / Not source related
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 按顺序写清楚每一步 / List the steps in order
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 看到……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果 / Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果 / Actual
+      description: 崩溃或黑屏时，请描述前后经过 / If it crashes, describe what happened before
+    validations:
+      required: true
+  - type: dropdown
+    id: repeatable
+    attributes:
+      label: 能重复出现吗？ / Does it happen every time?
+      options:
+        - 每次都出现 / Every time
+        - 偶尔出现 / Sometimes
+        - 只出现过一次 / Only once
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / Logs
+      description: 优先用「我的 → 账号管理 → 导出诊断日志 zip」导出的 沉浸播放-日志.zip；手动取是模组目录 data/ 下的 fav.log、world_mesh.log、world_mesh2.log 和模组目录下的 sp_login.log。没有日志请写「没有」 / Paste the relevant logs or attach the exported zip
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或录屏 / Screenshots or recording
+      description: 拖动或粘贴图片即可 / Drag and drop
+  - type: textarea
+    id: notes
+    attributes:
+      label: 其它补充 / Anything else

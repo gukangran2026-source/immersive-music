@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 使用说明 / README
+    url: https://github.com/immersive-music/immersive-music#readme
+    about: 账号与数据目录、手柄操作、构建方式都在这里 / Accounts, data folder, gamepad controls and building are documented here

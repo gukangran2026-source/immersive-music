@@ -1,0 +1,67 @@
+name: 功能建议 / Feature request
+description: 提出新功能或改进想法 / Suggest a new feature or improvement
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里适合提**新功能**和**改进想法**，Bug 请用「Bug 反馈」模板。
+        Use this for **new features** and **improvements**. For bugs, use the Bug report form.
+
+        现有音源：QQ 音乐、网易云音乐、酷狗概念版、酷狗、本地音乐。提交前请先搜一下有没有人已经提过同一条建议。
+        Existing sources: QQ Music, NetEase Cloud Music, Kugou Concept, Kugou, local files. Please search for duplicates first.
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认 / Before submitting
+      options:
+        - label: 我已搜索现有 Issue，没有相同的建议。 / I searched existing issues; no duplicates.
+          required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: 建议类别 / Category
+      options:
+        - 新的音源 / New music source
+        - 播放与队列 / Playback and queue
+        - 歌词 / Lyrics
+        - 界面与主题 / UI and theme
+        - 本地音乐与目录 / Local music and folders
+        - 手柄 / Gamepad
+        - 账号与数据 / Accounts and data
+        - 其它 / Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题 / What problem does this solve
+      description: 现在哪里不方便、缺什么 / What's missing or inconvenient today
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么做 / What you'd like to see
+      description: 具体一点更好，比如入口放哪、怎么操作 / Be concrete — where the entry goes, how it works
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 现在的替代办法 / Current workaround
+      description: 没有这个功能时你是怎么做的 / How you handle it today
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: 你愿意参与吗？ / Would you like to help?
+      options:
+        - 愿意提 PR / I can open a PR
+        - 可以帮忙测试 / I can help test
+        - 只是提建议 / Just suggesting
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息 / Anything else
+      description: 参考截图、其它项目的做法等 / Screenshots, examples from other projects, etc.
